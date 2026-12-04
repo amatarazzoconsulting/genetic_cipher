@@ -1850,6 +1850,83 @@ public:
     }
 };
 
+// Stages container elements as unsigned 64-bit words while retaining the
+// container's active scalar width for reversible radix-digit substitutions.
+class RadixDictionaryBuffer {
+    size_t m_element_bits;
+    std::vector<uint64_t> m_words;
+    size_t m_radix = 0;
+
+    static size_t checked_element_bits(const container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("RadixDictionaryTransform requires a 1..64-bit scalar mode");
+        return bits;
+    }
+
+public:
+    explicit RadixDictionaryBuffer(const container_t& data)
+        : m_element_bits(checked_element_bits(data)) {
+        m_words.reserve(data.element_count());
+        for (size_t i = 0; i < data.element_count(); ++i)
+            m_words.push_back(data.get_element(i));
+    }
+
+    size_t size() const { return m_words.size(); }
+    size_t radix() const { return m_radix; }
+    uint64_t get(size_t index) const { return m_words.at(index); }
+    void set(size_t index, uint64_t value) { m_words.at(index) = value; }
+
+    void transform(CryptographicPRNG& prng, bool inverse) {
+        constexpr std::array<size_t, 4> digit_widths{1, 2, 4, 8};
+        std::array<size_t, digit_widths.size()> candidates{};
+        size_t candidate_count = 0;
+        for (size_t digit_bits : digit_widths) {
+            if (m_element_bits % digit_bits == 0)
+                candidates[candidate_count++] = digit_bits;
+        }
+        const size_t digit_bits = candidates[prng.generate_range_u64(0, candidate_count - 1)];
+        m_radix = size_t{1} << digit_bits;
+        const size_t digit_mask = m_radix - 1;
+        const size_t digit_count = m_element_bits / digit_bits;
+
+        std::vector<std::vector<uint16_t>> dictionaries(
+            digit_count, std::vector<uint16_t>(m_radix));
+        for (auto& dictionary : dictionaries) {
+            for (size_t digit = 0; digit < m_radix; ++digit)
+                dictionary[digit] = static_cast<uint16_t>(digit);
+            for (size_t i = m_radix; i > 1; --i) {
+                const size_t j = static_cast<size_t>(prng.generate_range_u64(0, i - 1));
+                std::swap(dictionary[i - 1], dictionary[j]);
+            }
+            if (inverse) {
+                std::vector<uint16_t> inverse_dictionary(m_radix);
+                for (size_t digit = 0; digit < m_radix; ++digit)
+                    inverse_dictionary[dictionary[digit]] = static_cast<uint16_t>(digit);
+                dictionary.swap(inverse_dictionary);
+            }
+        }
+
+        for (uint64_t& word : m_words) {
+            uint64_t transformed = 0;
+            for (size_t position = 0; position < digit_count; ++position) {
+                const size_t shift = position * digit_bits;
+                const size_t digit = static_cast<size_t>((word >> shift) & digit_mask);
+                transformed |= static_cast<uint64_t>(dictionaries[position][digit]) << shift;
+            }
+            word = transformed;
+        }
+    }
+
+    void write_back(container_t& data) const {
+        if (data.element_count() != m_words.size() ||
+            bit_mode_to_size(data.global_mode()) != m_element_bits)
+            throw std::invalid_argument("RadixDictionaryBuffer target does not match its source");
+        for (size_t i = 0; i < m_words.size(); ++i)
+            data.set_element(i, m_words[i]);
+    }
+};
+
 // ============================================================================
 // Grid2D Class for Shape Operations
 // ============================================================================
@@ -2419,6 +2496,8 @@ struct BitwiseGrayCode {};
 struct BitwiseXor {};
 struct BitwiseAnd {};
 struct BitwiseOr {};
+struct BufferBitwiseTransform {};
+struct RadixDictionaryTransform {};
 
 struct ArithmeticNegate {};
 struct ArithmeticAdd {};
@@ -3408,6 +3487,60 @@ private:
             uint64_t k = std::rotl(m_prng.generate_u64(), static_cast<int>(rot));
             data.set_element(i, data.get_element(i) ^ k);
         }
+    }
+
+    void apply_buffer_bitwise_transform(container_t& data, bool inverse) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("BufferBitwiseTransform requires a 1..64-bit scalar mode");
+        const uint64_t mask = element_mask(bits);
+
+        auto rotate = [this](uint64_t value, size_t width, bool right) {
+            if (width < 2) return value;
+            const unsigned amount = static_cast<unsigned>(
+                m_prng.generate_range_u64(1, width - 1));
+            return right ? rotr_within(value, amount, width)
+                         : rotl_within(value, amount, width);
+        };
+
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t value = data.get_element(i) & mask;
+            const uint64_t operation = m_prng.generate_range_u64(1, 5);
+            switch (operation) {
+                case 1:
+                    value = ~value & mask;
+                    break;
+                case 2:
+                    value = rotate(value, bits, inverse);
+                    break;
+                case 3:
+                    value = rotate(value, bits, !inverse);
+                    break;
+                case 4: {
+                    const size_t low_bits = bits / 2;
+                    const size_t high_bits = bits - low_bits;
+                    const uint64_t low_mask = element_mask(low_bits);
+                    const uint64_t low = value & low_mask;
+                    const uint64_t high = value >> low_bits;
+                    const uint64_t rotated_low = rotate(low, low_bits, inverse);
+                    const uint64_t rotated_high = rotate(high, high_bits, inverse);
+                    value = (rotated_high << low_bits) | rotated_low;
+                    break;
+                }
+                case 5: {
+                    const uint64_t amount = m_prng.generate_u64() & mask;
+                    value = (inverse ? value - amount : value + amount) & mask;
+                    break;
+                }
+            }
+            data.set_element(i, value);
+        }
+    }
+
+    void apply_radix_dictionary_transform(container_t& data, bool inverse) {
+        RadixDictionaryBuffer buffer(data);
+        buffer.transform(m_prng, inverse);
+        buffer.write_back(data);
     }
 
     // ============================================================================
@@ -4492,6 +4625,8 @@ private:
         else if constexpr (std::is_same_v<T, BitwiseXor>) apply_bitwise_xor(data);
         else if constexpr (std::is_same_v<T, BitwiseAnd>) apply_bitwise_and(data);
         else if constexpr (std::is_same_v<T, BitwiseOr>) apply_bitwise_or(data);
+        else if constexpr (std::is_same_v<T, BufferBitwiseTransform>) apply_buffer_bitwise_transform(data, false);
+        else if constexpr (std::is_same_v<T, RadixDictionaryTransform>) apply_radix_dictionary_transform(data, false);
         else if constexpr (std::is_same_v<T, ArithmeticNegate>) apply_arithmetic_negate(data);
         else if constexpr (std::is_same_v<T, ArithmeticAdd>) apply_arithmetic_add(data);
         else if constexpr (std::is_same_v<T, ArithmeticSub>) apply_arithmetic_sub(data);
@@ -4570,6 +4705,8 @@ private:
         else if constexpr (std::is_same_v<T, BitwiseXor>) apply_bitwise_xor(data);
         else if constexpr (std::is_same_v<T, BitwiseAnd>) unapply_bitwise_and(data);
         else if constexpr (std::is_same_v<T, BitwiseOr>) apply_bitwise_or(data);
+        else if constexpr (std::is_same_v<T, BufferBitwiseTransform>) apply_buffer_bitwise_transform(data, true);
+        else if constexpr (std::is_same_v<T, RadixDictionaryTransform>) apply_radix_dictionary_transform(data, true);
         else if constexpr (std::is_same_v<T, ArithmeticNegate>) apply_arithmetic_negate(data);
         else if constexpr (std::is_same_v<T, ArithmeticAdd>) apply_arithmetic_sub(data);
         else if constexpr (std::is_same_v<T, ArithmeticSub>) apply_arithmetic_add(data);

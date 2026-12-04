@@ -113,10 +113,13 @@ including it in the template operation list.
 ## 4. Stack operations and nested shape subdivision
 
 Mode-stack tags delimit operations that use additional mode-dependent masks.
-`PushMode` selects a mode using the operation PRNG; `PopMode` restores the
-previous active mode. They must be balanced in the operation sequence where
-possible. Shape operations between stack tags are still applied in the declared
-order.
+`PushMode` selects and pushes a mode; `PopMode` removes the top entry when a
+nested entry exists. They do not repack the container or change its actual
+element-access width. While a nested mode is active, ordinary operations are
+bracketed by PRNG-derived masks at the selected mode width. `SwitchMode` swaps
+the top entry with a PRNG-selected stack entry, `ModeCycle` rotates the stack
+entries, and `ModeFeedback` sets the top entry from the operation PRNG (not from
+the payload). Decryption reverses these stack transitions.
 
 ```cpp
 using NestedShapeDemo = genetic_cipher::GeneticCipher<
@@ -149,6 +152,13 @@ PRNG-derived reversible mask to leaf regions. Coverage, subdivision, minimum
 size, and recursion depth control shape-transform behavior or the nested
 operation as implemented. More operations do not imply more security.
 
+For a complete nested-width program using the new buffer transforms, see
+[`examples/operations.cpp`](examples/operations.cpp) and the operation catalog
+in [`operations.md`](operations.md). The example runs the same nested mode
+pipeline over BYTE, WORD16, and WORD64 containers, verifies each round trip,
+and prints a ciphertext hexdump. The selected modes affect the nested masks;
+each container still accesses its values using its own scalar width.
+
 ## 5. Runnable text and command-line file example
 
 [`examples/usage.cpp`](examples/usage.cpp) is a small C++20 program. With no
@@ -180,12 +190,14 @@ testing, but doing so does not make the rest of this pipeline production-safe.
 The demo's ordered pipeline is:
 
 1. `PushMode` selects a mode for following work.
-2. `SquareTransform` and `NoiseWhite` demonstrate shape and deterministic
-   noise stages.
+2. `SquareTransform`, `NoiseWhite`, and `BufferBitwiseTransform` demonstrate
+   shape, deterministic noise, and per-element reversible bitwise stages.
 3. `Scatter` permutes positions; a second `PushMode` starts a nested mode scope.
-4. `NestedSubdivide` and `Diffuse` demonstrate recursive processing.
-5. `PopMode` closes the nested scope; `SpiralTransform` changes spatial order;
-   the last `PopMode` closes the outer scope.
+4. `RadixDictionaryTransform`, `NestedSubdivide`, `Diffuse`, `ModeCycle`, and
+   `ModeFeedback` demonstrate the dictionary buffer, recursive processing, and
+   mode-stack state changes.
+5. `PopMode` closes the nested scope; `BufferBitwiseTransform` and
+   `SpiralTransform` run before the last `PopMode` closes the outer scope.
 
 The hexdump simply shows output bytes as hexadecimal and printable characters.
 Ordinary prose often becomes bytes that look unrelated to the original, but
@@ -195,6 +207,18 @@ and compatible input length. A wrong password or modified payload may produce
 garbage rather than a clear error because these transforms do not authenticate
 the result. Do not attempt to decrypt data you do not own or have permission to
 access.
+
+For example, the fixed paragraph input in the updated program begins with this
+ciphertext hexdump on a matching build:
+
+```text
+00000000  5f 8b d3 28 4c 74 e6 bf aa 49 f6 67 ac 18 2a 31
+00000010  59 ca ac 20 6c 79 5d c9 f0 39 3f f2 49 85 2b 49
+00000020  21 cd fe dc 0d 36 76 32 9e f4 c0 b4 25 0d 08 02
+```
+
+The output is deterministic for this demonstration's fixed operation sequence
+and demo key material; it is not an example of secure ciphertext.
 
 For real applications, use a well-reviewed authenticated-encryption API such as
 AES-GCM or ChaCha20-Poly1305 with correct nonce management and a standard

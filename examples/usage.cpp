@@ -17,11 +17,16 @@ using DemoCipher = genetic_cipher::GeneticCipher<
     genetic_cipher::PushMode,
     genetic_cipher::SquareTransform,
     genetic_cipher::NoiseWhite,
+    genetic_cipher::BufferBitwiseTransform,
     genetic_cipher::Scatter,
     genetic_cipher::PushMode,
+    genetic_cipher::RadixDictionaryTransform,
     genetic_cipher::NestedSubdivide,
     genetic_cipher::Diffuse,
+    genetic_cipher::ModeCycle,
+    genetic_cipher::ModeFeedback,
     genetic_cipher::PopMode,
+    genetic_cipher::BufferBitwiseTransform,
     genetic_cipher::SpiralTransform,
     genetic_cipher::PopMode>;
 

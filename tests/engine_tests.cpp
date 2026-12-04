@@ -35,6 +35,17 @@ template<class Op> void roundtrips(const char* name) {
         }
     }
 }
+template<class Op> void changes_input(const char* name) {
+    container_t input(4096, BitMode::BYTE);
+    std::vector<uint64_t> elements(257);
+    for (size_t i = 0; i < elements.size(); ++i)
+        elements[i] = (i * 73 + 19) & 0xFF;
+    input.append_elements(elements.data(), elements.size());
+    GeneticCipher<Op> cipher;
+    configure(cipher);
+    check(cipher.encrypt(input).to_elements() != elements,
+          std::string(name) + " changes byte-mode input");
+}
 int main() {
     roundtrips<Scatter>("Scatter");
     roundtrips<Shuffle>("Shuffle");
@@ -53,6 +64,10 @@ int main() {
     roundtrips<BitwiseXor>("BitwiseXor");
     roundtrips<BitwiseAnd>("BitwiseAnd");
     roundtrips<BitwiseOr>("BitwiseOr");
+    roundtrips<BufferBitwiseTransform>("BufferBitwiseTransform");
+    roundtrips<RadixDictionaryTransform>("RadixDictionaryTransform");
+    changes_input<BufferBitwiseTransform>("BufferBitwiseTransform");
+    changes_input<RadixDictionaryTransform>("RadixDictionaryTransform");
     roundtrips<ArithmeticNegate>("ArithmeticNegate");
     roundtrips<ArithmeticAdd>("ArithmeticAdd");
     roundtrips<ArithmeticSub>("ArithmeticSub");
@@ -100,6 +115,30 @@ int main() {
     roundtrips<NoiseChaotic>("NoiseChaotic");
     roundtrips<SquareTransform>("SquareTransform");
     roundtrips<CircleTransform>("CircleTransform");
+    for (auto mode : {BitMode::BIT_1, BitMode::BIT_2, BitMode::BIT_3,
+         BitMode::NIBBLE, BitMode::BIT_5, BitMode::BIT_6, BitMode::BYTE,
+         BitMode::WORD16, BitMode::WORD32, BitMode::WORD64}) {
+        container_t input(4096, mode);
+        std::vector<uint64_t> elements(257);
+        const size_t bits = bit_mode_to_size(mode);
+        const uint64_t mask = bits == 64 ? ~uint64_t(0) : (uint64_t(1) << bits) - 1;
+        for (size_t i = 0; i < elements.size(); ++i)
+            elements[i] = (uint64_t(i) * 0x9E3779B97F4A7C15ULL) & mask;
+        input.append_elements(elements.data(), elements.size());
+        using NestedBuffer = GeneticCipher<
+            PushMode, BufferBitwiseTransform,
+            PushMode, RadixDictionaryTransform,
+            SwitchMode, ModeCycle, ModeFeedback, BufferBitwiseTransform,
+            PopMode, RadixDictionaryTransform, PopMode>;
+        NestedBuffer enc, dec;
+        configure(enc); configure(dec);
+        const auto encrypted = enc.encrypt(input);
+        const auto recovered = dec.decrypt(encrypted);
+        bool matches = recovered.element_count() == elements.size();
+        for (size_t i = 0; i < elements.size(); ++i)
+            matches &= recovered.get_element(i) == elements[i];
+        check(matches, "nested buffer transforms/" + std::to_string(bits));
+    }
     for (auto mode : {BitMode::BIT_1, BitMode::BIT_2, BitMode::BIT_3,
          BitMode::NIBBLE, BitMode::BIT_5, BitMode::BIT_6, BitMode::BYTE,
          BitMode::WORD16, BitMode::WORD32, BitMode::WORD64}) {
