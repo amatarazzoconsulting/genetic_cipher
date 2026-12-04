@@ -13,6 +13,7 @@
 Source and Examples
 
 See [polygon shapes and recursive subdivision](SHAPES.md) for the new shape options, settings, and nested push/pop behavior.
+See [usage examples](usage.md) for operation pipelines, settings, mode stacks, deterministic noise, and the CLI demo.
 Building the header-based project requires C++20, threads, and OpenSSL 3.5 or newer.
 
 <!-- /coderabbit-ai-generated:v1 -->

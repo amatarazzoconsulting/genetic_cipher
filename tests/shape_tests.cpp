@@ -144,5 +144,41 @@ int main() {
         check(cipher.to_bytes() != source.to_bytes());
         check(dec.decrypt(cipher).to_bytes() == source.to_bytes());
     }
+    for (int variant = 0; variant < 7; ++variant) {
+        const auto source = input(1025);
+        container_t cipher(4096, BitMode::WORD64);
+        container_t restored(4096, BitMode::WORD64);
+        if (variant == 0) {
+            GeneticCipher<SpiralTransform> enc, dec;
+            configure(enc); configure(dec);
+            cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
+        } else if (variant == 1) {
+            GeneticCipher<VoronoiTransform> enc, dec;
+            configure(enc); configure(dec);
+            cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
+        } else if (variant == 2) {
+            GeneticCipher<FractalTransform> enc, dec;
+            configure(enc); configure(dec);
+            cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
+        } else if (variant == 3) {
+            GeneticCipher<MobiusTransform> enc, dec;
+            configure(enc); configure(dec);
+            cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
+        } else if (variant == 4) {
+            GeneticCipher<HyperbolicTransform> enc, dec;
+            configure(enc); configure(dec);
+            cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
+        } else if (variant == 5) {
+            GeneticCipher<NestedSubdivide> enc, dec;
+            configure(enc); configure(dec);
+            cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
+        } else {
+            GeneticCipher<StripBandWeave> enc, dec;
+            configure(enc); configure(dec);
+            cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
+        }
+        check(cipher.to_bytes() != source.to_bytes());
+        check(restored.to_bytes() == source.to_bytes());
+    }
     std::cout << checks << " shape and nested stack checks passed\n";
 }

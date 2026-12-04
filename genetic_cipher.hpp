@@ -82,7 +82,7 @@ constexpr size_t MAX_CONCURRENT_CHUNKS = 16;
 // Version Information
 // ============================================================================
 constexpr uint32_t VERSION_MAJOR = 6;
-constexpr uint32_t VERSION_MINOR = 1;
+constexpr uint32_t VERSION_MINOR = 2;
 constexpr uint32_t VERSION_PATCH = 0;
 
 // ============================================================================
@@ -2475,6 +2475,15 @@ struct NoiseAdaptive {};
 struct NoiseStructured {};
 struct NoiseChaotic {};
 
+// Advanced geometric and mathematical transforms from the v6.2 pipeline.
+struct SpiralTransform {};
+struct VoronoiTransform {};
+struct FractalTransform {};
+struct MobiusTransform {};
+struct HyperbolicTransform {};
+struct NestedSubdivide {};
+struct StripBandWeave {};
+
 // ============================================================================
 // File Chunk for Streaming
 // ============================================================================
@@ -2828,9 +2837,257 @@ private:
         return perm;
     }
 
-    // ---------------------------------------------------------------------------
-    // AES substitution tables, generated so both directions are exact inverses
-    // ---------------------------------------------------------------------------
+    std::vector<size_t> make_spiral_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        if (n < 16) return perm;
+        const size_t side = static_cast<size_t>(std::sqrt(static_cast<double>(n)));
+        const size_t stride = std::max(size_t(2), side / 4);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t ring = i / stride;
+            const size_t offset = (ring * 5 + i) % n;
+            std::swap(perm[i], perm[offset]);
+        }
+        return perm;
+    }
+
+    std::vector<size_t> make_voronoi_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        if (n < 32) return perm;
+        const size_t seed_count = std::max(size_t(4), n / 32);
+        std::vector<size_t> seeds(seed_count);
+        for (size_t& seed : seeds) seed = m_prng.generate_range_u64(0, n - 1);
+        std::vector<std::vector<size_t>> clusters(seed_count);
+        for (size_t i = 0; i < n; ++i) {
+            size_t closest = 0;
+            size_t closest_distance = n;
+            for (size_t s = 0; s < seed_count; ++s) {
+                const size_t distance = i >= seeds[s] ? i - seeds[s] : seeds[s] - i;
+                if (distance < closest_distance) {
+                    closest_distance = distance;
+                    closest = s;
+                }
+            }
+            clusters[closest].push_back(i);
+        }
+        for (auto& cluster : clusters) {
+            for (size_t i = cluster.size(); i > 1; --i) {
+                const size_t j = m_prng.generate_range_u64(0, i - 1);
+                std::swap(cluster[i - 1], cluster[j]);
+            }
+        }
+        size_t dest = 0;
+        for (auto& cluster : clusters) {
+            for (size_t source : cluster) perm[dest++] = source;
+        }
+        return perm;
+    }
+
+    std::vector<size_t> make_fractal_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        for (size_t i = n; i > 1; --i) {
+            size_t j = m_prng.generate_range_u64(0, i - 1);
+            std::swap(perm[i - 1], perm[j]);
+        }
+        return perm;
+    }
+
+    std::vector<size_t> make_mobius_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        for (size_t i = 0; i < n; ++i)
+            perm[i] = (i % 2 == 0) ? i / 2 : n - 1 - i / 2;
+        return perm;
+    }
+
+    std::vector<size_t> make_hyperbolic_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        if (n < 8) return perm;
+        const double center = static_cast<double>(n) / 2.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double distance = std::abs(static_cast<double>(i) - center) / center;
+            const size_t reach = static_cast<size_t>(std::tanh(distance * 3.0) *
+                                                     m_prng.generate_range_u64(1, n));
+            const size_t j = (i + reach) % n;
+            std::swap(perm[i], perm[j]);
+        }
+        return perm;
+    }
+
+    std::vector<size_t> make_strip_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        if (n < 16) return perm;
+        const size_t width = static_cast<size_t>(std::sqrt(static_cast<double>(n))) + 1;
+        const size_t height = n / width;
+        if (height == 0) return perm;
+        const size_t strip_width = m_prng.generate_range_u64(2, 8);
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width && y * width + x < n; x += strip_width) {
+                const size_t dest_x = (x + y * strip_width) % width;
+                for (size_t sx = x; sx < std::min(width, x + strip_width); ++sx) {
+                    const size_t src = y * width + sx;
+                    if (src >= n) break;
+                    const size_t dest = y * width + ((dest_x + sx - x) % width);
+                    if (dest < n) std::swap(perm[src], perm[dest]);
+                }
+            }
+        }
+        const size_t band_height = m_prng.generate_range_u64(2, 8);
+        for (size_t x = 0; x < width; ++x) {
+            for (size_t y = 0; y < height; y += band_height) {
+                const size_t src = y * width + x;
+                if (src >= n) break;
+                const size_t dest = ((y + x % band_height) % height) * width + x;
+                if (dest < n) std::swap(perm[src], perm[dest]);
+            }
+        }
+        return perm;
+    }
+
+    void apply_permutation(container_t& data, const std::vector<size_t>& perm) {
+        std::vector<uint64_t> temp(data.element_count());
+        for (size_t i = 0; i < temp.size(); ++i)
+            temp[i] = data.get_element(i < perm.size() ? perm[i] : i);
+        for (size_t i = 0; i < temp.size(); ++i) data.set_element(i, temp[i]);
+    }
+
+    void unapply_permutation(container_t& data, const std::vector<size_t>& perm) {
+        std::vector<size_t> inverse(data.element_count());
+        for (size_t i = 0; i < perm.size() && i < inverse.size(); ++i)
+            inverse[perm[i]] = i;
+        apply_permutation(data, inverse);
+    }
+
+    void apply_spiral_transform(container_t& data) {
+        apply_permutation(data, make_spiral_permutation(data.element_count()));
+    }
+
+    void unapply_spiral_transform(container_t& data) {
+        unapply_permutation(data, make_spiral_permutation(data.element_count()));
+    }
+
+    void apply_voronoi_transform(container_t& data) {
+        apply_permutation(data, make_voronoi_permutation(data.element_count()));
+    }
+
+    void unapply_voronoi_transform(container_t& data) {
+        unapply_permutation(data, make_voronoi_permutation(data.element_count()));
+    }
+
+    void apply_fractal_transform(container_t& data) {
+        apply_permutation(data, make_fractal_permutation(data.element_count()));
+    }
+
+    void unapply_fractal_transform(container_t& data) {
+        unapply_permutation(data, make_fractal_permutation(data.element_count()));
+    }
+
+    void apply_mobius_transform(container_t& data) {
+        const size_t n = data.element_count();
+        const auto perm = make_mobius_permutation(n);
+        std::vector<uint64_t> temp(n);
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned rotation = static_cast<unsigned>(m_prng.generate_range_u64(1, 63));
+            temp[i] = std::rotl(data.get_element(perm[i]), rotation);
+        }
+        for (size_t i = 0; i < n; ++i) data.set_element(i, temp[i]);
+    }
+
+    void unapply_mobius_transform(container_t& data) {
+        const size_t n = data.element_count();
+        const auto perm = make_mobius_permutation(n);
+        std::vector<unsigned> rotations(n);
+        for (size_t i = 0; i < n; ++i)
+            rotations[i] = static_cast<unsigned>(m_prng.generate_range_u64(1, 63));
+        std::vector<uint64_t> temp(n);
+        for (size_t i = 0; i < n; ++i)
+            temp[perm[i]] = std::rotr(data.get_element(i), rotations[i]);
+        for (size_t i = 0; i < n; ++i) data.set_element(i, temp[i]);
+    }
+
+    void apply_hyperbolic_transform(container_t& data) {
+        apply_permutation(data, make_hyperbolic_permutation(data.element_count()));
+    }
+
+    void unapply_hyperbolic_transform(container_t& data) {
+        unapply_permutation(data, make_hyperbolic_permutation(data.element_count()));
+    }
+
+    void apply_nested_subdivide(container_t& data) {
+        const size_t n = data.element_count();
+        if (n == 0) return;
+        const size_t min_size = std::max(size_t(1), m_settings.shape_distribution.min_subdivision_size);
+        const size_t max_depth = m_settings.shape_distribution.recursion_depth;
+        std::function<void(size_t, size_t, size_t)> recurse =
+            [&](size_t start, size_t end, size_t depth) {
+                const size_t len = end - start;
+                if (len <= min_size || depth >= max_depth) {
+                    for (size_t i = start; i < end; ++i) {
+                        data.set_element(i, data.get_element(i) ^
+                                           m_prng.generate_range_u64(1, UINT64_MAX));
+                    }
+                    return;
+                }
+                const size_t mid = start + len / 2;
+                recurse(start, mid, depth + 1);
+                recurse(mid, end, depth + 1);
+            };
+        recurse(0, n, 0);
+    }
+
+    void unapply_nested_subdivide(container_t& data) {
+        const size_t n = data.element_count();
+        if (n == 0) return;
+        const size_t min_size = std::max(size_t(1), m_settings.shape_distribution.min_subdivision_size);
+        const size_t max_depth = m_settings.shape_distribution.recursion_depth;
+        std::function<void(size_t, size_t, size_t)> unmask_and_uncross =
+            [&](size_t start, size_t end, size_t depth) {
+                const size_t len = end - start;
+                if (len <= min_size || depth >= max_depth) {
+                    for (size_t i = start; i < end; ++i) {
+                        data.set_element(i, data.get_element(i) ^
+                                           m_prng.generate_range_u64(1, UINT64_MAX));
+                    }
+                    return;
+                }
+                const size_t mid = start + len / 2;
+                unmask_and_uncross(start, mid, depth + 1);
+                unmask_and_uncross(mid, end, depth + 1);
+            };
+        unmask_and_uncross(0, n, 0);
+    }
+
+    void apply_strip_band_weave(container_t& data) {
+        const size_t n = data.element_count();
+        const auto perm = make_strip_permutation(n);
+        std::vector<uint64_t> temp(n);
+        std::vector<uint64_t> masks(n);
+        for (size_t i = 0; i < n; ++i)
+            masks[i] = m_prng.generate_range_u64(1, 255);
+        for (size_t i = 0; i < temp.size(); ++i)
+            temp[i] = data.get_element(perm[i]);
+        for (size_t i = 0; i < temp.size(); ++i)
+            data.set_element(i, temp[i] ^ masks[i]);
+    }
+
+    void unapply_strip_band_weave(container_t& data) {
+        const size_t n = data.element_count();
+        const auto perm = make_strip_permutation(n);
+        std::vector<size_t> inverse(n);
+        for (size_t i = 0; i < n; ++i) inverse[perm[i]] = i;
+        std::vector<uint64_t> masks(n);
+        for (size_t i = 0; i < n; ++i)
+            masks[i] = m_prng.generate_range_u64(1, 255);
+        std::vector<uint64_t> temp(n);
+        for (size_t source = 0; source < n; ++source) {
+            const size_t dest = inverse[source];
+            temp[source] = data.get_element(dest) ^ masks[dest];
+        }
+        for (size_t i = 0; i < n; ++i) data.set_element(i, temp[i]);
+    }
 
     static uint8_t gf_mul(uint8_t a, uint8_t b) {
         uint8_t p = 0;
@@ -2880,10 +3137,6 @@ private:
         }();
         return inv;
     }
-
-    // ============================================================================
-    // Positional Operations
-    // ============================================================================
 
     void apply_scatter(container_t& data) {
         for (size_t pass = 0; pass < m_settings.scatter_passes; ++pass) {
@@ -4285,6 +4538,13 @@ private:
         else if constexpr (std::is_same_v<T, NoiseAdaptive>) apply_noise_adaptive(data);
         else if constexpr (std::is_same_v<T, NoiseStructured>) apply_noise_structured(data);
         else if constexpr (std::is_same_v<T, NoiseChaotic>) apply_noise_chaotic(data);
+        else if constexpr (std::is_same_v<T, SpiralTransform>) apply_spiral_transform(data);
+        else if constexpr (std::is_same_v<T, VoronoiTransform>) apply_voronoi_transform(data);
+        else if constexpr (std::is_same_v<T, FractalTransform>) apply_fractal_transform(data);
+        else if constexpr (std::is_same_v<T, MobiusTransform>) apply_mobius_transform(data);
+        else if constexpr (std::is_same_v<T, HyperbolicTransform>) apply_hyperbolic_transform(data);
+        else if constexpr (std::is_same_v<T, NestedSubdivide>) apply_nested_subdivide(data);
+        else if constexpr (std::is_same_v<T, StripBandWeave>) apply_strip_band_weave(data);
         else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
             T transform(m_settings.shape_distribution);
             apply_transform(&transform, data, false);
@@ -4356,6 +4616,13 @@ private:
         else if constexpr (std::is_same_v<T, NoiseAdaptive>) apply_noise_adaptive(data);
         else if constexpr (std::is_same_v<T, NoiseStructured>) apply_noise_structured(data);
         else if constexpr (std::is_same_v<T, NoiseChaotic>) apply_noise_chaotic(data);
+        else if constexpr (std::is_same_v<T, SpiralTransform>) unapply_spiral_transform(data);
+        else if constexpr (std::is_same_v<T, VoronoiTransform>) unapply_voronoi_transform(data);
+        else if constexpr (std::is_same_v<T, FractalTransform>) unapply_fractal_transform(data);
+        else if constexpr (std::is_same_v<T, MobiusTransform>) unapply_mobius_transform(data);
+        else if constexpr (std::is_same_v<T, HyperbolicTransform>) unapply_hyperbolic_transform(data);
+        else if constexpr (std::is_same_v<T, NestedSubdivide>) unapply_nested_subdivide(data);
+        else if constexpr (std::is_same_v<T, StripBandWeave>) unapply_strip_band_weave(data);
         else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
             T transform(m_settings.shape_distribution);
             apply_transform(&transform, data, true);
