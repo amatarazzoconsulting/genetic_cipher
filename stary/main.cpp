@@ -33,7 +33,7 @@ namespace fs = std::filesystem;
 
 using Bytes = std::vector<std::uint8_t>;
 using Progress = std::function<void(const std::string&, std::uint64_t, std::uint64_t)>;
-using CipherEngine = genetic_cipher::GeneticCipher<
+using CipherEngine = genetic_cipher::GeneticCipher<genetic_cipher::BitMode::BYTE,
     genetic_cipher::PushMode,
     genetic_cipher::SquareTransform,
     genetic_cipher::Scatter,

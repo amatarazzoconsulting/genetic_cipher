@@ -76,15 +76,14 @@ static void configure(Cipher& gc) {
 // ===========================================================================
 //  1. The smallest useful program
 // ===========================================================================
-//  A cipher is a *type*. You build it by naming the operations you want as
-//  template arguments. Decryption is generated for you: every operation in the
-//  header is a bijection with a real mathematical inverse, so the cipher knows
-//  how to undo its own pipeline in reverse.
+//  A cipher is a *type*. Its first template argument selects the initial bit
+//  mode; the remaining arguments name the operations in the pipeline.
+//  Decryption is generated for you by applying those operations in reverse.
 // ===========================================================================
 static void section_1_hello() {
     banner("1. Encrypt and decrypt a string");
 
-    using SimpleCipher = GeneticCipher<Scatter, Diffuse, Mix, BitwiseXor>;
+    using SimpleCipher = GeneticCipher<BitMode::BYTE, Scatter, Diffuse, Mix, BitwiseXor>;
     SimpleCipher cipher;
     configure(cipher);
 
@@ -174,9 +173,9 @@ static void section_2_container() {
 static void section_3_operations() {
     banner("3. Building a cipher from operations");
 
-    using Light  = GeneticCipher<Scatter, Diffuse>;
-    using Medium = GeneticCipher<Scatter, Shuffle, Diffuse, Mix, TransformChaCha>;
-    using Heavy  = GeneticCipher<Scatter, Shuffle, Diffuse, Mix, Permute, Rotate,
+    using Light  = GeneticCipher<BitMode::BYTE, Scatter, Diffuse>;
+    using Medium = GeneticCipher<BitMode::BYTE, Scatter, Shuffle, Diffuse, Mix, TransformChaCha>;
+    using Heavy  = GeneticCipher<BitMode::BYTE, Scatter, Shuffle, Diffuse, Mix, Permute, Rotate,
                                  BitwiseXor, BitwiseGrayCode, TransformChaCha,
                                  TransformAES, Cascade, Avalanche>;
 
@@ -206,8 +205,8 @@ static void section_3_operations() {
     note("more operations = more mixing, more time. Pick per data sensitivity.");
 
     // Order is part of the key.
-    GeneticCipher<Scatter, Diffuse> order_a;
-    GeneticCipher<Diffuse, Scatter> order_b;
+    GeneticCipher<BitMode::BYTE, Scatter, Diffuse> order_a;
+    GeneticCipher<BitMode::BYTE, Diffuse, Scatter> order_b;
     configure(order_a);
     configure(order_b);
     auto a = order_a.encrypt(make_container(plain)).to_bytes();
@@ -228,7 +227,7 @@ static void section_3_operations() {
 static void section_4_keys() {
     banner("4. Two keys: passphrase plus device key");
 
-    using Cipher = GeneticCipher<Scatter, Diffuse, Mix>;
+    using Cipher = GeneticCipher<BitMode::BYTE, Scatter, Diffuse, Mix>;
     auto plain = random_bytes(512);
 
     Cipher writer;
@@ -274,7 +273,7 @@ static void section_4_keys() {
 static void section_5_settings() {
     banner("5. Settings");
 
-    using Cipher = GeneticCipher<Scatter, Diffuse, Mix>;
+    using Cipher = GeneticCipher<BitMode::BYTE, Scatter, Diffuse, Mix>;
 
     Cipher padded;
     configure(padded);
@@ -317,7 +316,7 @@ static void section_5_settings() {
 static void section_6_bit_modes() {
     banner("6. Bit modes");
 
-    using Cipher = GeneticCipher<Scatter, Diffuse, BitwiseGrayCode>;
+    using Cipher = GeneticCipher<BitMode::NIBBLE, Scatter, Diffuse, BitwiseGrayCode>;
 
     auto plain = random_bytes(1024);
     for (BitMode mode : {BitMode::NIBBLE, BitMode::BYTE, BitMode::WORD16, BitMode::WORD64}) {
@@ -340,6 +339,8 @@ static void section_6_bit_modes() {
 
     note("BYTE is the safe default. Narrow modes are for when you want the");
     note("operations to work on small units, and they cost more time per byte.");
+    note("The first GeneticCipher template argument selects its initial BitMode;");
+    note("settings().bit_mode can still override it at runtime.");
 
     // Reading the same bytes at a chosen width: build the container in that mode.
     container_t bytes_view(4096, BitMode::BYTE);
@@ -381,7 +382,7 @@ static void section_7_files() {
                    static_cast<std::streamsize>(report.size()));
     }
 
-    using Cipher = GeneticCipher<Scatter, Shuffle, Diffuse, Mix, TransformAES>;
+    using Cipher = GeneticCipher<BitMode::BYTE, Scatter, Shuffle, Diffuse, Mix, TransformAES>;
 
     Cipher writer;
     configure(writer);
@@ -445,7 +446,7 @@ static void section_8_streaming() {
         .write(reinterpret_cast<const char*>(payload.data()),
                static_cast<std::streamsize>(payload.size()));
 
-    using Cipher = GeneticCipher<Scatter, Shuffle, Diffuse, Mix, TransformChaCha>;
+    using Cipher = GeneticCipher<BitMode::BYTE, Scatter, Shuffle, Diffuse, Mix, TransformChaCha>;
 
     Cipher writer;
     configure(writer);
@@ -485,7 +486,7 @@ static void section_8_streaming() {
 static void section_9_errors() {
     banner("9. Error handling");
 
-    using Cipher = GeneticCipher<Scatter, Diffuse>;
+    using Cipher = GeneticCipher<BitMode::BYTE, Scatter, Diffuse>;
     Cipher gc;
     configure(gc);
 
@@ -538,7 +539,7 @@ static void section_9_errors() {
 static void section_10_determinism() {
     banner("10. Determinism, tampering, and limits");
 
-    using Cipher = GeneticCipher<Scatter, Diffuse, Mix>;
+    using Cipher = GeneticCipher<BitMode::BYTE, Scatter, Diffuse, Mix>;
     auto plain = random_bytes(1024, 33);
 
     Cipher a, b;
@@ -570,7 +571,7 @@ static void section_10_determinism() {
 static void section_11_performance() {
     banner("11. Measuring throughput");
 
-    using Cipher = GeneticCipher<Scatter, Shuffle, Diffuse, Mix, BitwiseXor,
+    using Cipher = GeneticCipher<BitMode::BYTE, Scatter, Shuffle, Diffuse, Mix, BitwiseXor,
                                  TransformChaCha, Cascade>;
     Cipher gc;
     configure(gc);

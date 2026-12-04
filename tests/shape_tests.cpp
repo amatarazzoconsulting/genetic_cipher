@@ -41,7 +41,7 @@ template<class Shape> void shapes() {
          BitMode::BIT_5, BitMode::BIT_6, BitMode::BYTE, BitMode::WORD16, BitMode::WORD32, BitMode::WORD64}) {
         for (size_t n : {size_t(1), size_t(7), size_t(64), size_t(257)}) {
             auto p = input(n, mode);
-            GeneticCipher<Shape> a,b; configure(a); configure(b);
+            GeneticCipher<BitMode::BYTE, Shape> a,b; configure(a); configure(b);
             auto enc = a.encrypt(p);
             auto dec = b.decrypt(enc);
             check(dec.element_count() == p.element_count());
@@ -60,7 +60,7 @@ int main() {
     shapes<TriangleTransform>(); shapes<PentagonTransform>(); shapes<HexagonTransform>();
     shapes<OctagonTransform>(); shapes<RegularPolygonTransform<7>>();
     auto p = input(1025);
-    using C = GeneticCipher<PolygonTransform>;
+    using C = GeneticCipher<BitMode::BYTE, PolygonTransform>;
     std::vector<uint8_t> previous;
     for (size_t depth : {size_t(0),size_t(1),size_t(3), std::numeric_limits<size_t>::max()}) {
         DistributionParams params; params.recursion_depth=depth; params.min_subdivision_size=2; params.max_subdivision_size=64;
@@ -91,7 +91,7 @@ int main() {
         C bad; configure(bad,params);
         try { bad.encrypt(p); check(false); } catch(const std::invalid_argument&) { check(true); }
     }
-    using Nested = GeneticCipher<PushMode, PolygonTransform, PushMode, TriangleTransform,
+    using Nested = GeneticCipher<BitMode::BYTE, PushMode, PolygonTransform, PushMode, TriangleTransform,
         SwitchMode, ModeCycle, Diffuse, ModeFeedback, PopMode, BitwiseXor, PopMode>;
     Nested writer,reader; configure(writer); configure(reader);
     for(int repeat=0;repeat<3;++repeat) {
@@ -99,14 +99,14 @@ int main() {
         Nested fresh; configure(fresh); check(fresh.decrypt(enc).to_bytes()==p.to_bytes());
     }
 
-    GeneticCipher<PushMode,PushMode,SwitchMode,ModeCycle,ModeFeedback,PopMode,PopMode> stack;
+    GeneticCipher<BitMode::BYTE,PushMode,PushMode,SwitchMode,ModeCycle,ModeFeedback,PopMode,PopMode> stack;
     configure(stack); auto transformed=stack.encrypt(p);
     check(transformed.to_bytes()!=p.to_bytes());
     check(stack.decrypt(transformed).to_bytes()==p.to_bytes());
-    GeneticCipher<PopMode,PopMode,PushMode,PopMode> underflow;
+    GeneticCipher<BitMode::BYTE,PopMode,PopMode,PushMode,PopMode> underflow;
     configure(underflow); check(underflow.decrypt(underflow.encrypt(p)).to_bytes()==p.to_bytes());
 
-    using WrappedShapes = GeneticCipher<PushMode, SquareTransform, Scatter, PopMode,
+    using WrappedShapes = GeneticCipher<BitMode::BYTE, PushMode, SquareTransform, Scatter, PopMode,
         PushMode, CircleTransform, Shuffle, PopMode, PushMode, TriangleTransform,
         Diffuse, PopMode>;
     WrappedShapes shape_writer, shape_reader;
@@ -116,7 +116,7 @@ int main() {
     check(shape_reader.decrypt(wrapped).to_bytes() == p.to_bytes());
 
     const auto geometry_source = input(1024, BitMode::BYTE);
-    GeneticCipher<TriangleTransform> triangle_writer, triangle_reader;
+    GeneticCipher<BitMode::BYTE, TriangleTransform> triangle_writer, triangle_reader;
     configure(triangle_writer); configure(triangle_reader);
     const auto triangle_cipher = triangle_writer.encrypt(geometry_source);
     check(triangle_cipher.to_bytes() != geometry_source.to_bytes());
@@ -128,7 +128,7 @@ int main() {
                       BitMode::BIT_5, BitMode::BIT_6, BitMode::BYTE, BitMode::WORD16,
                       BitMode::WORD32, BitMode::WORD64}) {
         auto source = packed_bytes(plain_bytes, mode);
-        GeneticCipher<TransformChaCha, SquareTransform> enc, dec;
+        GeneticCipher<BitMode::BYTE, TransformChaCha, SquareTransform> enc, dec;
         configure(enc); configure(dec);
         const auto cipher = enc.encrypt(source);
         check(dec.decrypt(cipher).to_elements() == source.to_elements());
@@ -138,7 +138,7 @@ int main() {
 
     for (auto mode : {BitMode::BYTE, BitMode::WORD16, BitMode::WORD32, BitMode::WORD64}) {
         const auto source = input(1024, mode);
-        GeneticCipher<CircleTransform> enc, dec;
+        GeneticCipher<BitMode::BYTE, CircleTransform> enc, dec;
         configure(enc); configure(dec);
         const auto cipher = enc.encrypt(source);
         check(cipher.to_bytes() != source.to_bytes());
@@ -149,31 +149,31 @@ int main() {
         container_t cipher(4096, BitMode::WORD64);
         container_t restored(4096, BitMode::WORD64);
         if (variant == 0) {
-            GeneticCipher<SpiralTransform> enc, dec;
+            GeneticCipher<BitMode::BYTE, SpiralTransform> enc, dec;
             configure(enc); configure(dec);
             cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
         } else if (variant == 1) {
-            GeneticCipher<VoronoiTransform> enc, dec;
+            GeneticCipher<BitMode::BYTE, VoronoiTransform> enc, dec;
             configure(enc); configure(dec);
             cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
         } else if (variant == 2) {
-            GeneticCipher<FractalTransform> enc, dec;
+            GeneticCipher<BitMode::BYTE, FractalTransform> enc, dec;
             configure(enc); configure(dec);
             cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
         } else if (variant == 3) {
-            GeneticCipher<MobiusTransform> enc, dec;
+            GeneticCipher<BitMode::BYTE, MobiusTransform> enc, dec;
             configure(enc); configure(dec);
             cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
         } else if (variant == 4) {
-            GeneticCipher<HyperbolicTransform> enc, dec;
+            GeneticCipher<BitMode::BYTE, HyperbolicTransform> enc, dec;
             configure(enc); configure(dec);
             cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
         } else if (variant == 5) {
-            GeneticCipher<NestedSubdivide> enc, dec;
+            GeneticCipher<BitMode::BYTE, NestedSubdivide> enc, dec;
             configure(enc); configure(dec);
             cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
         } else {
-            GeneticCipher<StripBandWeave> enc, dec;
+            GeneticCipher<BitMode::BYTE, StripBandWeave> enc, dec;
             configure(enc); configure(dec);
             cipher = enc.encrypt(source); restored = dec.decrypt(cipher);
         }

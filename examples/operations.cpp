@@ -8,7 +8,7 @@
 
 namespace {
 
-using BufferDemo = genetic_cipher::GeneticCipher<
+using BufferDemo = genetic_cipher::GeneticCipher<genetic_cipher::BitMode::BYTE,
     genetic_cipher::PushMode,
     genetic_cipher::BufferBitwiseTransform,
     genetic_cipher::PushMode,

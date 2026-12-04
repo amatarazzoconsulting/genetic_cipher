@@ -54,7 +54,7 @@ int main() {
     }, "private PEM rejects wrong passphrase");
     auto public_key_passed_as_private = import_public_key_der(kem_public_der);
     expect_error([&] {
-        GeneticCipher<TransformPQC> invalid_receiver;
+        GeneticCipher<BitMode::BYTE, TransformPQC> invalid_receiver;
         invalid_receiver.set_pqc_private_key(std::move(public_key_passed_as_private));
     }, "public-only key rejected as private key");
 
@@ -87,8 +87,8 @@ int main() {
     check(mldsa87_verify(signing_public_from_pem.get(), message_view, imported_signature),
           "ML-DSA PEM key import roundtrip");
 
-    GeneticCipher<PushMode, BitwiseXor, PopMode, TransformPQC> encryptor;
-    GeneticCipher<PushMode, BitwiseXor, PopMode, TransformPQC> decryptor;
+    GeneticCipher<BitMode::BYTE, PushMode, BitwiseXor, PopMode, TransformPQC> encryptor;
+    GeneticCipher<BitMode::BYTE, PushMode, BitwiseXor, PopMode, TransformPQC> decryptor;
     encryptor.set_password("same-transform-seed");
     decryptor.set_password("same-transform-seed");
     encryptor.settings().minimum_encrypted_size = 0;
@@ -112,8 +112,8 @@ int main() {
                  "GeneticCipher PQC stage rejects tampering");
 
     auto archive_keys = generate_mlkem1024_keypair();
-    GeneticCipher<TransformPQC> archive_encryptor;
-    GeneticCipher<TransformPQC> archive_decryptor;
+    GeneticCipher<BitMode::BYTE, TransformPQC> archive_encryptor;
+    GeneticCipher<BitMode::BYTE, TransformPQC> archive_decryptor;
     archive_encryptor.set_pqc_public_key(std::move(archive_keys.public_key));
     archive_decryptor.set_pqc_private_key(std::move(archive_keys.private_key));
 

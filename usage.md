@@ -17,11 +17,16 @@ the output.
 
 ## 1. Start with a small reversible pipeline
 
+The first `GeneticCipher` template argument is the initial `BitMode` (default
+`BitMode::BYTE`); operation types follow it. Runtime settings may override this
+initial mode.
+
 This example shows `Scatter` and `Diffuse` separately, without treating either
 as a secure cipher:
 
 ```cpp
 using SimpleCipher = genetic_cipher::GeneticCipher<
+    genetic_cipher::BitMode::BYTE,
     genetic_cipher::Scatter,
     genetic_cipher::Diffuse>;
 
@@ -90,6 +95,7 @@ Noise tags apply reproducible bit flips driven by the operation keystream:
 
 ```cpp
 using NoisyDemo = genetic_cipher::GeneticCipher<
+    genetic_cipher::BitMode::BYTE,
     genetic_cipher::NoiseWhite,
     genetic_cipher::Scatter,
     genetic_cipher::NoiseAdaptive,
@@ -123,6 +129,7 @@ the payload). Decryption reverses these stack transitions.
 
 ```cpp
 using NestedShapeDemo = genetic_cipher::GeneticCipher<
+    genetic_cipher::BitMode::BYTE,
     genetic_cipher::PushMode,
     genetic_cipher::SquareTransform,
     genetic_cipher::NoiseWhite,

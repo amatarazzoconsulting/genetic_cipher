@@ -69,12 +69,12 @@ template<class C> void profile(const char* name, const Bytes& p) {
 int main() {
     std::cout << OpenSSL_version(OPENSSL_VERSION) << "\n" << std::fixed << std::setprecision(3);
     Bytes p(4096); for (size_t i=0; i<p.size(); ++i) p[i]=uint8_t(i);
-    profile<GeneticCipher<BitwiseXor>>("Genetic XOR only",p);
-    profile<GeneticCipher<SquareTransform,CircleTransform,Scatter,Diffuse,BitwiseXor>>("Genetic README pipeline",p);
+    profile<GeneticCipher<BitMode::BYTE, BitwiseXor>>("Genetic XOR only",p);
+    profile<GeneticCipher<BitMode::BYTE, SquareTransform,CircleTransform,Scatter,Diffuse,BitwiseXor>>("Genetic README pipeline",p);
     // Demonstrate known-plaintext recovery from a supported XOR-only pipeline.
-    auto a=genetic<GeneticCipher<BitwiseXor>>(p);
+    auto a=genetic<GeneticCipher<BitMode::BYTE, BitwiseXor>>(p);
     Bytes secret(p.size(),0xA5), recovered(secret.size());
-    auto b=genetic<GeneticCipher<BitwiseXor>>(secret);
+    auto b=genetic<GeneticCipher<BitMode::BYTE, BitwiseXor>>(secret);
     for(size_t i=0;i<p.size();++i) recovered[i]=a[i]^p[i]^b[i];
     require(recovered==secret);
     std::cout << "XOR-only known-plaintext attack: recovered all " << recovered.size() << " bytes\n";

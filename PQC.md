@@ -75,11 +75,11 @@ are experimental and do not add a security guarantee.
 using namespace genetic_cipher;
 
 auto keys = pqc::generate_mlkem1024_keypair();
-GeneticCipher<BitwiseXor, TransformPQC> sender;
+GeneticCipher<BitMode::BYTE, BitwiseXor, TransformPQC> sender;
 sender.set_pqc_public_key(std::move(keys.public_key));
 auto ciphertext = sender.encrypt(input);
 
-GeneticCipher<BitwiseXor, TransformPQC> receiver;
+GeneticCipher<BitMode::BYTE, BitwiseXor, TransformPQC> receiver;
 receiver.set_pqc_private_key(std::move(keys.private_key));
 auto recovered = receiver.decrypt(ciphertext);
 ```

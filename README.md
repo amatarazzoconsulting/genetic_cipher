@@ -30,7 +30,7 @@ The Genetic Cipher represents a fundamental paradigm shift in cryptographic algo
 The design philosophy behind the Genetic Cipher emphasizes defense in depth through the combination of multiple orthogonal transformation techniques that each target different potential vulnerabilities in cryptographic systems. The shape transformation system applies geometric principles to linear data containers by mapping elements onto virtual two-dimensional grids and performing region-specific permutations that exploit the spatial relationships between data elements, creating complex patterns of rearrangement that resist statistical analysis. The operation tag system provides over one hundred distinct mathematical and bitwise transformations that can be applied to individual elements or groups of elements, ranging from simple bitwise NOT operations to sophisticated cryptographic transforms like the ChaCha20 quarter round and the AES S-box substitution, as well as playful operations that maintain full reversibility while adding unique patterns to the encryption. The high-performance container enables parallel data ingestion and processing across multiple CPU cores, with lock-free atomic operations for node linking and configurable chunk sizes for optimal memory alignment, allowing the system to process terabytes of data without loading entire files into memory. The mode stack system enables dynamic bit width switching during encryption, creating adaptive encryption that responds to the characteristics of the data being processed. This comprehensive approach to cryptographic security, combined with the flexibility of template-based operation composition, the power of geometric shape transformations, and the performance of parallel container processing, makes the Genetic Cipher suitable for applications ranging from secure file archiving to real-time communications encryption, from embedded systems with limited memory to high-performance server environments processing massive datasets.
 
 ## Quick Start
-Getting started with the Genetic Cipher requires only a few lines of code, beginning with the inclusion of the header file and the construction of a cipher instance with the desired operation sequence specified as template parameters. The following example demonstrates encrypting a single string with a simple but effective combination of shape transformations and bitwise operations, showing how the template parameter order directly determines the encryption pipeline sequence. After constructing the cipher, the developer sets both the user password and the Electronic Password using the set_password and set_electronic_password methods, with the Electronic Password typically being a longer and higher-entropy value that serves as the root of trust for the entire encryption system. The add_string method adds data to the cipher's internal container, automatically converting the string to bytes and storing it with the current bit mode, while the encrypt method processes all added data through the specified operation sequence and returns a SecureContainer containing the encrypted result. The entire encryption process from password setting to encrypted output can be completed in fewer than fifteen lines of code, making the Genetic Cipher accessible to developers who need strong encryption without extensive cryptographic expertise.
+The first `GeneticCipher` template argument selects the initial `BitMode`; following arguments specify the operation sequence. It defaults to `BitMode::BYTE`. Runtime settings can still override the initial mode. The example demonstrates a byte-mode cipher with shape transformations and bitwise operations. The operation order determines the pipeline sequence.
 
 ```cpp
 #include "genetic_cipher.hpp"
@@ -38,7 +38,7 @@ using namespace genetic_cipher;
 
 int main() {
     // Create cipher with shape transforms and bitwise operations
-    GeneticCipher<SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor> cipher;
+    GeneticCipher<BitMode::BYTE, SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor> cipher;
     
     // Set passwords
     cipher.set_password("MySecurePassword123!");
@@ -49,7 +49,7 @@ int main() {
     auto encrypted = cipher.encrypt();
     
     // Decrypt
-    GeneticCipher<SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor> cipher2;
+    GeneticCipher<BitMode::BYTE, SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor> cipher2;
     cipher2.set_password("MySecurePassword123!");
     cipher2.set_electronic_password("ElectronicPassword_4096_Bytes_Expanded_For_Security");
     auto decrypted = cipher2.decrypt(encrypted);
@@ -74,13 +74,13 @@ private key for decryption:
 
 ```cpp
 auto keys = genetic_cipher::pqc::generate_mlkem1024_keypair();
-genetic_cipher::GeneticCipher<genetic_cipher::BitwiseXor,
+genetic_cipher::GeneticCipher<genetic_cipher::BitMode::BYTE, genetic_cipher::BitwiseXor,
                               genetic_cipher::TransformPQC> sender;
 sender.set_password("same transform settings on both sides");
 sender.set_pqc_public_key(std::move(keys.public_key));
 auto ciphertext = sender.encrypt(input);
 
-genetic_cipher::GeneticCipher<genetic_cipher::BitwiseXor,
+genetic_cipher::GeneticCipher<genetic_cipher::BitMode::BYTE, genetic_cipher::BitwiseXor,
                               genetic_cipher::TransformPQC> receiver;
 receiver.set_password("same transform settings on both sides");
 receiver.set_pqc_private_key(std::move(keys.private_key));
@@ -98,7 +98,7 @@ associated data, key management, signature, archive, and security details.
 For applications requiring file I/O, the streaming encryption interface provides a simple yet powerful API that handles large files without loading them entirely into memory. The developer first configures the encryption settings to use interleaved file access mode with a chunk size of 65536 bytes, then adds several input files using add_file, and finally calls save_encrypted with an output filename. The encryption process reads each file in chunks of the configured size, encrypts each chunk independently while maintaining the operation sequence across chunks, and writes the encrypted chunks to the output file while updating the directory with offset information for each file. The resulting encrypted package can be decrypted using the load_encrypted method followed by extract_all_files, which reads the directory from the package header, extracts each encrypted chunk using the stored offsets, decrypts the chunks using the same operation sequence in reverse order, and writes the decrypted data to files in the specified output directory.
 
 ```cpp
-GeneticCipher<SquareTransform, Scatter, Diffuse, BitwiseXor> cipher;
+GeneticCipher<BitMode::BYTE, SquareTransform, Scatter, Diffuse, BitwiseXor> cipher;
 auto& settings = cipher.settings();
 settings.file_access_mode = FileAccessMode::INTERLEAVED;
 settings.chunk_size = 65536;
@@ -126,7 +126,7 @@ using namespace genetic_cipher;
 
 int main() {
     // Create cipher with shape transforms followed by diffusion and XOR
-    GeneticCipher<SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor> cipher;
+    GeneticCipher<BitMode::BYTE, SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor> cipher;
     
     // Configure security parameters
     cipher.set_password("MySecureUserPassword123!");
@@ -140,7 +140,7 @@ int main() {
     std::cout << "Encryption completed. Encrypted size: " << encrypted.byte_size() << " bytes" << std::endl;
     
     // Decrypt using a separate cipher instance with same configuration
-    GeneticCipher<SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor> cipher2;
+    GeneticCipher<BitMode::BYTE, SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor> cipher2;
     cipher2.set_password("MySecureUserPassword123!");
     cipher2.set_electronic_password("ElectronicPassword_4096_Bytes_Expanded_For_Security");
     
@@ -163,7 +163,7 @@ using namespace genetic_cipher;
 
 int main() {
     // Configure cipher with parallel-friendly operations
-    GeneticCipher<SquareTransform, ParallelScatter, Diffuse, BitwiseXor, ParallelShuffle> parallel_cipher;
+    GeneticCipher<BitMode::BYTE, SquareTransform, ParallelScatter, Diffuse, BitwiseXor, ParallelShuffle> parallel_cipher;
     
     // Customize settings for parallel processing
     auto& settings = parallel_cipher.settings();
@@ -202,7 +202,7 @@ int main() {
     parallel_cipher.save_encrypted("parallel_encrypted_package.gc");
     
     // Decrypt and verify
-    GeneticCipher<SquareTransform, ParallelScatter, Diffuse, BitwiseXor, ParallelShuffle> decrypt_cipher;
+    GeneticCipher<BitMode::BYTE, SquareTransform, ParallelScatter, Diffuse, BitwiseXor, ParallelShuffle> decrypt_cipher;
     decrypt_cipher.set_password("ParallelEncryptionKey2024");
     decrypt_cipher.set_electronic_password("ElectronicPassword_ForParallelProcessing");
     
@@ -223,7 +223,7 @@ using namespace genetic_cipher;
 
 int main() {
     // Create cipher with mode stack operations interleaved with transforms
-    GeneticCipher<PushMode, BitwiseXor, Scatter, ModeCycle, Diffuse, 
+    GeneticCipher<BitMode::BYTE, PushMode, BitwiseXor, Scatter, ModeCycle, Diffuse,
                   PushMode, BitwiseRotL, PopMode, ModeFeedback, BitwiseNot> mode_cipher;
     
     // Configure settings
@@ -248,7 +248,7 @@ int main() {
     std::cout << "Encryption complete. Encrypted size: " << encrypted.byte_size() << " bytes" << std::endl;
     
     // Decrypt with same mode stack operations
-    GeneticCipher<PushMode, BitwiseXor, Scatter, ModeCycle, Diffuse, 
+    GeneticCipher<BitMode::BYTE, PushMode, BitwiseXor, Scatter, ModeCycle, Diffuse,
                   PushMode, BitwiseRotL, PopMode, ModeFeedback, BitwiseNot> decrypt_cipher;
     decrypt_cipher.set_password("DynamicModeEncryptionKey");
     decrypt_cipher.set_electronic_password("ElectronicPassword_ForModeStack");
@@ -274,6 +274,7 @@ using namespace genetic_cipher;
 int main() {
     // Create cipher with comprehensive operation pipeline
     GeneticCipher<
+        BitMode::WORD64,
         SquareTransform, CircleTransform, DiagonalTransform,
         PushMode, BitwiseXor, ModeCycle, Diffuse, PopMode,
         ParallelScatter, ParallelShuffle,
@@ -324,7 +325,7 @@ int main() {
     production_cipher.save_encrypted("production_encrypted_package.gc");
     
     // Test avalanche effect
-    GeneticCipher<SquareTransform, Diffuse, ParallelScatter> test_cipher;
+    GeneticCipher<BitMode::BYTE, SquareTransform, Diffuse, ParallelScatter> test_cipher;
     test_cipher.set_password("TestKey");
     test_cipher.set_electronic_password("TestElectronicKey");
     test_cipher.add_string("A", "test.txt");
@@ -343,6 +344,7 @@ int main() {
     
     // Decrypt and verify
     GeneticCipher<
+        BitMode::WORD64,
         SquareTransform, CircleTransform, DiagonalTransform,
         PushMode, BitwiseXor, ModeCycle, Diffuse, PopMode,
         ParallelScatter, ParallelShuffle, Diffuse, Mix, Permute, Rotate, Flip, Swap,
@@ -375,7 +377,7 @@ The fifth example demonstrates the four streaming file access modes: SEQUENTIAL,
 using namespace genetic_cipher;
 
 void encrypt_with_mode(FileAccessMode mode, const std::string& suffix) {
-    GeneticCipher<SquareTransform, Scatter, Diffuse, BitwiseXor> cipher;
+    GeneticCipher<BitMode::BYTE, SquareTransform, Scatter, Diffuse, BitwiseXor> cipher;
     
     auto& settings = cipher.settings();
     settings.file_access_mode = mode;
@@ -418,7 +420,7 @@ int main() {
     
     // Demonstrate decryption of a specific package
     std::cout << "\n=== Decrypting INTERLEAVED Package ===" << std::endl;
-    GeneticCipher<SquareTransform, Scatter, Diffuse, BitwiseXor> decrypt_cipher;
+    GeneticCipher<BitMode::BYTE, SquareTransform, Scatter, Diffuse, BitwiseXor> decrypt_cipher;
     decrypt_cipher.set_password("StreamingTestKey");
     decrypt_cipher.set_electronic_password("ElectronicPassword_ForStreamingTest");
     

@@ -25,7 +25,7 @@ template<class Op> void roundtrips(const char* name) {
             const uint64_t mask = bits == 64 ? ~uint64_t(0) : (uint64_t(1) << bits) - 1;
             for (auto& v : elements) v = ((uint64_t(rng()) << 32) | rng()) & mask;
             input.append_elements(elements.data(), n);
-            GeneticCipher<Op> enc, dec;
+            GeneticCipher<BitMode::BYTE, Op> enc, dec;
             configure(enc); configure(dec);
             auto encrypted = enc.encrypt(input);
             auto back = dec.decrypt(encrypted);
@@ -41,12 +41,24 @@ template<class Op> void changes_input(const char* name) {
     for (size_t i = 0; i < elements.size(); ++i)
         elements[i] = (i * 73 + 19) & 0xFF;
     input.append_elements(elements.data(), elements.size());
-    GeneticCipher<Op> cipher;
+    GeneticCipher<BitMode::BYTE, Op> cipher;
     configure(cipher);
     check(cipher.encrypt(input).to_elements() != elements,
           std::string(name) + " changes byte-mode input");
 }
 int main() {
+    GeneticCipher<BitMode::WORD16, BitwiseXor> word_mode_cipher;
+    check(word_mode_cipher.settings().bit_mode == BitMode::WORD16 &&
+          word_mode_cipher.data().global_mode() == BitMode::WORD16,
+          "template bit mode initializes cipher settings and data");
+
+    EncryptionSettings word32_settings;
+    word32_settings.bit_mode = BitMode::WORD32;
+    GeneticCipher<BitMode::WORD16> explicitly_configured(word32_settings);
+    check(explicitly_configured.settings().bit_mode == BitMode::WORD32 &&
+          explicitly_configured.data().global_mode() == BitMode::WORD32,
+          "explicit settings override the template bit mode");
+
     roundtrips<Scatter>("Scatter");
     roundtrips<Shuffle>("Shuffle");
     roundtrips<Diffuse>("Diffuse");
@@ -125,7 +137,7 @@ int main() {
         for (size_t i = 0; i < elements.size(); ++i)
             elements[i] = (uint64_t(i) * 0x9E3779B97F4A7C15ULL) & mask;
         input.append_elements(elements.data(), elements.size());
-        using NestedBuffer = GeneticCipher<
+        using NestedBuffer = GeneticCipher<BitMode::BYTE,
             PushMode, BufferBitwiseTransform,
             PushMode, RadixDictionaryTransform,
             SwitchMode, ModeCycle, ModeFeedback, BufferBitwiseTransform,
@@ -142,7 +154,7 @@ int main() {
     for (auto mode : {BitMode::BIT_1, BitMode::BIT_2, BitMode::BIT_3,
          BitMode::NIBBLE, BitMode::BIT_5, BitMode::BIT_6, BitMode::BYTE,
          BitMode::WORD16, BitMode::WORD32, BitMode::WORD64}) {
-        GeneticCipher<CircleTransform, Scatter, Diffuse, BitwiseXor> enc, dec;
+        GeneticCipher<BitMode::BYTE, CircleTransform, Scatter, Diffuse, BitwiseXor> enc, dec;
         configure(enc, 128); configure(dec, 128);
         container_t input(4096, mode);
         uint64_t value = 1;
@@ -162,7 +174,7 @@ int main() {
             // Multiple nodes exercise operations across container boundaries.
             for (size_t j = 0; j < n; j += 17)
                 input.append_bytes(bytes.data() + j, std::min(size_t(17), n-j));
-            using C = GeneticCipher<SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor>;
+            using C = GeneticCipher<BitMode::BYTE, SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor>;
             C enc, dec;
             configure(enc); configure(dec);
             auto ciphertext = enc.encrypt(input);
@@ -170,7 +182,7 @@ int main() {
             check(enc.encrypt(input).to_bytes() == ciphertext.to_bytes(), "repeated calls are deterministic");
         }
     }
-    GeneticCipher<Scatter> empty;
+    GeneticCipher<BitMode::BYTE, Scatter> empty;
     configure(empty);
     try { empty.encrypt(); check(false, "empty encryption rejected"); }
     catch (const std::runtime_error&) { check(true, "empty encryption rejected"); }

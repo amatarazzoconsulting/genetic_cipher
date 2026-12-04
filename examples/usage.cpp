@@ -13,7 +13,7 @@
 
 namespace {
 
-using DemoCipher = genetic_cipher::GeneticCipher<
+using DemoCipher = genetic_cipher::GeneticCipher<genetic_cipher::BitMode::BYTE,
     genetic_cipher::PushMode,
     genetic_cipher::SquareTransform,
     genetic_cipher::NoiseWhite,

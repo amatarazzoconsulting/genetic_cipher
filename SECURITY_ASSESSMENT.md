@@ -46,7 +46,7 @@ Synthetic 4 KiB incrementing bytes; fixed test secrets; no customer data. Sixtee
 
 The established AEAD ciphers use a distinct nonce per encryption in normal operation. The comparison deliberately holds nonce/key constant ONLY for differential measurements; never reuse those fixed synthetic fixtures in an application. The table measures payload bits, excluding authentication tags. Local bit changes are expected for counter/stream encryption and do not indicate weakness when ciphertext is authenticated. The observed Genetic diffusion percentage describes this sample, not an attack cost or a security rating.
 
-A reproducible known-plaintext attack on GeneticCipher<BitwiseXor> recovers every byte of a second equal-length message encrypted under the same secrets: C1 XOR P1 XOR C2 = P2. This demonstrates failure of an allowed pipeline; it does not demonstrate recovery of arbitrary composed pipelines. Permutation-only and unkeyed operation choices likewise cannot be assumed to provide confidentiality merely because they are available as encryption operations.
+A reproducible known-plaintext attack on GeneticCipher<BitMode::BYTE, BitwiseXor> recovers every byte of a second equal-length message encrypted under the same secrets: C1 XOR P1 XOR C2 = P2. This demonstrates failure of an allowed pipeline; it does not demonstrate recovery of arbitrary composed pipelines. Permutation-only and unkeyed operation choices likewise cannot be assumed to provide confidentiality merely because they are available as encryption operations.
 
 ## Design gaps found by inspection
 

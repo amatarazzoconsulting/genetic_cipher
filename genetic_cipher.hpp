@@ -2583,7 +2583,7 @@ struct FileChunk {
 // ============================================================================
 // Main Genetic Cipher Class with Full Streaming Support
 // ============================================================================
-template<typename... Operations>
+template<BitMode InitialMode = BitMode::BYTE, typename... Operations>
 class GeneticCipher {
 private:
     static constexpr size_t pqc_transform_count =
@@ -4888,8 +4888,9 @@ public:
     static constexpr size_t operation_count = sizeof...(Operations);
     using operation_list = std::tuple<Operations...>;
 
-    GeneticCipher() : m_data(m_settings.container_chunk_size, m_settings.bit_mode), m_current_encrypted_offset(0) {
-        m_mode_stack.push_back(m_settings.bit_mode);
+    GeneticCipher() : m_data(m_settings.container_chunk_size, InitialMode), m_current_encrypted_offset(0) {
+        m_settings.bit_mode = InitialMode;
+        m_mode_stack.push_back(InitialMode);
     }
     
     explicit GeneticCipher(const EncryptionSettings& settings) 

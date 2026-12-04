@@ -18,6 +18,7 @@ encryption and decryption reproduce the same PRNG choices.
 
 ```cpp
 using Pipeline = genetic_cipher::GeneticCipher<
+    genetic_cipher::BitMode::BYTE,
     genetic_cipher::BufferBitwiseTransform,
     genetic_cipher::RadixDictionaryTransform>;
 ```
