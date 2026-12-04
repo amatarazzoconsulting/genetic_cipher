@@ -1,6 +1,6 @@
 # Example Output Snapshots
 
-Captured from [usage.cpp](usage.cpp) and [operations.cpp](operations.cpp). Each example uses the fixed demonstration values `PASSWORD` and `ELECTRONIC-PASSWORD-DEMO`; they are public test values, not secrets. Ciphertext may differ on later runs.
+Captured from [usage.cpp](usage.cpp) and [operations.cpp](operations.cpp). Each example uses the fixed demonstration values `PASSWORD` and `ELECTRONIC-PASSWORD-DEMO`; they are public test values, not secrets. With these fixed inputs and settings, the current implementation produces deterministic output. The low-bit sample's separate output is in [low_bits_plus_expansion.md](low_bits_plus_expansion.md#runnable-companion-and-captured-output).
 
 Distinct-byte counts and Shannon entropy are descriptive statistics for each short ciphertext sample, not security metrics. See the [security assessment](../SECURITY_ASSESSMENT.md).
 

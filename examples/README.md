@@ -4,7 +4,9 @@ These are the build-validated C++ examples in this directory:
 
 - [usage.cpp](usage.cpp) encrypts public-domain excerpts with the full demo operation stack, prints complete hexdumps and byte statistics, then verifies each round trip.
 - [operations.cpp](operations.cpp) encrypts the same excerpt through 8-bit, 16-bit, and 64-bit container modes and verifies each round trip.
-- [output.md](output.md) contains the captured plaintext, hexdumps, and statistics from a successful run of both programs.
+- [low_bits_plus_expansion.cpp](low_bits_plus_expansion.cpp) runs the low-bit operation stack on three public-domain science-fiction passages.
+- [output.md](output.md) contains captured plaintext, hexdumps, and statistics for the usage and bit-mode examples.
+- [low_bits_plus_expansion.md](low_bits_plus_expansion.md#runnable-companion-and-captured-output) documents the low-bit sample and includes its captured output.
 
 Both examples use the public demonstration values `PASSWORD` and `ELECTRONIC-PASSWORD-DEMO`. Do not reuse them for real data. The byte-frequency and Shannon-entropy figures describe these samples only; they are not measures or guarantees of cryptographic security. See the [security assessment](../SECURITY_ASSESSMENT.md).
 
@@ -14,7 +16,8 @@ Build and run from the repository root:
 
 ```sh
 cmake -S . -B build
-cmake --build build --target usage_example operations_example -j2
+cmake --build build --target usage_example operations_example low_bits_example -j2
 ./build/usage_example
 ./build/operations_example
+./build/low_bits_example
 ```
