@@ -1,7 +1,9 @@
 #include "../genetic_cipher.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -33,9 +35,7 @@ using DemoCipher = genetic_cipher::GeneticCipher<genetic_cipher::BitMode::BYTE,
 void configure(DemoCipher& cipher) {
     cipher.set_password("PASSWORD");
 
-    // Deliberately fixed demo material. This is not a secure key source.
-    const std::vector<std::uint8_t> electronic_password(1024 * 1024, 0xA5);
-    cipher.set_electronic_password(electronic_password);
+    cipher.set_electronic_password("ELECTRONIC-PASSWORD-DEMO");
 
     auto& settings = cipher.settings();
     settings.bit_mode = genetic_cipher::BitMode::BYTE;
@@ -84,32 +84,74 @@ void print_hexdump(const std::vector<std::uint8_t>& bytes) {
     std::cout << std::dec;
 }
 
+void print_statistics(size_t plaintext_size,
+                      const std::vector<std::uint8_t>& ciphertext) {
+    std::array<size_t, 256> frequencies{};
+    for (const auto byte : ciphertext) ++frequencies[byte];
+
+    size_t unique_values = 0;
+    double entropy = 0.0;
+    for (const auto frequency : frequencies) {
+        if (frequency == 0) continue;
+        ++unique_values;
+        const double probability = static_cast<double>(frequency) / ciphertext.size();
+        entropy -= probability * std::log2(probability);
+    }
+
+    std::cout << "Plaintext bytes: " << plaintext_size << '\n'
+              << "Ciphertext bytes: " << ciphertext.size() << '\n'
+              << "Ciphertext/plaintext size ratio: " << std::fixed << std::setprecision(3)
+              << static_cast<double>(ciphertext.size()) / plaintext_size << "x\n"
+              << "Distinct ciphertext byte values: " << unique_values << " / 256\n"
+              << "Ciphertext byte Shannon entropy: " << std::setprecision(3) << entropy
+              << " bits/byte (descriptive only)\n" << std::defaultfloat;
+}
+
 void demonstrate_text_buffer() {
-    const std::string paragraph =
-        "A small text buffer makes a useful demonstration of the data path. "
-        "The program turns these characters into bytes, applies the configured "
-        "operation sequence, and prints the resulting bytes as hexadecimal. "
-        "The hexdump is only a display format; it does not measure or guarantee "
-        "the strength of the transformation.";
-    genetic_cipher::container_t plaintext(4096, genetic_cipher::BitMode::BYTE);
-    plaintext.append_bytes(reinterpret_cast<const std::uint8_t*>(paragraph.data()),
-                           paragraph.size());
+    struct Sample {
+        const char* title;
+        const char* paragraph;
+    };
+    constexpr std::array<Sample, 3> samples{{
+        {"Alice's Adventures in Wonderland",
+         "Alice was beginning to get very tired of sitting by her sister on the bank, "
+         "and of having nothing to do: once or twice she had peeped into the book her "
+         "sister was reading, but it had no pictures or conversations in it."},
+        {"Pride and Prejudice",
+         "It is a truth universally acknowledged, that a single man in possession of "
+         "a good fortune, must be in want of a wife."},
+        {"Moby-Dick",
+         "Call me Ishmael. Some years ago, never mind how long precisely, having little "
+         "or no money in my purse, and nothing particular to interest me on shore, I "
+         "thought I would sail about a little and see the watery part of the world."}
+    }};
 
-    DemoCipher encryptor;
-    configure(encryptor);
-    const auto ciphertext = encryptor.encrypt(plaintext);
-    const auto encrypted_bytes = ciphertext.to_bytes();
+    for (const auto& sample : samples) {
+        const std::string paragraph = sample.paragraph;
+        genetic_cipher::container_t plaintext(4096, genetic_cipher::BitMode::BYTE);
+        plaintext.append_bytes(reinterpret_cast<const std::uint8_t*>(paragraph.data()),
+                               paragraph.size());
 
-    std::cout << "Sample plaintext:\n" << paragraph << "\n\nCiphertext hexdump:\n";
-    print_hexdump(encrypted_bytes);
+        DemoCipher encryptor;
+        configure(encryptor);
+        const auto ciphertext = encryptor.encrypt(plaintext);
+        const auto encrypted_bytes = ciphertext.to_bytes();
 
-    DemoCipher decryptor;
-    configure(decryptor);
-    const auto recovered = decryptor.decrypt(ciphertext).to_bytes();
-    if (recovered != plaintext.to_bytes())
-        throw std::runtime_error("Text-buffer round trip did not recover the input");
-    std::cout << "\nRecovered text:\n"
-              << std::string(recovered.begin(), recovered.end()) << '\n';
+        std::cout << "## " << sample.title << "\n"
+                  << "Password: PASSWORD\nElectronic password: ELECTRONIC-PASSWORD-DEMO\n"
+                  << "Plaintext:\n" << paragraph << "\n\n";
+        print_statistics(paragraph.size(), encrypted_bytes);
+        std::cout << "\nCiphertext hexdump:\n";
+        print_hexdump(encrypted_bytes);
+
+        DemoCipher decryptor;
+        configure(decryptor);
+        const auto recovered = decryptor.decrypt(ciphertext).to_bytes();
+        if (recovered != plaintext.to_bytes())
+            throw std::runtime_error("Text-buffer round trip did not recover the input");
+        std::cout << "Recovered text:\n"
+                  << std::string(recovered.begin(), recovered.end()) << "\n\n";
+    }
 }
 
 void process_files(bool decrypt, const std::filesystem::path& output_directory,

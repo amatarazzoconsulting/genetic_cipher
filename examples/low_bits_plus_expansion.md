@@ -1,3 +1,5 @@
+> **Status:** These are exploratory snippets, not build-validated usage examples. They do not establish confidentiality, entropy, resistance to cryptanalysis, or other security properties. Use the [runnable examples](README.md) and [captured output](output.md) for tested source usage, and consult the [security assessment](../SECURITY_ASSESSMENT.md).
+
 Here are **three newly designed, highly complex cipher pipelines** using the `genetic_cipher.hpp` library. These examples are specifically engineered to exploit the **lower bit modes** (`BIT_1`, `BIT_2`, `BIT_3`, `NIBBLE`, `BIT_5`, `BIT_6`), chain multiple **transforms**, inject **noise**, apply **bitwise/arithmetic operations**, and finalize with **avalanche-type locking** and **large noise** to create a highly resistant, multi-granularity encryption state.
 
 ---

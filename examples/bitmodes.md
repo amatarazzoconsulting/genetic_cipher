@@ -1,4 +1,6 @@
 
+> **Status:** These are exploratory snippets, not build-validated usage examples. They do not establish confidentiality, entropy, resistance to cryptanalysis, or other security properties. Use the [runnable examples](README.md) and [captured output](output.md) for tested source usage, and consult the [security assessment](../SECURITY_ASSESSMENT.md).
+
 Below are **four comprehensive example programs** demonstrating how to leverage these features, with a special focus on push/pop stack mode mutations.
 
 ---

@@ -15,6 +15,7 @@ Source and Examples
 See [polygon shapes and recursive subdivision](SHAPES.md) for the new shape options, settings, and nested push/pop behavior.
 See [usage examples](usage.md) for operation pipelines, settings, mode stacks, deterministic noise, and the CLI demo.
 See [the operation reference](operations.md) for the full operation catalog, reversible buffer transforms, radix dictionary buffer, and nested mode behavior.
+See [runnable C++ examples](examples/README.md) for the example sources and captured hexadecimal output.
 Building the header-based project requires C++20, threads, and OpenSSL 3.5 or newer.
 
 <!-- /coderabbit-ai-generated:v1 -->
