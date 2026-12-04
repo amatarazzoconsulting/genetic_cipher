@@ -3,7 +3,8 @@
 `stary` is a terminal demonstration of the experimental transformations in
 [`genetic_cipher.hpp`](../genetic_cipher.hpp). It supports text, file, and
 directory round trips, but it does **not** provide secure encryption. Do not
-use it to protect sensitive data.
+use it to protect sensitive data. Building it requires OpenSSL 3.5 or newer
+because the shared header includes the optional post-quantum envelope API.
 
 ## Build
 

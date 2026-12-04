@@ -23,6 +23,8 @@
 #ifndef GENETIC_CIPHER_HPP
 #define GENETIC_CIPHER_HPP
 
+#include "pqc_crypto.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -38,6 +40,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -2432,6 +2435,7 @@ struct WordMix {};
 struct TransformXorShift {};
 struct TransformChaCha {};
 struct TransformAES {};
+struct TransformPQC {};
 
 struct PushMode {};
 struct PopMode {};
@@ -2494,11 +2498,26 @@ struct FileChunk {
 template<typename... Operations>
 class GeneticCipher {
 private:
+    static constexpr size_t pqc_transform_count =
+        (size_t{0} + ... + (std::is_same_v<Operations, TransformPQC> ? 1 : 0));
+    static constexpr bool pqc_transform_is_last = [] {
+        if constexpr (sizeof...(Operations) == 0) return false;
+        else return std::is_same_v<
+            std::tuple_element_t<sizeof...(Operations) - 1, std::tuple<Operations...>>,
+            TransformPQC>;
+    }();
+    static_assert(pqc_transform_count == 0 || pqc_transform_count == 1,
+                  "TransformPQC may appear only once");
+    static_assert(pqc_transform_count == 0 || pqc_transform_is_last,
+                  "TransformPQC must be the final operation");
+
     CryptographicPRNG m_prng;
     EncryptionSettings m_settings;
     container_t m_data;
     std::vector<uint8_t> m_user_password;
     std::vector<uint8_t> m_electronic_password;
+    pqc::PKey m_pqc_public_key;
+    pqc::PKey m_pqc_private_key;
     std::vector<std::unique_ptr<ShapeTransform>> m_custom_transforms;
     std::vector<BitMode> m_mode_stack;
     std::array<std::vector<BitMode>, sizeof...(Operations) + 1> m_mode_history;
@@ -4115,6 +4134,88 @@ private:
         else transform->transform(data, ctx);
     }
 
+    void seal_pqc_container(container_t& data) {
+        if (!m_pqc_public_key)
+            throw std::runtime_error("TransformPQC requires an ML-KEM-1024 public key");
+        const auto mode = data.global_mode();
+        const size_t bits = bit_mode_to_size(mode);
+        const size_t elements = data.element_count();
+        constexpr size_t frame_header_size = 4 + 1 + 1 + 8 + 8;
+        if (bits == 0 || bits > 64 || elements > (std::numeric_limits<size_t>::max() - 7) / bits ||
+            elements > std::numeric_limits<uint64_t>::max())
+            throw std::length_error("Container cannot be represented in a PQC envelope");
+
+        const auto elements_data = data.to_elements();
+        if (elements_data.size() != elements)
+            throw std::runtime_error("Container changed while preparing a PQC envelope");
+        const size_t payload_size = bits_to_bytes(elements * bits);
+        if (payload_size > std::numeric_limits<size_t>::max() - frame_header_size ||
+            payload_size > std::numeric_limits<uint64_t>::max())
+            throw std::length_error("Container cannot be represented in a PQC envelope");
+        std::vector<std::uint8_t> payload(payload_size, 0);
+        for (size_t i = 0; i < elements; ++i) {
+            for (size_t bit = 0; bit < bits; ++bit) {
+                if ((elements_data[i] >> (bits - 1 - bit)) & 1U) {
+                    const size_t bit_pos = i * bits + bit;
+                    payload[bit_pos / 8] |= static_cast<std::uint8_t>(1U << (7 - bit_pos % 8));
+                }
+            }
+        }
+        pqc::Bytes framed{'G','C','P','D',1,static_cast<std::uint8_t>(mode)};
+        pqc::put_u64(framed, static_cast<std::uint64_t>(elements));
+        pqc::put_u64(framed, static_cast<std::uint64_t>(payload_size));
+        pqc::append(framed, payload);
+        const auto envelope = pqc::seal(m_pqc_public_key.get(), framed);
+
+        container_t wrapped(m_settings.container_chunk_size, BitMode::BYTE);
+        wrapped.append_bytes(envelope.data(), envelope.size());
+        data = std::move(wrapped);
+    }
+
+    void open_pqc_container(container_t& data) {
+        if (!m_pqc_private_key)
+            throw std::runtime_error("TransformPQC requires an ML-KEM-1024 private key");
+        const auto envelope = data.to_bytes();
+        const auto framed = pqc::open(m_pqc_private_key.get(), envelope);
+        constexpr size_t frame_size = 4 + 1 + 1 + 8 + 8;
+        if (framed.size() < frame_size ||
+            std::memcmp(framed.data(), "GCPD", 4) != 0 || framed[4] != 1)
+            throw std::runtime_error("Invalid PQC container frame");
+
+        size_t pos = 5;
+        const auto mode = static_cast<BitMode>(framed[pos++]);
+        const bool valid_mode =
+            mode == BitMode::BIT_1 || mode == BitMode::BIT_2 ||
+            mode == BitMode::BIT_3 || mode == BitMode::NIBBLE ||
+            mode == BitMode::BIT_5 || mode == BitMode::BIT_6 ||
+            mode == BitMode::BYTE || mode == BitMode::WORD16 ||
+            mode == BitMode::WORD32 || mode == BitMode::WORD64;
+        const size_t bits = bit_mode_to_size(mode);
+        const auto element_count = pqc::get_u64(framed, pos);
+        const auto payload_size = pqc::get_u64(framed, pos);
+        if (!valid_mode || element_count > std::numeric_limits<size_t>::max() ||
+            element_count > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::runtime_error("Invalid PQC container mode or element count");
+        const size_t elements = static_cast<size_t>(element_count);
+        const size_t expected_payload_size = bits_to_bytes(elements * bits);
+        if (payload_size != expected_payload_size || pos > framed.size() ||
+            payload_size != framed.size() - pos)
+            throw std::runtime_error("Invalid PQC container payload length");
+
+        std::vector<std::uint64_t> restored_elements(elements, 0);
+        for (size_t i = 0; i < elements; ++i) {
+            for (size_t bit = 0; bit < bits; ++bit) {
+                const size_t bit_pos = i * bits + bit;
+                if ((framed[pos + bit_pos / 8] >> (7 - bit_pos % 8)) & 1U)
+                    restored_elements[i] |= std::uint64_t{1} << (bits - 1 - bit);
+            }
+        }
+        container_t restored(m_settings.container_chunk_size, mode);
+        if (!restored_elements.empty())
+            restored.append_elements(restored_elements.data(), restored_elements.size());
+        data = std::move(restored);
+    }
+
     // ============================================================================
     // Dispatch: forward operations and their inverses
     // ============================================================================
@@ -4151,6 +4252,7 @@ private:
         else if constexpr (std::is_same_v<T, TransformXorShift>) apply_transform_xorshift(data);
         else if constexpr (std::is_same_v<T, TransformChaCha>) apply_transform_chacha(data);
         else if constexpr (std::is_same_v<T, TransformAES>) apply_transform_aes(data);
+        else if constexpr (std::is_same_v<T, TransformPQC>) seal_pqc_container(data);
         else if constexpr (std::is_same_v<T, PushMode>) apply_push_mode(data);
         else if constexpr (std::is_same_v<T, PopMode>) apply_pop_mode(data);
         else if constexpr (std::is_same_v<T, SwitchMode>) apply_switch_mode(data);
@@ -4221,6 +4323,7 @@ private:
         else if constexpr (std::is_same_v<T, TransformXorShift>) unapply_transform_xorshift(data);
         else if constexpr (std::is_same_v<T, TransformChaCha>) unapply_transform_chacha(data);
         else if constexpr (std::is_same_v<T, TransformAES>) unapply_transform_aes(data);
+        else if constexpr (std::is_same_v<T, TransformPQC>) { }
         else if constexpr (std::is_same_v<T, PushMode>) unapply_push_mode(data);
         else if constexpr (std::is_same_v<T, PopMode>) unapply_pop_mode(data);
         else if constexpr (std::is_same_v<T, SwitchMode>) apply_switch_mode(data);
@@ -4309,47 +4412,57 @@ private:
 
     template<typename T, size_t Index>
     void run_forward(container_t& data) {
-        data.begin_bulk();
-        if constexpr (is_mode_operation<T>) {
+        if constexpr (std::is_same_v<T, TransformPQC>) {
             m_prng.reseed(op_token(Index));
             apply_operation<T>(data);
-        } else if (m_mode_stack.size() > 1) {
-            const BitMode mode = current_mode();
-            m_prng.reseed(op_token(Index) ^ mode_mask_before);
-            apply_mode_xor(data, mode);
-            m_prng.reseed(op_token(Index));
-            apply_operation<T>(data);
-            m_prng.reseed(op_token(Index) ^ mode_mask_after);
-            apply_mode_xor(data, mode);
         } else {
-            m_prng.reseed(op_token(Index));
-            apply_operation<T>(data);
+            data.begin_bulk();
+            if constexpr (is_mode_operation<T>) {
+                m_prng.reseed(op_token(Index));
+                apply_operation<T>(data);
+            } else if (m_mode_stack.size() > 1) {
+                const BitMode mode = current_mode();
+                m_prng.reseed(op_token(Index) ^ mode_mask_before);
+                apply_mode_xor(data, mode);
+                m_prng.reseed(op_token(Index));
+                apply_operation<T>(data);
+                m_prng.reseed(op_token(Index) ^ mode_mask_after);
+                apply_mode_xor(data, mode);
+            } else {
+                m_prng.reseed(op_token(Index));
+                apply_operation<T>(data);
+            }
+            data.end_bulk();
         }
         m_mode_history[Index + 1] = m_mode_stack;
-        data.end_bulk();
     }
 
     template<typename T, size_t Index>
     void run_inverse(container_t& data) {
         m_mode_stack = m_mode_history[Index + 1];
-        data.begin_bulk();
-        if constexpr (is_mode_operation<T>) {
+        if constexpr (std::is_same_v<T, TransformPQC>) {
             m_prng.reseed(op_token(Index));
             apply_reverse_operation<T>(data);
-        } else if (m_mode_stack.size() > 1) {
-            const BitMode mode = current_mode();
-            m_prng.reseed(op_token(Index) ^ mode_mask_after);
-            apply_mode_xor(data, mode);
-            m_prng.reseed(op_token(Index));
-            apply_reverse_operation<T>(data);
-            m_prng.reseed(op_token(Index) ^ mode_mask_before);
-            apply_mode_xor(data, mode);
         } else {
-            m_prng.reseed(op_token(Index));
-            apply_reverse_operation<T>(data);
+            data.begin_bulk();
+            if constexpr (is_mode_operation<T>) {
+                m_prng.reseed(op_token(Index));
+                apply_reverse_operation<T>(data);
+            } else if (m_mode_stack.size() > 1) {
+                const BitMode mode = current_mode();
+                m_prng.reseed(op_token(Index) ^ mode_mask_after);
+                apply_mode_xor(data, mode);
+                m_prng.reseed(op_token(Index));
+                apply_reverse_operation<T>(data);
+                m_prng.reseed(op_token(Index) ^ mode_mask_before);
+                apply_mode_xor(data, mode);
+            } else {
+                m_prng.reseed(op_token(Index));
+                apply_reverse_operation<T>(data);
+            }
+            data.end_bulk();
         }
         m_mode_stack = m_mode_history[Index];
-        data.end_bulk();
     }
 
     template<size_t... Is>
@@ -4410,6 +4523,31 @@ public:
     void set_electronic_password(const std::string& electronic_password) {
         set_electronic_password({reinterpret_cast<const uint8_t*>(electronic_password.data()), 
                                  electronic_password.size()});
+    }
+
+    void set_pqc_public_key(pqc::PKey public_key) {
+        if (!public_key || EVP_PKEY_is_a(public_key.get(), "ML-KEM-1024") != 1)
+            throw std::invalid_argument("Expected an ML-KEM-1024 public key");
+        m_pqc_public_key = pqc::public_only_copy(public_key.get());
+    }
+
+    void set_pqc_private_key(pqc::PKey private_key) {
+        if (!private_key || EVP_PKEY_is_a(private_key.get(), "ML-KEM-1024") != 1)
+            throw std::invalid_argument("Expected an ML-KEM-1024 private key");
+        pqc::PKeyCtx ctx(EVP_PKEY_CTX_new_from_pkey(nullptr, private_key.get(), nullptr));
+        pqc::require(bool(ctx), "ML-KEM private-key validation context creation failed");
+        const int result = EVP_PKEY_private_check(ctx.get());
+        if (result == 0) {
+            ERR_clear_error();
+            throw std::invalid_argument("Expected an ML-KEM-1024 private key");
+        }
+        pqc::require(result == 1, "ML-KEM private-key validation failed");
+        m_pqc_private_key = std::move(private_key);
+    }
+
+    void set_pqc_keypair(pqc::KeyPair keypair) {
+        set_pqc_public_key(std::move(keypair.public_key));
+        set_pqc_private_key(std::move(keypair.private_key));
     }
     
     void add_transform(std::unique_ptr<ShapeTransform> transform) {
@@ -4523,6 +4661,10 @@ public:
         if (target.element_count() == 0) {
             throw std::runtime_error("No data to encrypt");
         }
+        if constexpr (pqc_transform_count != 0) {
+            if (!m_custom_transforms.empty())
+                throw std::logic_error("TransformPQC cannot be combined with custom shape transforms");
+        }
         m_mode_stack.assign(1, target.global_mode());
         m_mode_history[0] = m_mode_stack;
 
@@ -4567,6 +4709,11 @@ public:
     void decrypt_container(container_t& target) {
         if (target.element_count() == 0) {
             throw std::runtime_error("No data to decrypt");
+        }
+        if constexpr (pqc_transform_count != 0) {
+            if (!m_custom_transforms.empty())
+                throw std::logic_error("TransformPQC cannot be combined with custom shape transforms");
+            open_pqc_container(target);
         }
         m_mode_stack.assign(1, target.global_mode());
         m_mode_history[0] = m_mode_stack;

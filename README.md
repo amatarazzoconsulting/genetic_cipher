@@ -13,6 +13,7 @@
 Source and Examples
 
 See [polygon shapes and recursive subdivision](SHAPES.md) for the new shape options, settings, and nested push/pop behavior.
+Building the header-based project requires C++20, threads, and OpenSSL 3.5 or newer.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -54,6 +55,43 @@ int main() {
     return 0;
 }
 ```
+
+## Post-quantum envelope stage
+
+The `TransformPQC` operation wraps the completed in-memory container with
+ML-KEM-1024 and AES-256-GCM. It requires OpenSSL 3.5 or newer with the
+standard ML-KEM-1024 and ML-DSA-87 algorithms available. `TransformPQC` must
+be the final template operation and cannot be combined with runtime-added shape
+transforms, since it replaces the transformed container with an authenticated
+byte envelope. This stage is applied by the normal in-memory and archive /
+streaming APIs; archive directory metadata remains outside the envelope and is
+not authenticated by this stage.
+
+Generate one KEM key pair, use its public key for encryption, and protect the
+private key for decryption:
+
+```cpp
+auto keys = genetic_cipher::pqc::generate_mlkem1024_keypair();
+genetic_cipher::GeneticCipher<genetic_cipher::BitwiseXor,
+                              genetic_cipher::TransformPQC> sender;
+sender.set_password("same transform settings on both sides");
+sender.set_pqc_public_key(std::move(keys.public_key));
+auto ciphertext = sender.encrypt(input);
+
+genetic_cipher::GeneticCipher<genetic_cipher::BitwiseXor,
+                              genetic_cipher::TransformPQC> receiver;
+receiver.set_password("same transform settings on both sides");
+receiver.set_pqc_private_key(std::move(keys.private_key));
+auto recovered = receiver.decrypt(ciphertext);
+```
+
+`generate_mldsa87_keypair()`, `mldsa87_sign()`, and `mldsa87_verify()` expose
+signatures separately; signatures are not automatically attached to envelopes.
+Public keys support DER and PEM import/export. Private key import/export supports
+passphrase-encrypted PKCS#8 DER and PEM and requires a non-empty passphrase.
+PQC support does not make the other experimental transform stages
+cryptographically secure. See [PQC.md](PQC.md) for the envelope layout,
+associated data, key management, signature, archive, and security details.
 
 For applications requiring file I/O, the streaming encryption interface provides a simple yet powerful API that handles large files without loading them entirely into memory. The developer first configures the encryption settings to use interleaved file access mode with a chunk size of 65536 bytes, then adds several input files using add_file, and finally calls save_encrypted with an output filename. The encryption process reads each file in chunks of the configured size, encrypts each chunk independently while maintaining the operation sequence across chunks, and writes the encrypted chunks to the output file while updating the directory with offset information for each file. The resulting encrypted package can be decrypted using the load_encrypted method followed by extract_all_files, which reads the directory from the package header, extracts each encrypted chunk using the stored offsets, decrypts the chunks using the same operation sequence in reverse order, and writes the decrypted data to files in the specified output directory.
 

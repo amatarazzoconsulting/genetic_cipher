@@ -8,7 +8,7 @@ The Genetic Cipher has no established security level comparable to AES-256-GCM o
 
 ## Reproduce
 
-The header requires C++20 and threads. The optional comparison requires OpenSSL development headers and libcrypto (tested with GCC 15.2.0 and OpenSSL 3.5.5).
+The header requires C++20, threads, and OpenSSL 3.5 or newer (tested with GCC 13.3.0 and OpenSSL 3.5.8). OpenSSL 3.5 supplies the ML-KEM-1024 and ML-DSA-87 operations used by the optional post-quantum envelope API.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSECURITY_COMPARISON=ON
@@ -58,7 +58,13 @@ A reproducible known-plaintext attack on GeneticCipher<BitwiseXor> recovers ever
 
 ## Next design step
 
-Use a maintained cryptographic library's authenticated encryption interface, with per-message nonces, an established password KDF and salt when passwords are used, and a versioned envelope that authenticates metadata. Retrofitting that envelope changes the existing deterministic ciphertext format and wrong-key behavior; it requires an explicit compatibility/migration design. These tests repair reversibility and padding without silently redesigning the format.
+The optional `TransformPQC` terminal stage now wraps the full in-memory
+container in an ML-KEM-1024 + HKDF-SHA384 + AES-256-GCM envelope. ML-DSA-87 key
+generation and detached signing/verification are also exposed. This does not
+retrofit or validate the experimental transform-only pipeline; archive
+directory metadata remains outside the authenticated envelope, and archive
+path handling, interoperability, provider variations, and cryptographic review
+remain outstanding. Do not infer production readiness from the round-trip tests.
 
 ## Primary references
 
