@@ -1,11 +1,13 @@
-> **Status:** These are exploratory snippets, not build-validated usage examples. They do not establish confidentiality, entropy, resistance to cryptanalysis, or other security properties. Use the [runnable examples](README.md) and [captured output](output.md) for tested source usage, and consult the [security assessment](../SECURITY_ASSESSMENT.md).
+> **Status:** The snippets below are conceptual sketches. Build-validated programs and reports for all three named pipelines are [MicroBitCrusher](micro_bit_crusher.md), [SubByteLabyrinth](sub_byte_labyrinth.md), and [OmniModeEntropyForge](omni_mode_entropy_forge.md). These experiments establish no confidentiality, entropy, resistance to cryptanalysis, or other security properties; see the [security assessment](../SECURITY_ASSESSMENT.md).
 
-Here are **three newly designed, highly complex cipher pipelines** using the `genetic_cipher.hpp` library. These examples are specifically engineered to exploit the **lower bit modes** (`BIT_1`, `BIT_2`, `BIT_3`, `NIBBLE`, `BIT_5`, `BIT_6`), chain multiple **transforms**, inject **noise**, apply **bitwise/arithmetic operations**, and finalize with **avalanche-type locking** and **large noise** to create a highly resistant, multi-granularity encryption state.
+These are three experimental pipelines using the `genetic_cipher.hpp` library. They combine lower-width container modes, bitwise and arithmetic operations, permutations, noise stages, and avalanche-style mixing for demonstration only. The mode comments in the sketches are illustrative: `PushMode` selects a pseudorandom supported mode and does not guarantee a specific width sequence.
 
 ---
 
 ### Cipher 1: `MicroBitCrusher` (Focus: Ultra-Low Bit Modes)
 This cipher operates at the absolute lowest levels of data granularity (`BIT_1` to `BIT_3`). It uses stack-based mode mutation to apply different bitwise and arithmetic operations at each granularity level, finishing with a heavy avalanche and impulse noise lock.
+
+Runnable implementation and output report: [micro_bit_crusher.cpp](micro_bit_crusher.cpp), [micro_bit_crusher.md](micro_bit_crusher.md).
 
 ```cpp
 #include "genetic_cipher.hpp"
@@ -57,6 +59,8 @@ void example_micro_bit_crusher() {
 ### Cipher 2: `SubByteLabyrinth` (Focus: NIBBLE, BIT_5, BIT_6)
 This cipher targets the "awkward" non-byte-aligned modes (`NIBBLE`, `BIT_5`, `BIT_6`). It combines geometric shape transforms with arithmetic multiplication and finalizes with quantum-level noise locking.
 
+Runnable implementation and output report: [sub_byte_labyrinth.cpp](sub_byte_labyrinth.cpp), [sub_byte_labyrinth.md](sub_byte_labyrinth.md).
+
 ```cpp
 #include "genetic_cipher.hpp"
 #include <iostream>
@@ -105,7 +109,9 @@ void example_subbyte_labyrinth() {
 ---
 
 ### Cipher 3: `OmniModeEntropyForge` (Focus: All Lower Modes + Massive Final Lock)
-This is the "kitchen sink" cipher. It systematically pushes through **every single lower bit mode** (`BIT_1` → `BIT_2` → `BIT_3` → `NIBBLE` → `BIT_5` → `BIT_6`), applies targeted operations at each level, and then cleanly unwinds the stack before applying a massive, structured noise avalanche lock.
+This pipeline starts in `BIT_1`, includes several mode-stack operations, and then applies avalanche and structured-noise stages. Its `PushMode` operations do not systematically traverse every lower bit mode.
+
+Runnable implementation and output report: [omni_mode_entropy_forge.cpp](omni_mode_entropy_forge.cpp), [omni_mode_entropy_forge.md](omni_mode_entropy_forge.md).
 
 ```cpp
 #include "genetic_cipher.hpp"
@@ -168,20 +174,20 @@ void example_omni_mode_entropy_forge() {
 
 ### Key Design Principles Used in These Ciphers:
 
-1. **Granularity-Specific Operations**: 
-   - Arithmetic operations (`ArithmeticAdd`, `ArithmeticSub`, `ArithmeticMul`) are incredibly powerful at lower bit modes (like `BIT_3` or `BIT_6`) because carry/borrow bits propagate across non-standard boundaries, creating complex, non-linear diffusion that is hard to cryptanalyze.
-   - Bitwise operations (`BitwiseGrayCode`, `BitwiseSwapNibbles`) are applied exactly where they make geometric or logical sense (e.g., Gray code at `BIT_2`, Nibble swap at `NIBBLE`).
+1. **Granularity-Specific Operations**:
+    - Arithmetic and bitwise operations mutate values within the element width; their names do not imply a cryptographic security property.
+    - Some names are historical: in this implementation `BitwiseAnd` is an odd-multiplier mix and `BitwiseOr` is a keystream XOR. See the per-pipeline reports for details.
 
-2. **Stack-Based Mode Mutation (`PushMode` / `PopMode`)**: 
-   - Instead of hardcoding a single mode, the cipher *evolves* its operating granularity during the pipeline. `PushMode` derives a new mode from the keystream, ensuring that the sequence of modes is deterministic for decryption but unpredictable to an attacker without the password.
+2. **Stack-Based Mode Mutation (`PushMode` / `PopMode`)**:
+    - `PushMode` selects a supported mode using the seeded PRNG and records it for decryption. This is reversible behavior, not a security guarantee or a fixed mode progression.
 
-3. **Noise as a Cryptographic Primitive**: 
-   - Noise operations in this library are **keystream-driven and self-inverse**. This means injecting `NoiseChaotic` or `NoiseQuantum` mid-pipeline adds massive entropy and resists statistical analysis, while still perfectly reversing during decryption.
+3. **Noise Operations**:
+    - Noise operations flip existing bits and are replayed during decryption. They do not add entropy to the key or increase the buffer length.
 
-4. **Avalanche & Large Noise Locking**: 
-   - Placing `Avalanche` followed by a heavy noise operation (`NoiseImpulse`, `NoiseQuantum`, or `NoiseStructured`) at the **very end** of the encryption pipeline acts as a "locking" mechanism. It ensures the final ciphertext has maximum entropy, no discernible patterns, and that any single-bit tampering will catastrophically fail decryption (due to the avalanche effect propagating backward through the noise during the decryption phase).
+4. **Avalanche and Structured Noise**:
+    - These stages modify values in place. They do not authenticate ciphertext, reject tampering, or establish a security level.
 
-*Compilation Note: Compile with `g++ -std=c++17 -O3` (or `c++20`) to allow the compiler to fully unroll and optimize the `if constexpr` template metaprogramming and bit-packing logic inherent in these lower-bit-mode operations.*
+*Compilation note: This project uses C++20. Build the runnable examples through the CMake instructions in [examples/README.md](README.md).*
 
 ## Runnable Companion and Captured Output
 
