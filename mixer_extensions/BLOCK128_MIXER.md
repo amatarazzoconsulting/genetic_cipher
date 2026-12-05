@@ -1,5 +1,4 @@
-# The Block Pair Mixer Transform
-
+# The Block Pair Mixer
 ## A Large-Block Transform with Settings as Template Parameters
 
 ---
