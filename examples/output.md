@@ -14,23 +14,23 @@ Plaintext:
 Alice was beginning to get very tired of sitting by her sister on the bank, and of having nothing to do: once or twice she had peeped into the book her sister was reading, but it had no pictures or conversations in it.
 ```
 
-Statistics: 218 plaintext bytes, 218 ciphertext bytes, 1.000x size ratio, 143 distinct ciphertext byte values, 6.989 bits/byte Shannon entropy.
+Statistics: 218 plaintext bytes, 218 ciphertext bytes, 1.000x size ratio, 145 distinct ciphertext byte values, 7.018 bits/byte Shannon entropy.
 
 ```text
-00000000  b3 e5 63 61 f7 94 f4 cd e8 bb fb d6 09 a0 b5 f2  |..ca............|
-00000010  bd 04 fc cf 60 05 e4 5a 34 47 c0 20 b4 ae 56 ce  |....`..Z4G. ..V.|
-00000020  67 1d 48 01 af ed 0d 94 1b 3f f9 2f 12 3b b0 18  |g.H......?./.;..|
-00000030  de 4b ad 95 77 dc eb a1 1b f0 1b 44 98 58 21 3b  |.K..w......D.X!;|
-00000040  9d f4 7f 68 54 3e d2 87 75 b1 a3 1c f3 28 90 a4  |...hT>..u....(..|
-00000050  e5 73 8e 03 9d aa 7d 03 f7 81 0f b4 0a 25 a3 6a  |.s....}......%.j|
-00000060  3a ad 48 b1 d9 97 b9 9e f8 0a 9f 5c bf d8 d2 c9  |:.H........\....|
-00000070  67 a9 67 b3 f7 7d f5 20 70 e5 ba a3 e6 b4 86 5c  |g.g..}. p......\|
-00000080  a3 05 cf 71 45 4d 6c dc 89 02 43 eb dd 3e f7 52  |...qEMl...C..>.R|
-00000090  05 03 c0 4f 6b a6 ba 64 fe a9 51 aa 1b af 2e d0  |...Ok..d..Q.....|
-000000a0  39 dc 4f ec 93 45 94 3a f1 b8 2f bf b9 e5 42 4f  |9.O..E.:../...BO|
-000000b0  8d 1d 6e 7b 0d 48 88 ae c2 47 ee 5d ee 0d ab ee  |..n{.H...G.]....|
-000000c0  13 86 fe 13 5b 3b 19 88 a4 4b dd 8f bf 2f a2 05  |....[;...K.../..|
-000000d0  ab 14 e6 99 7e 90 d1 e4 3a b6                    |....~...:.|
+00000000  15 f1 dc 00 f1 de d1 b4 38 d1 02 a6 43 b6 6c 56  |........8...C.lV|
+00000010  5f 48 ea b6 33 9d 31 45 2d 87 93 fc ec 07 a9 6c  |_H..3.1E-......l|
+00000020  53 54 a9 21 6f 75 10 cf db 08 dd 0e 88 c2 d6 24  |ST.!ou.........$|
+00000030  03 f4 40 f1 03 f1 cf 26 57 e9 5b 9c 8f 55 29 f3  |..@....&W.[..U).|
+00000040  19 55 67 6a f0 a9 77 4b 64 11 6f fa 0a 5a 73 03  |.Ugj..wKd.o..Zs.|
+00000050  c6 c1 5b 7e 6b 42 38 d4 c2 f4 05 10 89 06 28 76  |..[~kB8.......(v|
+00000060  5d 28 46 78 96 05 96 0e 4d ce a5 47 b4 86 f6 0a  |](Fx....M..G....|
+00000070  05 7b aa 2b bb 61 f4 e9 34 41 96 ad e8 b5 1c 01  |.{.+.a..4A......|
+00000080  e5 28 e4 b5 06 70 a8 92 6b cd fe cf 67 f4 7d 4f  |.(...p..k...g.}O|
+00000090  d8 78 fe 7c 0d 48 2b 75 9f ab c5 3f ed 83 63 72  |.x.|.H+u...?..cr|
+000000a0  7d 8c e6 09 1c 82 e5 8a a7 eb 83 d1 fb 01 28 54  |}.............(T|
+000000b0  a3 0d 28 49 b7 3f 06 56 e4 0c fd 19 ca e6 17 7b  |..(I.?.V.......{|
+000000c0  ae 94 94 7d 34 45 0e 0e be 4e 64 eb 4e a9 2c 70  |...}4E...Nd.N.,p|
+000000d0  c1 4a 11 86 4e 99 90 a6 69 1a                    |.J..N...i.|
 ```
 
 ### Pride and Prejudice
@@ -41,17 +41,17 @@ Plaintext:
 It is a truth universally acknowledged, that a single man in possession of a good fortune, must be in want of a wife.
 ```
 
-Statistics: 117 plaintext bytes, 117 ciphertext bytes, 1.000x size ratio, 93 distinct ciphertext byte values, 6.447 bits/byte Shannon entropy.
+Statistics: 117 plaintext bytes, 117 ciphertext bytes, 1.000x size ratio, 89 distinct ciphertext byte values, 6.372 bits/byte Shannon entropy.
 
 ```text
-00000000  77 f2 44 e3 55 3d ac ef 82 ac a4 48 44 03 51 64  |w.D.U=.....HD.Qd|
-00000010  29 eb d3 b7 08 45 eb c3 8f e7 bf 7c 51 31 20 6f  |)....E.....|Q1 o|
-00000020  7c 84 da 4b 07 43 13 ec d7 8d cc 27 8b 18 ac ec  ||..K.C.....'....|
-00000030  01 8f 4a ff 53 c5 ab c2 72 6b 33 d1 de 23 2f de  |..J.S...rk3..#/.|
-00000040  e5 90 b6 38 91 9c d9 35 9f ef 57 f4 46 07 6e 3f  |...8...5..W.F.n?|
-00000050  a9 1e 97 dd 42 de 04 f2 20 ab 74 2b d4 08 70 f4  |....B.... .t+..p.|
-00000060  80 94 cd 0e 99 db 7f c8 8d 09 cb a7 94 a7 dd d3  |................|
-00000070  2b 88 7b 43 5f                                   |+.{C_|
+00000000  cd de 8c 5e 1a 28 54 39 c7 e2 58 a4 13 62 6f 52  |...^.(T9..X..boR|
+00000010  5f a3 77 d0 b4 15 35 f3 15 57 41 bb 78 4e 57 f5  |_.w...5..WA.xNW.|
+00000020  0c d9 ef 54 4c a4 4b 6e 2b 0c 40 d6 74 f1 44 1e  |...TL.Kn+.@.t.D.|
+00000030  76 3a 37 48 22 77 66 82 9b ed a0 68 9a 0f 84 f1  |v:7H"wf....h....|
+00000040  d6 03 14 a1 2d 00 5c 1d 61 84 41 45 a6 78 30 e8  |....-.\.a.AE.x0.|
+00000050  f5 91 9b e2 27 82 39 db 7d c8 12 a4 d1 94 40 d5  |....'.9.}.....@.|
+00000060  ed de 91 ac 74 34 6c 55 e2 fa 37 73 9b cf 9a 3b  |....t4lU..7s...;|
+00000070  fa e1 ff fc 76                                   |....v|
 ```
 
 ### Moby-Dick
@@ -62,24 +62,24 @@ Plaintext:
 Call me Ishmael. Some years ago, never mind how long precisely, having little or no money in my purse, and nothing particular to interest me on shore, I thought I would sail about a little and see the watery part of the world.
 ```
 
-Statistics: 226 plaintext bytes, 226 ciphertext bytes, 1.000x size ratio, 145 distinct ciphertext byte values, 6.998 bits/byte Shannon entropy.
+Statistics: 226 plaintext bytes, 226 ciphertext bytes, 1.000x size ratio, 156 distinct ciphertext byte values, 7.141 bits/byte Shannon entropy.
 
 ```text
-00000000  d7 f2 54 43 1f d7 4b bb d6 82 56 2f 02 08 75 31  |..TC..K...V/..u1|
-00000010  77 3c 4a c0 d6 45 d4 85 5d e8 9b 07 0e 57 67 7c  |w<J..E..]....Wg||
-00000020  17 d0 66 42 df 1c 75 5f 61 66 39 ba aa 3d 2c fc  |..fB..u_af9..=,.|
-00000030  66 8d c9 d1 e5 2b fa 7f 50 df 41 38 92 df 16 ef  |f....+..P.A8....|
-00000040  6f 73 ce aa eb 28 45 f3 7b 60 55 fe d5 0e dc 79  |os...(E.{`U....y|
-00000050  90 5c 77 ed fe d7 f6 35 26 18 a3 28 02 ca eb 68  |.\w....5&..(...h|
-00000060  a9 bc 4e d2 52 d3 ef ff 06 45 3c b1 6a 86 b1 5c  |..N.R....E<.j..\|
-00000070  93 2f 27 6b 6b bc 22 41 0c 2b 2f 45 8e 94 13 f3  |./'kk."A.+/E....|
-00000080  4b 21 7c 2f 67 33 3a fc 64 9c 4a 11 53 b5 1a 18  |K!|/g3:.d.J.S...|
-00000090  67 f2 9e 3e 24 96 43 69 d1 11 41 ea 6c be 12 62  |g..>$.Ci..A.l..b|
-000000a0  cd 7f ad 76 b2 f2 db 6c 93 69 2e 85 4e 9f 12 5b  |...v...l.i..N..[|
-000000b0  e5 96 75 7a 53 ec b7 2b 1e 29 cd 79 48 40 b0 2c  |..uzS..+.).yH@.,|
-000000c0  9e 96 d6 13 f7 b4 b3 d7 4e 26 3e 93 c0 c3 bb 78  |........N&>....x|
-000000d0  a5 77 72 24 62 c0 96 d4 30 6d 93 96 14 28 93 6b  |.wr$b...0m...(.k|
-000000e0  63 62                                            |cb|
+00000000  89 bf e5 eb bb 3b 52 b0 44 69 46 51 ad e6 57 48  |.....;R.DiFQ..WH|
+00000010  93 c1 c6 cd bb d6 1a f9 c3 98 04 90 95 5f 08 60  |............._.`|
+00000020  ea 96 53 ed 5f 10 cd ac c6 ab 8f 42 a0 59 b3 ef  |..S._......B.Y..|
+00000030  e8 50 aa ae 2e f5 15 51 41 24 97 e1 82 63 12 9f  |.P.....QA$...c..|
+00000040  9d 16 d2 b7 54 da be 1a dd f7 fd 88 06 fc 29 c6  |....T.........).|
+00000050  c5 25 ef db 53 58 04 fb ce 18 63 80 e0 61 8d 6e  |.%..SX....c..a.n|
+00000060  fc ca f0 66 fb 5d 3f b3 df d1 96 bf 3e 22 11 31  |...f.]?.....>".1|
+00000070  ed 14 9d 94 d9 f4 d5 9f 8d ba 1b f2 f6 15 9e 5b  |...............[|
+00000080  39 db 3c 62 21 f2 fa 53 8c 49 81 86 ec 82 56 c0  |9.<b!..S.I....V.|
+00000090  ec c6 60 0c a5 c4 5a a6 06 67 eb c1 fa c1 ea 42  |..`...Z..g.....B|
+000000a0  5f 4f b6 8e b5 08 47 a0 91 c1 cf b5 c7 1b a4 9d  |_O....G.........|
+000000b0  a0 51 47 f1 40 50 12 2c 4d d4 e9 c0 3b 72 f9 5e  |.QG.@P.,M...;r.^|
+000000c0  51 d1 c9 42 a8 7a 11 58 70 87 38 a5 d6 a2 2f 60  |Q..B.z.Xp.8.../`|
+000000d0  e6 ec 03 16 72 47 b4 2f 3d 55 9b 6a 50 9f 24 c3  |....rG./=U.jP.$.|
+000000e0  21 e5                                            |!.|
 ```
 
 ## `operations_example`

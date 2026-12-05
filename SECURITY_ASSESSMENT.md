@@ -42,7 +42,7 @@ Synthetic 4 KiB incrementing bytes; fixed test secrets; no customer data. Sixtee
 | Same input and keys repeats ciphertext | Yes | Yes | Same nonce repeats; distinct nonces differ | Same nonce repeats; distinct nonces differ |
 | Reject changed ciphertext | No | No | Yes | Yes |
 | Reject wrong key | No | No | Yes | Yes |
-| Mean payload bits changed | 0.003% | 4.635% | 0.003% | 0.003% |
+| Mean payload bits changed | 0.003% | 50.051% | 0.003% | 0.003% |
 
 The established AEAD ciphers use a distinct nonce per encryption in normal operation. The comparison deliberately holds nonce/key constant ONLY for differential measurements; never reuse those fixed synthetic fixtures in an application. The table measures payload bits, excluding authentication tags. Local bit changes are expected for counter/stream encryption and do not indicate weakness when ciphertext is authenticated. The observed Genetic diffusion percentage describes this sample, not an attack cost or a security rating.
 

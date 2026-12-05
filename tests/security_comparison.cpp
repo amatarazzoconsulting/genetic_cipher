@@ -49,7 +49,7 @@ bool open(const EVP_CIPHER* cipher, Sealed s, Bytes& p, bool wrong = false) {
     bool ok = EVP_DecryptFinal_ex(ctx.get(), p.data()+n, &tail) == 1;
     if (ok) p.resize(n+tail); else p.clear(); return ok;
 }
-template<class C> void profile(const char* name, const Bytes& p) {
+template<class C> void profile(const char* name, const Bytes& p, double minimum_diffusion_percent = 0) {
     const auto start = std::chrono::steady_clock::now();
     auto a = genetic<C>(p);
     double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
@@ -63,14 +63,16 @@ template<class C> void profile(const char* name, const Bytes& p) {
         auto q = p; q[i] ^= uint8_t(1u << (i % 8));
         changed += distance(a, genetic<C>(q));
     }
-    std::cout << name << ": plaintext bit change=" << changed/16/(p.size()*8)*100
+    const double diffusion_percent = changed / 16 / (p.size() * 8) * 100;
+    require(diffusion_percent >= minimum_diffusion_percent);
+    std::cout << name << ": plaintext bit change=" << diffusion_percent
               << "%, deterministic=yes, tamper/wrong-key rejection=no, encryption=" << ms << " ms\n";
 }
 int main() {
     std::cout << OpenSSL_version(OPENSSL_VERSION) << "\n" << std::fixed << std::setprecision(3);
     Bytes p(4096); for (size_t i=0; i<p.size(); ++i) p[i]=uint8_t(i);
     profile<GeneticCipher<BitMode::BYTE, BitwiseXor>>("Genetic XOR only",p);
-    profile<GeneticCipher<BitMode::BYTE, SquareTransform,CircleTransform,Scatter,Diffuse,BitwiseXor>>("Genetic README pipeline",p);
+    profile<GeneticCipher<BitMode::BYTE, SquareTransform,CircleTransform,Scatter,Diffuse,BitwiseXor>>("Genetic README pipeline",p,45.0);
     // Demonstrate known-plaintext recovery from a supported XOR-only pipeline.
     auto a=genetic<GeneticCipher<BitMode::BYTE, BitwiseXor>>(p);
     Bytes secret(p.size(),0xA5), recovered(secret.size());

@@ -48,8 +48,9 @@ auto recovered = reader.decrypt(encrypted);
 ```
 
 `Scatter` applies PRNG-driven permutations to element positions. The number of
-permutation passes is controlled by `scatter_passes`. `Diffuse` combines
-neighboring elements and rotates the result for `diffusion_rounds` passes.
+permutation passes is controlled by `scatter_passes`. `Diffuse` adds rotated,
+width-bounded neighboring values in both directions for `diffusion_rounds`
+passes; modular carries can mix changes across bit positions.
 Scatter changes where values appear; diffusion changes their values. Their
 purpose here is to demonstrate reversible processing stages, not to promise
 confidentiality or defeat statistical or cryptanalytic attacks.

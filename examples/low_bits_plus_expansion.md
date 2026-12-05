@@ -84,7 +84,7 @@ void example_subbyte_labyrinth() {
         genetic_cipher::BitwiseAnd,              // Masking operation to increase non-linearity
         
         genetic_cipher::PopMode,                 // [STACK: BIT_6 -> BIT_5]
-        genetic_cipher::Diffuse,                 // Standard avalanche diffusion at 5-bit level
+        genetic_cipher::Diffuse,                 // Reversible neighbor additions with carries at 5-bit width
         
         genetic_cipher::PopMode,                 // [STACK: BIT_5 -> NIBBLE]
         genetic_cipher::ChaosInject,             // FINAL LOCKING: Inject deterministic chaos into the state

@@ -73,7 +73,7 @@ their names do not imply a cryptographic security property.
 | --- | --- |
 | `Scatter` | PRNG-driven element permutation; inverse restores the original order. |
 | `Shuffle` | PRNG-driven shuffle of element positions; inverse unshuffles. |
-| `Diffuse` | Reversible neighbor-based value mixing for the configured diffusion rounds. |
+| `Diffuse` | Reversible, width-bounded modular additions with rotated neighbors in both directions. |
 | `Mix` | Reversible element-value mixing. |
 | `Permute` | PRNG-driven permutation of element positions. |
 | `Rotate` | PRNG-driven rotation of element positions. |

@@ -3253,18 +3253,21 @@ private:
         for (size_t k = perms.size(); k-- > 0;) perm_unapply(data, perms[k]);
     }
 
-    // Cumulative chain in both directions: one changed element reaches every other
-    // element within a single round. The previous one-step neighbour XOR diffused a
-    // single position per round, which is why a one-bit change barely spread.
+    // Reversible neighbor mixing uses modular carries to spread changes between
+    // bit positions as well as across elements.
     void apply_diffuse(container_t& data) {
         size_t n = data.element_count();
         if (n < 2) return;
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
         for (size_t round = 0; round < m_settings.diffusion_rounds; ++round) {
             for (size_t i = 1; i < n; ++i) {
-                data.set_element(i, data.get_element(i) ^ data.get_element(i - 1));
+                const uint64_t feedback = rotl_within(data.get_element(i - 1), 1, bits);
+                data.set_element(i, (data.get_element(i) + feedback) & mask);
             }
             for (size_t i = n - 1; i-- > 0;) {
-                data.set_element(i, data.get_element(i) ^ data.get_element(i + 1));
+                const uint64_t feedback = rotl_within(data.get_element(i + 1), 1, bits);
+                data.set_element(i, (data.get_element(i) + feedback) & mask);
             }
         }
     }
@@ -3272,12 +3275,16 @@ private:
     void unapply_diffuse(container_t& data) {
         size_t n = data.element_count();
         if (n < 2) return;
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
         for (size_t round = m_settings.diffusion_rounds; round-- > 0;) {
-            for (size_t i = 0; i + 1 < n; ++i) {
-                data.set_element(i, data.get_element(i) ^ data.get_element(i + 1));
+            for (size_t i = 1; i < n; ++i) {
+                const uint64_t feedback = rotl_within(data.get_element(i), 1, bits);
+                data.set_element(i - 1, (data.get_element(i - 1) - feedback) & mask);
             }
             for (size_t i = n; i-- > 1;) {
-                data.set_element(i, data.get_element(i) ^ data.get_element(i - 1));
+                const uint64_t feedback = rotl_within(data.get_element(i - 1), 1, bits);
+                data.set_element(i, (data.get_element(i) - feedback) & mask);
             }
         }
     }

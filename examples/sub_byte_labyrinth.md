@@ -18,7 +18,7 @@ This example applies the documented `SubByteLabyrinth` stack to H. G. Wells's pu
 | 7 | `ArithmeticMul` | Multiplies each element by an odd generated factor modulo its width. |
 | 8 | `BitwiseAnd` | Despite its name, multiplies by an odd factor modulo the element width; the inverse uses a modular inverse. |
 | 9 | `PopMode` | Applies a reversible mask and pops the active mode when possible. |
-| 10 | `Diffuse` | Applies repeated forward and reverse neighboring-element XOR sweeps. |
+| 10 | `Diffuse` | Applies repeated forward and reverse neighboring-element additions with width-bounded rotations, allowing carries to mix bit positions. |
 | 11 | `PopMode` | Applies a reversible mask and pops the active mode when possible. |
 | 12 | `ChaosInject` | XORs generated values into pseudorandomly selected existing elements. |
 | 13 | `NoiseQuantum` | Selects each existing bit for flipping with a 25% probability. |
@@ -31,7 +31,7 @@ The passage is appended to a `NIBBLE` container. The two mode pushes select pseu
 
 ## Input and Output
 
-Input: 355 bytes. Output: 355 bytes (`1.000x`). The ciphertext contains 179 distinct byte values and has a sample Shannon entropy of 7.304 bits per byte. These describe this short output; they are not security measurements.
+Input: 355 bytes. Output: 355 bytes (`1.000x`). The ciphertext contains 194 distinct byte values and has a sample Shannon entropy of 7.394 bits per byte. These describe this short output; they are not security measurements.
 
 Plaintext:
 
@@ -42,29 +42,29 @@ The Time Traveller (for so it will be convenient to speak of him) was expounding
 Ciphertext hexdump:
 
 ```text
-00000000  90 79 84 35 04 44 83 09 3a 4d 74 eb db a5 45 20
-00000010  21 a5 50 0e 9b ce 6d e7 1f 7d ff a0 81 a0 ce e4
-00000020  6f 1e 27 84 c0 2c be fe a3 f5 57 9d 60 3b a3 15
-00000030  3b 4b 73 21 c1 a9 d7 05 20 c0 60 74 c9 bb 92 76
-00000040  c8 f7 af 58 1b 25 b5 68 ab 04 9f 52 df 8c 07 04
-00000050  d1 59 6f 9b 45 37 bc 55 9a a0 e5 75 82 a6 52 a1
-00000060  52 d5 e7 45 36 8c d4 f5 d5 c8 6f da d5 e1 65 fc
-00000070  5a 11 3e d9 d0 9e 25 a1 f4 84 4b 34 47 48 33 02
-00000080  d4 8d 47 b2 fe 0a c0 df ca 6c 59 7d 59 6e 83 0c
-00000090  74 19 fe 91 e4 55 ca e0 a2 ab 19 81 cd 0e 16 3c
-000000a0  50 ac f0 f4 3d f9 94 81 45 52 a3 5b 28 c7 4a 58
-000000b0  e4 d3 e2 69 ff 87 93 8f 70 14 62 6a d0 3a 7c 36
-000000c0  cc 9f 50 e2 14 c2 b0 f6 b5 01 73 03 8b e8 06 7d
-000000d0  eb 62 c9 04 1f c2 1e d1 fa f6 1c 24 8b c2 7a eb
-000000e0  ad 7d 7d 75 51 39 69 94 af 33 cc d7 56 7a 2b b5
-000000f0  92 a5 05 49 02 24 1e b5 40 80 e2 37 87 9e 7a 99
-00000100  66 d4 23 8d 10 e4 c0 6a 28 76 ac 07 e7 84 65 d4
-00000110  8c a8 cc 38 15 7e ff cd ba 12 42 56 46 f0 07 7c
-00000120  28 42 11 d7 de 35 1e 6c d0 4d 1f 67 df 1b d7 4d
-00000130  b5 98 b3 11 36 a5 b7 4a 14 5b fe 98 7d e5 9e 7b
-00000140  ec 9c db ea 51 a5 52 02 ea 55 49 cf 80 75 53 aa
-00000150  97 44 b7 3c ae 8c c0 b3 03 fa 8a e5 ec 55 a6 c9
-00000160  60 43 99
+00000000  ce ae 49 e5 e8 35 85 9f 5e 3b bf a0 f8 64 22 75
+00000010  12 42 bf 49 44 0f e5 14 6d b6 73 b3 ca ec ac 3a
+00000020  46 4b 8b f9 c5 43 73 95 0d 02 04 a4 d5 49 c2 ad
+00000030  6c fd 60 b5 18 b3 76 7e 35 06 f7 e1 aa 33 f9 c4
+00000040  7b 71 19 ab 89 42 70 d8 14 7d c6 50 ed 96 ac 5b
+00000050  be 5e 8f 7e a4 1a 66 c8 44 bd d2 cd 2b a1 c7 88
+00000060  7e 16 9c 51 e2 7c 40 e9 3b 3b 79 d0 20 a6 6e 07
+00000070  af 22 2b 90 d3 c0 41 e4 eb 14 1f 60 2d 4c 9c a2
+00000080  12 a4 97 c0 47 da 32 b4 1a 61 50 06 75 4d 20 60
+00000090  3d bb 3d 89 fa c6 e8 2b 5d 72 13 96 d0 69 5d 49
+000000a0  38 08 c5 d9 92 4a 29 36 23 a4 2d 65 78 77 ab 8f
+000000b0  2d d0 f3 06 34 16 50 c4 ca 23 4f 7f 65 f3 23 62
+000000c0  35 75 d6 75 bb 4e fc a0 31 b3 f2 6b aa e0 11 cc
+000000d0  50 11 16 a5 64 e7 d3 1b d4 50 b5 a9 df 8e 09 40
+000000e0  c9 a3 3d ee b2 3c 05 12 94 26 72 b4 b0 10 ca 29
+000000f0  67 1a da e6 d5 0e 7a b8 14 45 08 fb a2 c8 e9 f8
+00000100  be 3b 4f c4 28 76 75 b6 ab 05 d0 98 32 47 3c 9c
+00000110  53 e7 56 7f ca 91 11 65 1b fe 6b a1 98 fd 98 7f
+00000120  26 49 20 77 0b 72 b1 c6 03 1a 92 43 7f 7b f7 55
+00000130  a0 bb 76 34 ac d9 48 9d f2 63 43 bf 9c 3e 51 06
+00000140  7f 58 14 5a fa d7 cd ea d9 ce 6b 02 8a 99 20 24
+00000150  3c 2a c7 b7 82 c9 cc 47 2e 12 72 b3 69 19 d8 4f
+00000160  40 19 88
 ```
 
 Round trip: passed.
