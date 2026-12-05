@@ -2825,6 +2825,44 @@ private:
         return (bits >= 64) ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
     }
 
+    static uint64_t random_element_value(
+        CryptographicPRNG& prng,
+        size_t bits,
+        bool nonzero = false)
+    {
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument(
+                "Random element width must be 1..64 bits");
+    
+        const uint64_t mask = element_mask(bits);
+        uint64_t value;
+    
+        if (bits == 64) {
+            // Avoid overflow in generate_range_u64(0, UINT64_MAX).
+            value = prng.generate_u64();
+        } else {
+            value = prng.generate_range_u64(0, mask);
+        }
+    
+        if (nonzero && value == 0)
+            value = 1;
+    
+        return value;
+    }
+    
+    static uint64_t random_odd_element_value(
+        CryptographicPRNG& prng,
+        size_t bits)
+    {
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument(
+                "Odd multiplier width must be 1..64 bits");
+    
+        const uint64_t mask = element_mask(bits);
+    
+        return (random_element_value(prng, bits) | 1ULL) & mask;
+    }
+
     // Multiplicative inverse modulo 2^64 for odd a (Newton iteration, doubles bits).
     static uint64_t mod_inverse_odd(uint64_t a) {
         uint64_t x = a;
@@ -3561,50 +3599,82 @@ private:
     }
 
     void apply_arithmetic_add(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+    
         for (size_t i = 0; i < data.element_count(); ++i) {
-            data.set_element(i, data.get_element(i) + m_prng.generate_range_u64(1, 255));
+            const uint64_t k =
+                random_element_value(m_prng, bits, true);
+    
+            data.set_element(
+                i, (data.get_element(i) + k) & mask);
         }
     }
-
+    
     void apply_arithmetic_sub(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+    
         for (size_t i = 0; i < data.element_count(); ++i) {
-            data.set_element(i, data.get_element(i) - m_prng.generate_range_u64(1, 255));
+            const uint64_t k =
+                random_element_value(m_prng, bits, true);
+    
+            data.set_element(
+                i, (data.get_element(i) - k) & mask);
         }
     }
-
+    
     void apply_arithmetic_mul(container_t& data) {
-        size_t bits = bit_mode_to_size(data.global_mode());
-        uint64_t mask = element_mask(bits);
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+    
         for (size_t i = 0; i < data.element_count(); ++i) {
-            uint64_t k = m_prng.generate_range_u64(1, 255) | 1ULL;
-            data.set_element(i, (data.get_element(i) * k) & mask);
+            const uint64_t k =
+                random_odd_element_value(m_prng, bits);
+    
+            data.set_element(
+                i, (data.get_element(i) * k) & mask);
         }
     }
-
+    
     void unapply_arithmetic_mul(container_t& data) {
-        size_t bits = bit_mode_to_size(data.global_mode());
-        uint64_t mask = element_mask(bits);
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+    
         for (size_t i = 0; i < data.element_count(); ++i) {
-            uint64_t k = m_prng.generate_range_u64(1, 255) | 1ULL;
-            data.set_element(i, (data.get_element(i) * mod_inverse_odd(k)) & mask);
+            const uint64_t k =
+                random_odd_element_value(m_prng, bits);
+    
+            data.set_element(
+                i, (data.get_element(i) *
+                    mod_inverse_odd(k)) & mask);
         }
     }
-
+    
     void apply_arithmetic_div(container_t& data) {
-        size_t bits = bit_mode_to_size(data.global_mode());
-        uint64_t mask = element_mask(bits);
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+    
         for (size_t i = 0; i < data.element_count(); ++i) {
-            uint64_t k = m_prng.generate_range_u64(1, 255) | 1ULL;
-            data.set_element(i, (data.get_element(i) * mod_inverse_odd(k)) & mask);
+            const uint64_t k =
+                random_odd_element_value(m_prng, bits);
+    
+            data.set_element(
+                i, (data.get_element(i) *
+                    mod_inverse_odd(k)) & mask);
         }
     }
-
+    
     void unapply_arithmetic_div(container_t& data) {
-        size_t bits = bit_mode_to_size(data.global_mode());
-        uint64_t mask = element_mask(bits);
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+    
         for (size_t i = 0; i < data.element_count(); ++i) {
-            uint64_t k = m_prng.generate_range_u64(1, 255) | 1ULL;
-            data.set_element(i, (data.get_element(i) * k) & mask);
+            const uint64_t k =
+                random_odd_element_value(m_prng, bits);
+    
+            data.set_element(
+                i, (data.get_element(i) * k) & mask);
         }
     }
 
