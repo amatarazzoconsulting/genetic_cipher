@@ -1353,8 +1353,10 @@ public:
         require_scalar_width(m_global_mode);
         
         std::unique_lock lock(m_list_mutex);
-        size_t bits_per_elem = bit_mode_to_size(m_global_mode);
-        size_t bytes_needed = bits_to_bytes(count * bits_per_elem);
+        const size_t bits_per_elem = bit_mode_to_size(m_global_mode);
+        if (count > (std::numeric_limits<size_t>::max() - 7) / bits_per_elem)
+            throw std::length_error("append_elements: element count is too large");
+        const size_t bytes_needed = bits_to_bytes(count * bits_per_elem);
         
         node_t* node = new node_t(std::max(bytes_needed, m_bytes_per_element * 64), 
                                    m_next_node_id++, m_global_mode, tag);
@@ -1415,6 +1417,8 @@ public:
         if (!elements || count == 0) return;
         std::unique_lock lock(m_list_mutex);
         const size_t bits = bit_mode_to_size(m_global_mode);
+        if (count > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::length_error("append_elements_wide: element count is too large");
         const size_t bytes_needed = bits_to_bytes(count * bits);
         node_t* node = new node_t(std::max(bytes_needed, m_bytes_per_element * 64),
                                   m_next_node_id++, m_global_mode, tag);
@@ -1431,6 +1435,8 @@ public:
         if (count == 0) return;
         std::unique_lock lock(m_list_mutex);
         const size_t bits = bit_mode_to_size(m_global_mode);
+        if (count > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::length_error("append_zero_elements: element count is too large");
         const size_t bytes_needed = bits_to_bytes(count * bits);
         node_t* node = new node_t(std::max(bytes_needed, m_bytes_per_element * 64),
                                   m_next_node_id++, m_global_mode, tag);
@@ -1451,9 +1457,14 @@ public:
         // Honour the container's global bit mode. Storing a byte-mode node inside a
         // nibble- or word-mode container made the operations read the node at the
         // wrong width and corrupt it.
-        size_t bits = bit_mode_to_size(m_global_mode);
-        size_t elements = (byte_count * 8 + bits - 1) / bits;
-        size_t stored_bytes = (elements * bits + 7) / 8;
+        const size_t bits = bit_mode_to_size(m_global_mode);
+        if (byte_count > (std::numeric_limits<size_t>::max() - (bits - 1)) / 8)
+            throw std::length_error("append_bytes: input is too large");
+        const size_t total_bits = byte_count * 8;
+        const size_t elements = (total_bits + bits - 1) / bits;
+        if (elements > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::length_error("append_bytes: packed size overflows size_t");
+        const size_t stored_bytes = bits_to_bytes(elements * bits);
 
         node_t* node = new node_t(std::max(stored_bytes, m_bytes_per_element * 64),
                                    m_next_node_id++, m_global_mode, tag);
@@ -1621,15 +1632,18 @@ public:
     }
     
     std::vector<uint64_t> to_elements() const {
+        // Avoid recursively acquiring m_list_mutex through get_element().
         std::shared_lock lock(m_list_mutex);
         std::vector<uint64_t> result;
         result.reserve(m_total_elements.load());
-        for (size_t i = 0; i < m_total_elements.load(); ++i) {
-            result.push_back(get_element(i));
+        for (node_t* node = m_head.load(); node != nullptr; node = node->next.load()) {
+            require_scalar_width(node->mode);
+            for (size_t i = 0; i < node->element_count; ++i)
+                result.push_back(read_element_raw(node, i));
         }
         return result;
     }
-    
+
     void clear() {
         std::unique_lock lock(m_list_mutex);
         node_t* curr = m_head.load();
@@ -2108,18 +2122,42 @@ public:
     uint8_t generate_u8() { return static_cast<uint8_t>(generate_u64() & 0xFF); }
     
     uint64_t generate_range_u64(uint64_t min, uint64_t max) {
-        uint64_t range = max - min + 1;
-        uint64_t limit = UINT64_MAX - (UINT64_MAX % range);
+        if (min > max)
+            throw std::invalid_argument("generate_range_u64: min must not exceed max");
+
+        // The inclusive full-width interval [0, UINT64_MAX] has 2^64
+        // members, which cannot be represented in uint64_t.
+        const uint64_t range = max - min + uint64_t{1};
+        if (range == 0)
+            return generate_u64();
+
+        // Rejection sampling with an unsigned threshold avoids modulo bias and
+        // remains valid when max is UINT64_MAX.
+        const uint64_t threshold = (uint64_t{0} - range) % range;
         uint64_t value;
-        do { value = generate_u64(); } while (value >= limit);
+        do { value = generate_u64(); } while (value < threshold);
         return min + (value % range);
     }
-    
+
     int64_t generate_range_i64(int64_t min, int64_t max) {
-        return static_cast<int64_t>(generate_range_u64(static_cast<uint64_t>(min), static_cast<uint64_t>(max)));
+        if (min > max)
+            throw std::invalid_argument("generate_range_i64: min must not exceed max");
+
+        // Bias signed ordering into unsigned ordering before sampling.
+        constexpr uint64_t sign = uint64_t{1} << 63;
+        const uint64_t lo = static_cast<uint64_t>(min) ^ sign;
+        const uint64_t hi = static_cast<uint64_t>(max) ^ sign;
+        const uint64_t sampled = generate_range_u64(lo, hi) ^ sign;
+        int64_t result;
+        std::memcpy(&result, &sampled, sizeof(result));
+        return result;
     }
-    
-    double generate_double() { return static_cast<double>(generate_u64()) / static_cast<double>(UINT64_MAX); }
+
+    // Return a value in [0,1), even when the PRNG emits UINT64_MAX.
+    double generate_double() {
+        return static_cast<double>(generate_u64() >> 11) * (1.0 / 9007199254740992.0);
+    }
+
     double generate_range_double(double min, double max) { return min + generate_double() * (max - min); }
     bool generate_bool(double probability = 0.5) { return generate_double() < probability; }
     
@@ -2140,19 +2178,24 @@ public:
     std::vector<size_t> generate_permutation(size_t size) {
         std::vector<size_t> permutation(size);
         std::iota(permutation.begin(), permutation.end(), 0);
+        if (size < 2) return permutation;
         for (size_t i = size - 1; i > 0; --i) {
-            size_t j = generate_range_u64(0, i);
+            const size_t j = static_cast<size_t>(generate_range_u64(0, i));
             std::swap(permutation[i], permutation[j]);
         }
         return permutation;
     }
-    
+
     double generate_gaussian(double mean = 0.0, double stddev = 1.0) {
-        double u1 = generate_double(), u2 = generate_double();
+        // Box-Muller requires u1 > 0. Use 53 random bits plus one so log()
+        // can never receive zero.
+        constexpr double denominator = 9007199254740993.0; // 2^53 + 1
+        const double u1 = static_cast<double>((generate_u64() >> 11) + 1) / denominator;
+        const double u2 = generate_double();
         static const double kPi = std::acos(-1.0);
         return mean + stddev * std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * kPi * u2);
     }
-    
+
     void reset_for_decryption() {
         std::unique_lock lock(m_mutex);
         m_counter = m_initial_counter;
