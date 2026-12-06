@@ -517,7 +517,7 @@ public:
 
         uint64_t version = read_pod<uint64_t>(ptr);
         const uint64_t expected_version = (static_cast<uint64_t>(VERSION_MAJOR) << 32) | (static_cast<uint64_t>(VERSION_MINOR) << 16) | static_cast<uint64_t>(VERSION_PATCH);
-        if (version != expected_version) return false
+        if (version != expected_version) return false;
 
         uint64_t file_count = read_pod<uint64_t>(ptr);
 
@@ -531,33 +531,26 @@ public:
             return false;
         }
         
+        size_t cursor = static_cast<size_t>(ptr - data.data());
         for (uint64_t i = 0; i < file_count; ++i) {
-            size_t remaining = data.size() - static_cast<size_t>(ptr - data.data());
-            if (remaining == 0) {
-                m_files.clear();
-                m_total_size = 0;
-                return false;
-            }
-            std::vector<uint8_t> entry_data(ptr, ptr + remaining);
+            if (cursor >= data.size()) { m_files.clear(); m_total_size = 0; return false; }
             FileEntry entry;
-            try {
-                entry = FileEntry::deserialize(entry_data);
-            } catch (const std::exception&) {
-                m_files.clear();
-                m_total_size = 0;
-                return false;
+            size_t consumed = 0;
+            try { entry = FileEntry::deserialize(data.subspan(cursor), &consumed); }
+            catch (const std::exception&) { m_files.clear(); m_total_size = 0; return false; }
+            if (consumed == 0 || consumed > data.size() - cursor || entry.filename.empty() ||
+                entry.original_size > std::numeric_limits<uint64_t>::max() - m_total_size) {
+                m_files.clear(); m_total_size = 0; return false;
             }
-            size_t entry_size = entry.serialize().size();
-            if (entry_size > remaining) {
-                m_files.clear();
-                m_total_size = 0;
-                return false;
-            }
-            m_files[entry.filename] = entry;
-            m_total_size += entry.original_size;
-            ptr += entry_size;
+            const uint64_t entry_size = entry.original_size;
+            const std::string entry_name = entry.filename;
+            auto [it, inserted] = m_files.emplace(entry_name, std::move(entry));
+            if (!inserted) { m_files.clear(); m_total_size = 0; return false; }
+            m_total_size += entry_size;
+            cursor += consumed;
         }
-        
+        if (cursor != data.size()) { m_files.clear(); m_total_size = 0; return false; }
+
         uint64_t computed_hash = compute_directory_hash();
         if (computed_hash != expected_hash) {
             m_files.clear();
@@ -602,9 +595,9 @@ public:
         return m_total_size;
     }
     
-    void set_directory_offset(uint64_t offset) { m_directory_offset = offset; }
-    uint64_t directory_offset() const { return m_directory_offset; }
-    uint64_t directory_hash() const { return m_directory_hash; }
+    void set_directory_offset(uint64_t offset) { std::unique_lock lock(m_mutex); m_directory_offset = offset; }
+    uint64_t directory_offset() const { std::shared_lock lock(m_mutex); return m_directory_offset; }
+    uint64_t directory_hash() const { std::shared_lock lock(m_mutex); return m_directory_hash; }
     
     bool verify_integrity() const {
         std::shared_lock lock(m_mutex);
@@ -671,6 +664,8 @@ inline std::vector<uint8_t> FileEntry::serialize() const {
 }
 
 inline FileEntry FileEntry::deserialize(const_byte_span data, size_t* consumed) {
+    if (consumed) *consumed = 0;
+    if (data.empty()) throw std::runtime_error("Corrupt archive: empty directory entry");
     FileEntry entry;
     const uint8_t* ptr = data.data();
     const uint8_t* end = data.data() + data.size();
@@ -710,6 +705,8 @@ inline FileEntry FileEntry::deserialize(const_byte_span data, size_t* consumed) 
     entry.stored_bit_mode = static_cast<BitMode>(*ptr);
     ptr += 1;
     
+    if (*ptr > static_cast<uint8_t>(FileAccessMode::PRIORITY_BASED))
+        throw std::runtime_error("Invalid stored file access mode");
     entry.access_mode = static_cast<FileAccessMode>(*ptr);
     ptr += 1;
     
@@ -719,7 +716,13 @@ inline FileEntry FileEntry::deserialize(const_byte_span data, size_t* consumed) 
     need(sizeof(uint32_t));
     uint32_t chunk_map_size = read_pod<uint32_t>(ptr);
     
-    need(static_cast<size_t>(chunk_map_size) * 2 * sizeof(uint64_t));
+    constexpr size_t chunk_record_size = 2 * sizeof(uint64_t);
+    if (static_cast<uint64_t>(chunk_map_size) >
+        static_cast<uint64_t>((end - ptr) / chunk_record_size))
+        throw std::runtime_error("Corrupt archive: invalid chunk map size");
+    if (entry.chunk_count != chunk_map_size)
+        throw std::runtime_error("Corrupt archive: inconsistent chunk count");
+    need(static_cast<size_t>(chunk_map_size) * chunk_record_size);
     for (uint32_t i = 0; i < chunk_map_size; ++i) {
         uint64_t enc_off = read_pod<uint64_t>(ptr);
         uint64_t orig_off = read_pod<uint64_t>(ptr);
@@ -735,7 +738,7 @@ inline FileEntry FileEntry::deserialize(const_byte_span data, size_t* consumed) 
     need(meta_len);
     entry.metadata.assign(ptr, ptr + meta_len);
     ptr += meta_len;
-    
+    if (consumed) *consumed = static_cast<size_t>(ptr - data.data());
     return entry;
 }
 
@@ -3987,6 +3990,19 @@ private:
     // Streaming File Chunk Retrieval Methods
     // ============================================================================
     
+    static void read_chunk_or_throw(FileChunk& chunk, const std::string& path) {
+        if (chunk.file_offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) throw std::length_error("Chunk offset exceeds stream limits");
+        if (chunk.chunk_size > static_cast<size_t>(std::numeric_limits<std::streamsize>::max())) throw std::length_error("Chunk size exceeds stream limits");
+        std::ifstream file(path, std::ios::binary);
+        if (!file.is_open()) throw std::runtime_error("Cannot open input file: " + path);
+        file.seekg(static_cast<std::streamoff>(chunk.file_offset), std::ios::beg);
+        if (!file) throw std::runtime_error("Cannot seek input file: " + path);
+        chunk.data.resize(chunk.chunk_size);
+        auto requested = static_cast<std::streamsize>(chunk.chunk_size);
+        file.read(reinterpret_cast<char*>(chunk.data.data()), requested);
+        if (file.gcount() != requested) throw std::runtime_error("Incomplete chunk read: " + path);
+    }
+
     std::vector<FileChunk> get_next_chunks_sequential() {
         std::vector<FileChunk> chunks;
         static uint64_t global_chunk_id = 0;
@@ -4003,15 +4019,9 @@ private:
                 chunk.priority = 1;
                 
                 // Read chunk data from file
-                std::ifstream file(info.original_path, std::ios::binary);
-                if (file.is_open()) {
-                    file.seekg(chunk.file_offset);
-                    chunk.data.resize(chunk.chunk_size);
-                    file.read(reinterpret_cast<char*>(chunk.data.data()), chunk.chunk_size);
-                    file.close();
-                }
+                read_chunk_or_throw(chunk, info.original_path);
                 
-                info.bytes_processed += chunk.chunk_size;
+                info.bytes_processed += chunk.data.size();
                 chunks.push_back(std::move(chunk));
             }
         }
@@ -4046,15 +4056,9 @@ private:
                 chunk.is_complete = (info.bytes_processed + chunk.chunk_size >= info.file_size);
                 chunk.priority = 1;
                 
-                std::ifstream file(info.original_path, std::ios::binary);
-                if (file.is_open()) {
-                    file.seekg(chunk.file_offset);
-                    chunk.data.resize(chunk.chunk_size);
-                    file.read(reinterpret_cast<char*>(chunk.data.data()), chunk.chunk_size);
-                    file.close();
-                }
+                read_chunk_or_throw(chunk, info.original_path);
                 
-                info.bytes_processed += chunk.chunk_size;
+                info.bytes_processed += chunk.data.size();
                 chunks.push_back(std::move(chunk));
             }
         }
@@ -4092,13 +4096,7 @@ private:
                 chunk.is_complete = (info.next_chunk_index + 1 >= info.total_chunks);
                 chunk.priority = m_prng.generate_range_u64(1, 100);
                 
-                std::ifstream file(info.original_path, std::ios::binary);
-                if (file.is_open()) {
-                    file.seekg(chunk.file_offset);
-                    chunk.data.resize(chunk.chunk_size);
-                    file.read(reinterpret_cast<char*>(chunk.data.data()), chunk.chunk_size);
-                    file.close();
-                }
+                read_chunk_or_throw(chunk, info.original_path);
                 
                 info.next_chunk_index++;
                 chunks.push_back(std::move(chunk));
@@ -4137,15 +4135,9 @@ private:
                 chunk.is_complete = (info.bytes_processed + chunk.chunk_size >= info.file_size);
                 chunk.priority = priority;
                 
-                std::ifstream file(info.original_path, std::ios::binary);
-                if (file.is_open()) {
-                    file.seekg(chunk.file_offset);
-                    chunk.data.resize(chunk.chunk_size);
-                    file.read(reinterpret_cast<char*>(chunk.data.data()), chunk.chunk_size);
-                    file.close();
-                }
+                read_chunk_or_throw(chunk, info.original_path);
                 
-                info.bytes_processed += chunk.chunk_size;
+                info.bytes_processed += chunk.data.size();
                 chunks.push_back(std::move(chunk));
             }
         }
