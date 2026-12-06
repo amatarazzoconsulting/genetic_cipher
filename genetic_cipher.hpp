@@ -43,6 +43,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <queue>
 #include <random>
 #include <shared_mutex>
@@ -2148,7 +2149,8 @@ public:
     
     double generate_gaussian(double mean = 0.0, double stddev = 1.0) {
         double u1 = generate_double(), u2 = generate_double();
-        return mean + stddev * std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * M_PI * u2);
+        static const double kPi = std::acos(-1.0);
+        return mean + stddev * std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * kPi * u2);
     }
     
     void reset_for_decryption() {
@@ -3851,7 +3853,7 @@ private:
         if (bits < 1) return;
         for (size_t i = 0; i < data.element_count(); ++i) {
             unsigned rot = static_cast<unsigned>(i % bits);
-            uint64_t k = std::rotl(m_prng.generate_u64(), static_cast<int>(rot));
+            uint64_t k = std::rotl(m_prng.generate_u64(), static_cast<int>(rot)) & element_mask(bits);
             data.set_element(i, data.get_element(i) ^ k);
         }
     }
@@ -4409,9 +4411,11 @@ private:
         size_t n = data.element_count();
         if (n < 2) return;
         for (size_t i = 0; i < n; ++i) {
-            size_t src = (i + n - 7 % n) % n;
+            const size_t bits = bit_mode_to_size(data.global_mode());
+            const size_t stride = std::min<size_t>(7, n - 1);
+            size_t src = (i + n - stride) % n;
             if (src == i) continue;
-            data.set_element(i, data.get_element(i) ^ std::rotl(data.get_element(src), 3));
+            data.set_element(i, data.get_element(i) ^ rotl_within(data.get_element(src), 3, bits));
         }
     }
 
@@ -4419,9 +4423,11 @@ private:
         size_t n = data.element_count();
         if (n < 2) return;
         for (size_t i = n; i-- > 0;) {
-            size_t src = (i + n - 7 % n) % n;
+            const size_t bits = bit_mode_to_size(data.global_mode());
+            const size_t stride = std::min<size_t>(7, n - 1);
+            size_t src = (i + n - stride) % n;
             if (src == i) continue;
-            data.set_element(i, data.get_element(i) ^ std::rotl(data.get_element(src), 3));
+            data.set_element(i, data.get_element(i) ^ rotl_within(data.get_element(src), 3, bits));
         }
     }
 
@@ -4549,6 +4555,9 @@ private:
     void apply_buffer_mixer(container_t& data) {
         size_t n = data.element_count();
         const size_t block = 256;
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+                
         for (size_t off = 0; off + block < n; off += block * 2) {
             for (size_t i = off; i < std::min(off + block, n); ++i) {
                 size_t j = off + block + (i - off);
@@ -4556,13 +4565,15 @@ private:
                 uint64_t k = m_prng.generate_u64();
                 uint64_t a = data.get_element(i);
                 uint64_t b = data.get_element(j);
-                data.set_element(i, (a ^ std::rotl(b, static_cast<int>((i - off) % 13))) + k);
-            }
+                data.set_element(i,
+                    ((a ^ rotl_within(b, static_cast<unsigned>((i - off) % 13), bits)) + k) & mask);            }
         }
     }
 
     void unapply_buffer_mixer(container_t& data) {
         size_t n = data.element_count();
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
         const size_t block = 256;
         for (size_t off = 0; off + block < n; off += block * 2) {
             for (size_t i = off; i < std::min(off + block, n); ++i) {
@@ -4571,8 +4582,8 @@ private:
                 uint64_t k = m_prng.generate_u64();
                 uint64_t b = data.get_element(j);
                 uint64_t r = data.get_element(i);
-                data.set_element(i, (r - k) ^ std::rotl(b, static_cast<int>((i - off) % 13)));
-            }
+                data.set_element(i,
+                    ((r - k) ^ rotl_within(b, static_cast<unsigned>((i - off) % 13), bits)) & mask);            }
         }
     }
 
@@ -4611,11 +4622,13 @@ private:
 
     void apply_instruction_cascade(container_t& data) {
         size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+                
         for (size_t i = 0; i < data.element_count(); ++i) {
             uint64_t instr = m_prng.generate_u64();
             uint64_t v = data.get_element(i);
             switch (instr % 4) {
-                case 0: v ^= (v << 7); break;
+                case 0: v ^= (v << 7) & mask; break;
                 case 1: v += m_prng.generate_u64(); break;
                 case 2: v = rotl_within(v, 11, bits); break;
                 default: v ^= m_prng.generate_u64(); break;
@@ -4626,11 +4639,12 @@ private:
 
     void unapply_instruction_cascade(container_t& data) {
         size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
         for (size_t i = 0; i < data.element_count(); ++i) {
             uint64_t instr = m_prng.generate_u64();
             uint64_t v = data.get_element(i);
             switch (instr % 4) {
-                case 0: v = undo_xorshift_left(v, 7); break;
+                case 0: v = undo_xorshift_left(v, 7) & mask; break;
                 case 1: v -= m_prng.generate_u64(); break;
                 case 2: v = rotr_within(v, 11, bits); break;
                 default: v ^= m_prng.generate_u64(); break;
