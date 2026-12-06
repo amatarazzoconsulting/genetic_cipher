@@ -1614,6 +1614,74 @@ public:
     // Utility Methods
     // ========================================================================
     
+    struct segment_snapshot {
+        BitMode mode = BitMode::BYTE;
+        size_t element_count = 0;
+        std::string tag;
+        std::vector<uint8_t> bytes;
+    };
+
+    // Preserve node boundaries, per-node widths, tags and padding bytes.
+    // StealthGrowth uses this snapshot so its inverse can reconstruct the
+    // exact logical container layout, including non-byte-aligned modes.
+    std::vector<segment_snapshot> snapshot_segments() const {
+        if (m_bulk_active.load(std::memory_order_acquire))
+            throw std::logic_error("snapshot_segments is not available inside a bulk window");
+
+        std::shared_lock lock(m_list_mutex);
+        std::vector<segment_snapshot> result;
+        result.reserve(m_node_count.load());
+
+        for (node_t* node = m_head.load(); node; node = node->next.load()) {
+            segment_snapshot item;
+            item.mode = node->mode;
+            item.element_count = node->element_count;
+            item.tag = node->tag;
+            item.bytes.assign(node->data, node->data + node->size_bytes);
+            result.push_back(std::move(item));
+        }
+        return result;
+    }
+
+    void restore_segments(const std::vector<segment_snapshot>& segments,
+                          BitMode global_mode) {
+        if (m_bulk_active.load(std::memory_order_acquire))
+            throw std::logic_error("restore_segments is not available inside a bulk window");
+        if (!is_valid_bit_width(bit_mode_to_size(global_mode)))
+            throw std::invalid_argument("restore_segments: invalid global bit mode");
+
+        // Validate the complete snapshot before mutating this container.
+        for (const auto& item : segments) {
+            const size_t bits = bit_mode_to_size(item.mode);
+            if (!is_valid_bit_width(bits))
+                throw std::invalid_argument("restore_segments: invalid node bit mode");
+            if (item.element_count >
+                (std::numeric_limits<size_t>::max() - 7) / bits)
+                throw std::length_error("restore_segments: element count overflow");
+            const size_t minimum_bytes =
+                bits_to_bytes(item.element_count * bits);
+            if (item.bytes.size() < minimum_bytes)
+                throw std::runtime_error("restore_segments: truncated node bytes");
+        }
+
+        container_t rebuilt(4096, global_mode);
+        {
+            std::unique_lock lock(rebuilt.m_list_mutex);
+            for (const auto& item : segments) {
+                const size_t capacity = std::max(
+                    item.bytes.size(), rebuilt.m_bytes_per_element * 64);
+                node_t* node = new node_t(
+                    capacity, rebuilt.m_next_node_id++, item.mode, item.tag);
+                node->element_count = item.element_count;
+                node->size_bytes = item.bytes.size();
+                if (!item.bytes.empty())
+                    std::memcpy(node->data, item.bytes.data(), item.bytes.size());
+                rebuilt.link_node(node);
+            }
+        }
+        *this = std::move(rebuilt);
+    }
+
     size_t element_count() const { return m_total_elements.load(); }
     size_t total_bytes() const { return m_total_bytes.load(); }
     size_t node_count() const { return m_node_count.load(); }
@@ -2833,6 +2901,25 @@ using PentagonTransform = RegularPolygonTransform<5>;
 using HexagonTransform = RegularPolygonTransform<6>;
 using OctagonTransform = RegularPolygonTransform<8>;
 using PolygonTransform = HexagonTransform;
+
+template<size_t GrowthPercentage>
+struct StealthGrowth {
+    static_assert(GrowthPercentage <= 100000,
+                  "StealthGrowth percentage is unreasonably large");
+    static constexpr size_t percentage = GrowthPercentage;
+};
+
+template<typename T>
+struct stealth_growth_traits {
+    static constexpr bool is = false;
+    static constexpr size_t pct = 0;
+};
+
+template<size_t P>
+struct stealth_growth_traits<StealthGrowth<P>> {
+    static constexpr bool is = true;
+    static constexpr size_t pct = P;
+};
 
 struct Scatter {};
 struct Shuffle {};
@@ -5074,12 +5161,305 @@ private:
     }
 
     // ============================================================================
+    // StealthGrowth: headerless noise expansion with keyed scatter placement
+    // ============================================================================
+    static constexpr size_t stealth_key_size = 32;
+    static constexpr size_t stealth_check_size = sizeof(uint64_t);
+
+    static uint64_t stealth_hash64(const std::vector<uint8_t>& bytes,
+                                   const std::vector<uint8_t>& key) {
+        // A keyed corruption check, not a cryptographic MAC. The cipher's
+        // encryption layer remains responsible for cryptographic security.
+        uint64_t hash = 14695981039346656037ULL;
+        for (uint8_t byte : key) {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        }
+        for (uint8_t byte : bytes) {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    }
+
+    static void stealth_append_u32(std::vector<uint8_t>& out, uint32_t value) {
+        for (size_t i = 0; i < 4; ++i)
+            out.push_back(static_cast<uint8_t>(value >> (i * 8)));
+    }
+
+    static void stealth_append_u64(std::vector<uint8_t>& out, uint64_t value) {
+        for (size_t i = 0; i < 8; ++i)
+            out.push_back(static_cast<uint8_t>(value >> (i * 8)));
+    }
+
+    static uint64_t stealth_read_u64(const std::vector<uint8_t>& in,
+                                     size_t offset) {
+        if (offset > in.size() || in.size() - offset < sizeof(uint64_t))
+            throw std::runtime_error("StealthGrowth: truncated check value");
+        uint64_t value = 0;
+        for (size_t i = 0; i < 8; ++i)
+            value |= static_cast<uint64_t>(in[offset + i]) << (i * 8);
+        return value;
+    }
+
+    // Computes P + ceil(P * percentage / 100) without overflowing size_t.
+    static bool stealth_total_size(size_t payload_size, size_t percentage,
+                                   size_t& total_size) {
+        if (percentage == 0) return false;
+        constexpr size_t max_size = std::numeric_limits<size_t>::max();
+        const size_t quotient = payload_size / 100;
+        const size_t remainder = payload_size % 100;
+        if (quotient > max_size / percentage) return false;
+        const size_t whole_growth = quotient * percentage;
+        if (remainder > (max_size - 99) / percentage) return false;
+        const size_t fractional_growth = (remainder * percentage + 99) / 100;
+        if (whole_growth > max_size - fractional_growth) return false;
+        const size_t growth = whole_growth + fractional_growth;
+        if (payload_size > max_size - growth) return false;
+        total_size = payload_size + growth;
+        return true;
+    }
+
+    // The output size is P + ceil(P * GrowthPercentage / 100), so P is
+    // uniquely recoverable from the output length. No length field or marker
+    // needs to be stored in the transformed data.
+    template<size_t GrowthPercentage>
+    static size_t stealth_recover_payload_size(size_t output_size) {
+        size_t low = 1;
+        size_t high = output_size;
+        while (low <= high) {
+            const size_t middle = low + (high - low) / 2;
+            size_t candidate_total = 0;
+            const bool valid = stealth_total_size(
+                middle, GrowthPercentage, candidate_total);
+            if (!valid || candidate_total > output_size) {
+                if (middle == 0) break;
+                high = middle - 1;
+            } else if (candidate_total < output_size) {
+                low = middle + 1;
+            } else {
+                return middle;
+            }
+        }
+        throw std::runtime_error(
+            "StealthGrowth: output length is inconsistent with growth percentage");
+    }
+
+    template<size_t GrowthPercentage>
+    void apply_stealth_growth(container_t& data) {
+        if constexpr (GrowthPercentage == 0) {
+            return;
+        } else {
+            const auto segments = data.snapshot_segments();
+
+            // The serialized stream deliberately has no signature or fixed
+            // header. Its size is inferred from the expanded container size.
+            // Layout fields are only visible after keyed unscattering.
+            std::vector<uint8_t> payload;
+            payload.push_back(static_cast<uint8_t>(data.global_mode()));
+            if (segments.size() > std::numeric_limits<uint32_t>::max())
+                throw std::length_error("StealthGrowth: too many container nodes");
+            stealth_append_u32(payload, static_cast<uint32_t>(segments.size()));
+
+            for (const auto& segment : segments) {
+                if (segment.tag.size() > std::numeric_limits<uint32_t>::max())
+                    throw std::length_error("StealthGrowth: node tag is too large");
+                payload.push_back(static_cast<uint8_t>(segment.mode));
+                stealth_append_u64(payload, static_cast<uint64_t>(segment.element_count));
+                stealth_append_u64(payload, static_cast<uint64_t>(segment.bytes.size()));
+                stealth_append_u32(payload, static_cast<uint32_t>(segment.tag.size()));
+                payload.insert(payload.end(), segment.tag.begin(), segment.tag.end());
+                payload.insert(payload.end(), segment.bytes.begin(), segment.bytes.end());
+            }
+
+            if (payload.size() > std::numeric_limits<size_t>::max() - stealth_check_size)
+                throw std::length_error("StealthGrowth: payload is too large");
+            const size_t payload_size = payload.size() + stealth_check_size;
+            size_t output_size = 0;
+            if (!stealth_total_size(payload_size, GrowthPercentage, output_size))
+                throw std::length_error("StealthGrowth: expanded size overflows");
+            const size_t slots = output_size;
+            if (payload_size >= slots)
+                throw std::logic_error("StealthGrowth: insufficient scatter capacity");
+
+            // Forward and inverse consume PRNG values in exactly this order:
+            // key, noise bytes, scatter start, scatter stride.
+            std::vector<uint8_t> key(stealth_key_size);
+            for (auto& byte : key) byte = m_prng.generate_u8();
+
+            const uint64_t check = stealth_hash64(payload, key);
+            stealth_append_u64(payload, check);
+
+            std::vector<uint8_t> output(output_size);
+            for (auto& byte : output) byte = m_prng.generate_u8();
+
+            const size_t start = static_cast<size_t>(
+                m_prng.generate_range_u64(0, slots - 1));
+            size_t stride = static_cast<size_t>(
+                m_prng.generate_range_u64(1, slots - 1));
+            while (std::gcd(stride, slots) != 1) {
+                ++stride;
+                if (stride >= slots) stride = 1;
+            }
+
+            size_t position = start;
+            for (size_t i = 0; i < payload.size(); ++i) {
+                const unsigned shift = static_cast<unsigned>((i % 7) + 1);
+                const uint8_t keyed = static_cast<uint8_t>(
+                    payload[i] ^ key[i % key.size()]);
+                const uint8_t encoded = static_cast<uint8_t>(
+                    std::rotl(keyed, static_cast<int>(shift)));
+                output[position] ^= encoded;
+
+                position = (position >= slots - stride)
+                    ? position - (slots - stride)
+                    : position + stride;
+            }
+
+            container_t grown(m_settings.container_chunk_size, BitMode::BYTE);
+            grown.append_bytes(output.data(), output.size());
+            data = std::move(grown);
+        }
+    }
+
+    template<size_t GrowthPercentage>
+    void unapply_stealth_growth(container_t& data) {
+        if constexpr (GrowthPercentage == 0) {
+            return;
+        } else {
+            if (data.global_mode() != BitMode::BYTE)
+                throw std::runtime_error(
+                    "StealthGrowth inverse expected its byte-mode container");
+
+            const size_t output_size = data.total_bytes();
+            const size_t payload_size =
+                stealth_recover_payload_size<GrowthPercentage>(output_size);
+            if (payload_size <= stealth_check_size || payload_size >= output_size)
+                throw std::runtime_error("StealthGrowth: invalid inferred payload size");
+            const size_t slots = output_size;
+
+            // Match forward PRNG consumption exactly.
+            std::vector<uint8_t> key(stealth_key_size);
+            for (auto& byte : key) byte = m_prng.generate_u8();
+
+            std::vector<uint8_t> noise(output_size);
+            for (auto& byte : noise) byte = m_prng.generate_u8();
+
+            const size_t start = static_cast<size_t>(
+                m_prng.generate_range_u64(0, slots - 1));
+            size_t stride = static_cast<size_t>(
+                m_prng.generate_range_u64(1, slots - 1));
+            while (std::gcd(stride, slots) != 1) {
+                ++stride;
+                if (stride >= slots) stride = 1;
+            }
+
+            std::vector<uint8_t> payload(payload_size);
+            size_t position = start;
+            for (size_t i = 0; i < payload.size(); ++i) {
+                const uint8_t blended = data.get_byte(position);
+                const uint8_t encoded = static_cast<uint8_t>(
+                    blended ^ noise[position]);
+                const unsigned shift = static_cast<unsigned>((i % 7) + 1);
+                payload[i] = static_cast<uint8_t>(
+                    std::rotr(encoded, static_cast<int>(shift)) ^
+                    key[i % key.size()]);
+
+                position = (position >= slots - stride)
+                    ? position - (slots - stride)
+                    : position + stride;
+            }
+
+            const uint64_t expected_check =
+                stealth_read_u64(payload, payload.size() - stealth_check_size);
+            payload.resize(payload.size() - stealth_check_size);
+            if (stealth_hash64(payload, key) != expected_check)
+                throw std::runtime_error(
+                    "StealthGrowth: keyed integrity check failed");
+
+            size_t cursor = 0;
+            const auto require = [&payload, &cursor](size_t count) {
+                if (cursor > payload.size() || count > payload.size() - cursor)
+                    throw std::runtime_error(
+                        "StealthGrowth: malformed serialized payload");
+            };
+            const auto take_u8 = [&]() -> uint8_t {
+                require(1);
+                return payload[cursor++];
+            };
+            const auto take_u32 = [&]() -> uint32_t {
+                require(4);
+                uint32_t value = 0;
+                for (size_t i = 0; i < 4; ++i)
+                    value |= static_cast<uint32_t>(payload[cursor++]) << (i * 8);
+                return value;
+            };
+            const auto take_u64 = [&]() -> uint64_t {
+                require(8);
+                uint64_t value = 0;
+                for (size_t i = 0; i < 8; ++i)
+                    value |= static_cast<uint64_t>(payload[cursor++]) << (i * 8);
+                return value;
+            };
+            const auto take_string = [&](size_t count) -> std::string {
+                require(count);
+                std::string value(
+                    reinterpret_cast<const char*>(payload.data() + cursor), count);
+                cursor += count;
+                return value;
+            };
+            const auto take_bytes = [&](size_t count) -> std::vector<uint8_t> {
+                require(count);
+                std::vector<uint8_t> value(
+                    payload.begin() + static_cast<std::ptrdiff_t>(cursor),
+                    payload.begin() + static_cast<std::ptrdiff_t>(cursor + count));
+                cursor += count;
+                return value;
+            };
+
+            const BitMode original_mode = static_cast<BitMode>(take_u8());
+            if (!is_valid_bit_width(bit_mode_to_size(original_mode)))
+                throw std::runtime_error("StealthGrowth: invalid original bit mode");
+
+            const uint32_t segment_count = take_u32();
+            if (segment_count > payload.size() / 21)
+                throw std::runtime_error("StealthGrowth: invalid segment count");
+
+            std::vector<container_t::segment_snapshot> segments;
+            segments.reserve(segment_count);
+            for (uint32_t i = 0; i < segment_count; ++i) {
+                container_t::segment_snapshot segment;
+                segment.mode = static_cast<BitMode>(take_u8());
+                const uint64_t elements = take_u64();
+                const uint64_t byte_count = take_u64();
+                const uint32_t tag_size = take_u32();
+
+                if (!is_valid_bit_width(bit_mode_to_size(segment.mode)) ||
+                    elements > std::numeric_limits<size_t>::max() ||
+                    byte_count > std::numeric_limits<size_t>::max())
+                    throw std::runtime_error("StealthGrowth: invalid segment metadata");
+
+                segment.element_count = static_cast<size_t>(elements);
+                segment.tag = take_string(tag_size);
+                segment.bytes = take_bytes(static_cast<size_t>(byte_count));
+                segments.push_back(std::move(segment));
+            }
+
+            if (cursor != payload.size())
+                throw std::runtime_error("StealthGrowth: trailing payload data");
+
+            data.restore_segments(segments, original_mode);
+        }
+    }
+
+    // ============================================================================
     // Dispatch: forward operations and their inverses
     // ============================================================================
 
     template<typename T>
     void apply_operation(container_t& data) {
-        if constexpr (std::is_same_v<T, Scatter>) apply_scatter(data);
+        if constexpr (stealth_growth_traits<T>::is) apply_stealth_growth<stealth_growth_traits<T>::pct>(data);
+        else if constexpr (std::is_same_v<T, Scatter>) apply_scatter(data);
         else if constexpr (std::is_same_v<T, Shuffle>) apply_shuffle(data);
         else if constexpr (std::is_same_v<T, Diffuse>) apply_diffuse(data);
         else if constexpr (std::is_same_v<T, Mix>) apply_mix(data);
@@ -5159,7 +5539,8 @@ private:
 
     template<typename T>
     void apply_reverse_operation(container_t& data) {
-        if constexpr (std::is_same_v<T, Scatter>) unapply_scatter(data);
+        if constexpr (stealth_growth_traits<T>::is) unapply_stealth_growth<stealth_growth_traits<T>::pct>(data);
+        else if constexpr (std::is_same_v<T, Scatter>) unapply_scatter(data);
         else if constexpr (std::is_same_v<T, Shuffle>) unapply_shuffle(data);
         else if constexpr (std::is_same_v<T, Diffuse>) unapply_diffuse(data);
         else if constexpr (std::is_same_v<T, Mix>) apply_mix(data);
@@ -5287,7 +5668,13 @@ private:
 
     template<typename T, size_t Index>
     void run_forward(container_t& data) {
-        if constexpr (std::is_same_v<T, TransformPQC>) {
+        if constexpr (stealth_growth_traits<T>::is &&
+                      stealth_growth_traits<T>::pct != 0) {
+            // Structural transforms replace the container and therefore must
+            // never execute inside a bulk window or mode-XOR wrapper.
+            m_prng.reseed(op_token(Index));
+            apply_operation<T>(data);
+        } else if constexpr (std::is_same_v<T, TransformPQC>) {
             m_prng.reseed(op_token(Index));
             apply_operation<T>(data);
         } else {
@@ -5315,7 +5702,11 @@ private:
     template<typename T, size_t Index>
     void run_inverse(container_t& data) {
         m_mode_stack = m_mode_history[Index + 1];
-        if constexpr (std::is_same_v<T, TransformPQC>) {
+        if constexpr (stealth_growth_traits<T>::is &&
+                      stealth_growth_traits<T>::pct != 0) {
+            m_prng.reseed(op_token(Index));
+            apply_reverse_operation<T>(data);
+        } else if constexpr (std::is_same_v<T, TransformPQC>) {
             m_prng.reseed(op_token(Index));
             apply_reverse_operation<T>(data);
         } else {
