@@ -1789,6 +1789,9 @@ private:
     std::vector<uint8_t> m_integrity_hash;
     std::vector<uint8_t> m_stealth_data;
     std::vector<std::pair<size_t, size_t>> m_scatter_positions;
+    // Original container bytes at each scatter position, in scatter traversal order.
+    // Required to reverse the XOR overlay used by blend_into_container().
+    std::vector<uint8_t> m_blend_originals;
     bool m_is_verified;
     uint64_t m_stored_hash;
     
@@ -1841,17 +1844,21 @@ public:
     }
     
     void encrypt_stealth_data(const std::vector<uint8_t>& data, const std::vector<uint8_t>& key) {
+        if (key.empty() && !data.empty())
+            throw std::invalid_argument("StealthStorage requires a non-empty key");
         m_stealth_data = data;
-        for (size_t i = 0; i < m_stealth_data.size() && i < key.size(); ++i) {
+        for (size_t i = 0; i < m_stealth_data.size(); ++i) {
             m_stealth_data[i] ^= key[i % key.size()];
-            m_stealth_data[i] = std::rotl(m_stealth_data[i], (i % 7) + 1);
+            m_stealth_data[i] = std::rotl(m_stealth_data[i], static_cast<int>((i % 7) + 1));
         }
     }
     
     std::vector<uint8_t> decrypt_stealth_data(const std::vector<uint8_t>& key) const {
+        if (key.empty() && !m_stealth_data.empty())
+            throw std::invalid_argument("StealthStorage requires a non-empty key");
         std::vector<uint8_t> result = m_stealth_data;
-        for (size_t i = 0; i < result.size() && i < key.size(); ++i) {
-            result[i] = std::rotr(result[i], (i % 7) + 1);
+        for (size_t i = 0; i < result.size(); ++i) {
+            result[i] = std::rotr(result[i], static_cast<int>((i % 7) + 1));
             result[i] ^= key[i % key.size()];
         }
         return result;
@@ -1860,58 +1867,111 @@ public:
     template<typename Container, typename PRNG>
     void blend_into_container(Container& container, const std::vector<uint8_t>& key, PRNG& prng) {
         if (m_stealth_data.empty()) return;
-        
-        size_t container_size = container.total_bytes();
-        size_t stealth_size = m_stealth_data.size();
-        
-        if (container_size < stealth_size) {
+        if (key.empty())
+            throw std::invalid_argument("StealthStorage requires a non-empty key");
+
+        const size_t stealth_size = m_stealth_data.size();
+        if (container.total_bytes() < stealth_size)
             container.resize(stealth_size);
-            container_size = stealth_size;
-        }
-        
+        const size_t container_size = container.total_bytes();
+
         std::vector<uint8_t> encrypted_stealth = m_stealth_data;
-        for (size_t i = 0; i < encrypted_stealth.size() && i < key.size(); ++i) {
+        for (size_t i = 0; i < encrypted_stealth.size(); ++i) {
             encrypted_stealth[i] ^= key[i % key.size()];
-            encrypted_stealth[i] = std::rotl(encrypted_stealth[i], (i % 7) + 1);
+            encrypted_stealth[i] = std::rotl(
+                encrypted_stealth[i], static_cast<int>((i % 7) + 1));
         }
-        
+
         m_scatter_positions.clear();
-        size_t num_chunks = std::max(size_t(1), stealth_size / 256);
-        size_t chunk_size = stealth_size / num_chunks;
-        
-        for (size_t i = 0; i < num_chunks; ++i) {
-            size_t pos = prng.generate_range_u64(0, container_size - chunk_size);
-            size_t len = (i == num_chunks - 1) ? stealth_size - (chunk_size * (num_chunks - 1)) : chunk_size;
-            m_scatter_positions.emplace_back(pos, len);
-            
-            size_t data_offset = i * chunk_size;
-            for (size_t j = 0; j < len && data_offset + j < encrypted_stealth.size(); ++j) {
-                if (pos + j < container_size) {
-                    uint8_t existing = container.get_byte(pos + j);
-                    container.set_byte(pos + j, existing ^ encrypted_stealth[data_offset + j]);
-                } else {
-                    container.set_byte(pos + j, encrypted_stealth[data_offset + j]);
+        m_blend_originals.clear();
+        m_blend_originals.reserve(stealth_size);
+
+        // Use non-overlapping scatter ranges. Overlap would make independent
+        // extraction ambiguous because later XOR overlays would alter earlier ones.
+        std::vector<uint8_t> occupied(container_size, uint8_t{0});
+        size_t data_offset = 0;
+        constexpr size_t max_chunk_size = 256;
+        while (data_offset < stealth_size) {
+            const size_t len = std::min(max_chunk_size, stealth_size - data_offset);
+            size_t pos = container_size;
+
+            // Try randomized placements first, then fall back to a deterministic scan.
+            if (container_size >= len) {
+                for (size_t attempt = 0; attempt < 128; ++attempt) {
+                    const size_t candidate = static_cast<size_t>(
+                        prng.generate_range_u64(0, container_size - len));
+                    bool free_range = true;
+                    for (size_t j = 0; j < len; ++j) {
+                        if (occupied[candidate + j]) { free_range = false; break; }
+                    }
+                    if (free_range) { pos = candidate; break; }
+                }
+                if (pos == container_size) {
+                    for (size_t candidate = 0; candidate + len <= container_size; ++candidate) {
+                        bool free_range = true;
+                        for (size_t j = 0; j < len; ++j) {
+                            if (occupied[candidate + j]) { free_range = false; break; }
+                        }
+                        if (free_range) { pos = candidate; break; }
+                    }
                 }
             }
+            if (pos == container_size)
+                throw std::runtime_error("StealthStorage could not allocate non-overlapping scatter ranges");
+
+            m_scatter_positions.emplace_back(pos, len);
+            for (size_t j = 0; j < len; ++j) {
+                occupied[pos + j] = 1;
+                const uint8_t original = container.get_byte(pos + j);
+                m_blend_originals.push_back(original);
+                container.set_byte(pos + j,
+                    static_cast<uint8_t>(original ^ encrypted_stealth[data_offset + j]));
+            }
+            data_offset += len;
         }
     }
-    
+
     template<typename Container>
-    std::vector<uint8_t> extract_from_container(Container& container) {
+    std::vector<uint8_t> extract_from_container(
+        Container& container, const std::vector<uint8_t>& key) {
+        if (key.empty() && !m_scatter_positions.empty())
+            throw std::invalid_argument("StealthStorage requires a non-empty key");
+
+        size_t expected_size = 0;
+        for (const auto& entry : m_scatter_positions) expected_size += entry.second;
+        if (m_blend_originals.size() != expected_size)
+            throw std::logic_error(
+                "StealthStorage extraction requires matching blend_into_container state");
+
         std::vector<uint8_t> result;
+        result.reserve(expected_size);
+        size_t original_offset = 0;
         for (const auto& [pos, len] : m_scatter_positions) {
-            for (size_t i = 0; i < len && pos + i < container.total_bytes(); ++i) {
-                result.push_back(container.get_byte(pos + i));
+            if (pos > container.total_bytes() || len > container.total_bytes() - pos)
+                throw std::out_of_range("StealthStorage scatter range exceeds container size");
+            for (size_t i = 0; i < len; ++i, ++original_offset) {
+                const uint8_t overlaid = container.get_byte(pos + i);
+                result.push_back(static_cast<uint8_t>(
+                    overlaid ^ m_blend_originals[original_offset]));
             }
         }
-        
+
+        // Undo the forward rotation first, then undo the key XOR.
         for (size_t i = 0; i < result.size(); ++i) {
-            result[i] = std::rotr(result[i], (i % 7) + 1);
+            result[i] = std::rotr(result[i], static_cast<int>((i % 7) + 1));
+            result[i] ^= key[i % key.size()];
         }
-        
         return result;
     }
-    
+
+    // Compatibility overload: extraction cannot reverse the keyed layer without
+    // the caller supplying the same key used by blend_into_container().
+    template<typename Container>
+    std::vector<uint8_t> extract_from_container(Container&) {
+        throw std::logic_error(
+            "StealthStorage::extract_from_container requires the matching key argument");
+    }
+
     template<typename Container>
     void remove_from_container(Container& container) {
         for (const auto& [pos, len] : m_scatter_positions) {
@@ -3678,7 +3738,8 @@ private:
     // Rotations must stay inside the element width: a 64-bit std::rotl followed by
     // masking silently discards bits for narrow modes (1/2/3/4/5/6/8/16/32).
     static uint64_t rotl_within(uint64_t v, unsigned r, size_t bits) {
-        if (bits == 0) return v;
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("rotl_within requires a 1..64-bit width");
         r %= static_cast<unsigned>(bits);
         if (r == 0) return v;
         uint64_t mask = element_mask(bits);
@@ -3687,7 +3748,8 @@ private:
     }
 
     static uint64_t rotr_within(uint64_t v, unsigned r, size_t bits) {
-        if (bits == 0) return v;
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("rotr_within requires a 1..64-bit width");
         r %= static_cast<unsigned>(bits);
         if (r == 0) return v;
         uint64_t mask = element_mask(bits);
@@ -3710,6 +3772,24 @@ private:
             if (((y >> i) & 1ULL) ^ prev) x |= (1ULL << i);
         }
         return x;
+    }
+
+    // Width-bounded inverse of y = x ^ ((x << k) & mask). Reconstructs only
+    // the active logical element bits, avoiding an implicit 64-bit inverse.
+    static uint64_t undo_xorshift_left_width(uint64_t y, unsigned k, size_t bits) {
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("xorshift width must be 1..64 bits");
+        if (k == 0) return y & element_mask(bits);
+        const uint64_t mask = element_mask(bits);
+        y &= mask;
+        uint64_t x = 0;
+        for (size_t i = 0; i < bits; ++i) {
+            const uint64_t previous = (i >= k)
+                ? ((x >> (i - k)) & 1ULL) : 0ULL;
+            if (((y >> i) & 1ULL) ^ previous)
+                x |= (uint64_t{1} << i);
+        }
+        return x & mask;
     }
 
     // Inverse of y = x ^ (x >> k), rebuilt from the high bits downward.
@@ -4340,7 +4420,7 @@ private:
         if (bits < 1) return;
         for (size_t i = 0; i < data.element_count(); ++i) {
             unsigned rot = static_cast<unsigned>(i % bits);
-            uint64_t k = std::rotl(m_prng.generate_u64(), static_cast<int>(rot)) & element_mask(bits);
+            uint64_t k = rotl_within(m_prng.generate_u64(), rot, bits);
             data.set_element(i, data.get_element(i) ^ k);
         }
     }
@@ -5126,12 +5206,11 @@ private:
 
     void unapply_instruction_cascade(container_t& data) {
         size_t bits = bit_mode_to_size(data.global_mode());
-        const uint64_t mask = element_mask(bits);
         for (size_t i = 0; i < data.element_count(); ++i) {
             uint64_t instr = m_prng.generate_u64();
             uint64_t v = data.get_element(i);
             switch (instr % 4) {
-                case 0: v = undo_xorshift_left(v, 7) & mask; break;
+                case 0: v = undo_xorshift_left_width(v, 7, bits); break;
                 case 1: v -= m_prng.generate_u64(); break;
                 case 2: v = rotr_within(v, 11, bits); break;
                 default: v ^= m_prng.generate_u64(); break;
@@ -5202,12 +5281,14 @@ private:
 
     void apply_block_resonance(container_t& data) {
         size_t n = data.element_count();
+        const size_t bits = bit_mode_to_size(data.global_mode());
         const size_t block = 64;
         for (size_t off = 0; off < n; off += block) {
             uint64_t resonance = m_prng.generate_u64();
             size_t end = std::min(off + block, n);
             for (size_t i = off; i < end; ++i) {
-                data.set_element(i, data.get_element(i) ^ std::rotl(resonance, static_cast<int>((i - off) % 64)));
+                const unsigned rotation = static_cast<unsigned>((i - off) % bits);
+                data.set_element(i, data.get_element(i) ^ rotl_within(resonance, rotation, bits));
             }
         }
     }
@@ -5259,13 +5340,14 @@ private:
     void apply_parallel_diffuse(container_t& data) {
         size_t n = data.element_count();
         if (n < 2) return;
+        const size_t bits = bit_mode_to_size(data.global_mode());
         size_t threads = std::max<size_t>(1, m_settings.parallel_threads);
         size_t block = (n + threads - 1) / threads;
         for (size_t b = 0; b < n; b += block) {
             size_t end = std::min(b + block, n);
             for (size_t i = end; i-- > b + 1;) {
                 unsigned k = static_cast<unsigned>((i % 17) + 1);
-                data.set_element(i, data.get_element(i) ^ std::rotl(data.get_element(i - 1), k));
+                data.set_element(i, data.get_element(i) ^ rotl_within(data.get_element(i - 1), k, bits));
             }
         }
     }
@@ -5273,13 +5355,14 @@ private:
     void unapply_parallel_diffuse(container_t& data) {
         size_t n = data.element_count();
         if (n < 2) return;
+        const size_t bits = bit_mode_to_size(data.global_mode());
         size_t threads = std::max<size_t>(1, m_settings.parallel_threads);
         size_t block = (n + threads - 1) / threads;
         for (size_t b = 0; b < n; b += block) {
             size_t end = std::min(b + block, n);
             for (size_t i = b + 1; i < end; ++i) {
                 unsigned k = static_cast<unsigned>((i % 17) + 1);
-                data.set_element(i, data.get_element(i) ^ std::rotl(data.get_element(i - 1), k));
+                data.set_element(i, data.get_element(i) ^ rotl_within(data.get_element(i - 1), k, bits));
             }
         }
     }
