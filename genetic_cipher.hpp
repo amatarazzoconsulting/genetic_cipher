@@ -31,6 +31,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <concepts>
 #include <condition_variable>
 #include <cstdint>
 #include <cstddef>
@@ -4768,11 +4769,11 @@ private:
         const uint64_t mask = element_mask(bits);
         for (size_t round = m_settings.diffusion_rounds; round-- > 0;) {
             for (size_t i = 1; i < n; ++i) {
-                const uint64_t feedback = rotl_within(grain_inverse_value<GP>(data.get_element(i), bits, i), 1, bits);
+                const uint64_t feedback = rotl_within(data.get_element(i), 1, bits);
                 data.set_element(i - 1, (grain_inverse_value<GP>(data.get_element(i - 1), bits, i - 1) - feedback) & mask);
             }
             for (size_t i = n; i-- > 1;) {
-                const uint64_t feedback = rotl_within(grain_inverse_value<GP>(data.get_element(i - 1), bits, i - 1), 1, bits);
+                const uint64_t feedback = rotl_within(data.get_element(i - 1), 1, bits);
                 data.set_element(i, (grain_inverse_value<GP>(data.get_element(i), bits, i) - feedback) & mask);
             }
         }
@@ -7636,7 +7637,7 @@ public:
             throw std::logic_error("Authenticated-encryption terminal stages support scalar (<= 64-bit) modes only");
         if (target.element_count() == 0)
             throw std::runtime_error(pad ? "No data to encrypt" : "No data to decrypt");
-        if (pad) pad_to_minimum_size(target);
+        if constexpr (chacha_aead_count != 0) { if (pad) pad_to_minimum_size(target); }
         target.reinterpret_width(BitMode::WORD64);
         struct Restore {
             container_t& t; BitMode mode;
@@ -7669,7 +7670,8 @@ public:
         // Pad *before* the operations run. Padding afterwards would change the
         // element count between encryption and decryption, and every length-aware
         // operation would then invert against the wrong geometry.
-        pad_to_minimum_size(target);
+        if constexpr (chacha_aead_count != 0)
+            pad_to_minimum_size(target);
 
         encrypt_ops(target, std::index_sequence_for<Operations...>{});
 
@@ -7687,6 +7689,10 @@ public:
 
         size_t needed_bytes = m_settings.minimum_encrypted_size - current_size;
         size_t bits_per_element = bit_mode_to_size(target.global_mode());
+        if (bits_per_element == 0 ||
+            needed_bytes > (std::numeric_limits<size_t>::max() - (bits_per_element - 1)) / 8) {
+            throw std::length_error("Padding element count overflows size_t");
+        }
         size_t needed_elements = (needed_bytes * 8 + bits_per_element - 1) / bits_per_element;
         if (needed_elements == 0) return;
 
