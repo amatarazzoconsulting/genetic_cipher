@@ -3635,18 +3635,25 @@ struct stealth_growth_traits<StealthGrowth<P>> {
     static constexpr size_t pct = P;
 };
 
-struct Scatter {};
-struct Shuffle {};
-struct Diffuse {};
-struct Mix {};
-struct MixRotateXor {};
+enum class GrainOperationKind : uint8_t { Scatter, Shuffle, Diffuse, Mix, MixRotateXor, HashChainMixer, Permute, Rotate, Flip, Swap, BufferBitwiseTransform, BufferBitwiseTransform128, RadixDictionaryTransform, ArithmeticNegate, ArithmeticAdd, ArithmeticSub, ArithmeticMul, ArithmeticDiv, ByteSwap, ByteReverse, ByteRotate, WordSwap, WordMix, TransformXorShift, TransformChaCha, TransformSbox, TransformPQC, TransformChaCha20Poly1305, ChunkPermute, ChunkCascade, Cascade, Spiral, Interleave, Entangle, FractalPermute };
+template<typename G, GrainOperationKind K> struct GrainOperationTag { using grain_store=G; static constexpr GrainOperationKind grain_kind=K; };
+template<typename T, typename=void> struct grain_operation_traits { static constexpr bool is=false; };
+template<typename T> struct grain_operation_traits<T,std::void_t<decltype(T::grain_kind),typename T::grain_store>> { static constexpr bool is=true; static constexpr GrainOperationKind kind=T::grain_kind; using grain_store=typename T::grain_store; };
+#define GC_IS_OPERATION(T,K) (grain_operation_traits<T>::is && grain_operation_traits<T>::kind==GrainOperationKind::K)
+template<typename G, typename C> void apply_grain_stage(C& d){if constexpr(G::count){size_t b=bit_mode_to_size(d.global_mode());for(size_t i=0;i<d.element_count();++i)d.set_element(i,G::apply_at(d.get_element(i),b,i));}}
+template<typename G, typename C> void inverse_grain_stage(C& d){if constexpr(G::count){size_t b=bit_mode_to_size(d.global_mode());for(size_t i=0;i<d.element_count();++i)d.set_element(i,G::inverse_at(d.get_element(i),b,i));}}
+template<typename G=GrainStore<>> struct Scatter : GrainOperationTag<G, GrainOperationKind::Scatter> {};
+template<typename G=GrainStore<>> struct Shuffle : GrainOperationTag<G, GrainOperationKind::Shuffle> {};
+template<typename G=GrainStore<>> struct Diffuse : GrainOperationTag<G, GrainOperationKind::Diffuse> {};
+template<typename G=GrainStore<>> struct Mix : GrainOperationTag<G, GrainOperationKind::Mix> {};
+template<typename G=GrainStore<>> struct MixRotateXor : GrainOperationTag<G, GrainOperationKind::MixRotateXor> {};
 // Sequential reversible value mixer. Its state is reproduced from the
 // operation-index-reseeded PRNG, so no process-local transform object is needed.
-struct HashChainMixer {};
-struct Permute {};
-struct Rotate {};
-struct Flip {};
-struct Swap {};
+template<typename G=GrainStore<>> struct HashChainMixer : GrainOperationTag<G, GrainOperationKind::HashChainMixer> {};
+template<typename G=GrainStore<>> struct Permute : GrainOperationTag<G, GrainOperationKind::Permute> {};
+template<typename G=GrainStore<>> struct Rotate : GrainOperationTag<G, GrainOperationKind::Rotate> {};
+template<typename G=GrainStore<>> struct Flip : GrainOperationTag<G, GrainOperationKind::Flip> {};
+template<typename G=GrainStore<>> struct Swap : GrainOperationTag<G, GrainOperationKind::Swap> {};
 
 // Bitwise operation tags are declared after GrayCodeStyle/GrainStore.
 
@@ -3694,28 +3701,28 @@ struct MultiGrayCode {
 template<typename T> struct is_multi_gray_code : std::false_type {};
 template<typename SL, bool UP, typename G>
 struct is_multi_gray_code<MultiGrayCode<SL, UP, G>> : std::true_type {};
-struct BufferBitwiseTransform {};
-struct BufferBitwiseTransform128 {};
-struct RadixDictionaryTransform {};
+template<typename G=GrainStore<>> struct BufferBitwiseTransform : GrainOperationTag<G, GrainOperationKind::BufferBitwiseTransform> {};
+template<typename G=GrainStore<>> struct BufferBitwiseTransform128 : GrainOperationTag<G, GrainOperationKind::BufferBitwiseTransform128> {};
+template<typename G=GrainStore<>> struct RadixDictionaryTransform : GrainOperationTag<G, GrainOperationKind::RadixDictionaryTransform> {};
 
-struct ArithmeticNegate {};
-struct ArithmeticAdd {};
-struct ArithmeticSub {};
-struct ArithmeticMul {};
-struct ArithmeticDiv {};
+template<typename G=GrainStore<>> struct ArithmeticNegate : GrainOperationTag<G, GrainOperationKind::ArithmeticNegate> {};
+template<typename G=GrainStore<>> struct ArithmeticAdd : GrainOperationTag<G, GrainOperationKind::ArithmeticAdd> {};
+template<typename G=GrainStore<>> struct ArithmeticSub : GrainOperationTag<G, GrainOperationKind::ArithmeticSub> {};
+template<typename G=GrainStore<>> struct ArithmeticMul : GrainOperationTag<G, GrainOperationKind::ArithmeticMul> {};
+template<typename G=GrainStore<>> struct ArithmeticDiv : GrainOperationTag<G, GrainOperationKind::ArithmeticDiv> {};
 
-struct ByteSwap {};
-struct ByteReverse {};
-struct ByteRotate {};
-struct WordSwap {};
-struct WordMix {};
+template<typename G=GrainStore<>> struct ByteSwap : GrainOperationTag<G, GrainOperationKind::ByteSwap> {};
+template<typename G=GrainStore<>> struct ByteReverse : GrainOperationTag<G, GrainOperationKind::ByteReverse> {};
+template<typename G=GrainStore<>> struct ByteRotate : GrainOperationTag<G, GrainOperationKind::ByteRotate> {};
+template<typename G=GrainStore<>> struct WordSwap : GrainOperationTag<G, GrainOperationKind::WordSwap> {};
+template<typename G=GrainStore<>> struct WordMix : GrainOperationTag<G, GrainOperationKind::WordMix> {};
 
-struct TransformXorShift {};
-struct TransformChaCha {}; // legacy reversible quarter-round-like mixer; not RFC 8439 AEAD
-struct TransformSbox {};
-using TransformAES = TransformSbox; // source-compatibility alias; this is not AES
-struct TransformPQC {};
-struct TransformChaCha20Poly1305 {}; // OpenSSL EVP authenticated-encryption terminal stage
+template<typename G=GrainStore<>> struct TransformXorShift : GrainOperationTag<G, GrainOperationKind::TransformXorShift> {};
+template<typename G=GrainStore<>> struct TransformChaCha : GrainOperationTag<G, GrainOperationKind::TransformChaCha> {}; // legacy reversible quarter-round-like mixer; not RFC 8439 AEAD
+template<typename G=GrainStore<>> struct TransformSbox : GrainOperationTag<G, GrainOperationKind::TransformSbox> {};
+using TransformAES = TransformSbox<>; // source-compatibility alias; this is not AES
+template<typename G=GrainStore<>> struct TransformPQC : GrainOperationTag<G, GrainOperationKind::TransformPQC> {};
+template<typename G=GrainStore<>> struct TransformChaCha20Poly1305 : GrainOperationTag<G, GrainOperationKind::TransformChaCha20Poly1305> {}; // OpenSSL EVP authenticated-encryption terminal stage
 
 
 struct PushMode {};
@@ -3724,15 +3731,15 @@ struct SwitchMode {};
 struct ModeCycle {};
 struct ModeFeedback {};
 
-struct ChunkPermute {};
-struct ChunkCascade {};
+template<typename G=GrainStore<>> struct ChunkPermute : GrainOperationTag<G, GrainOperationKind::ChunkPermute> {};
+template<typename G=GrainStore<>> struct ChunkCascade : GrainOperationTag<G, GrainOperationKind::ChunkCascade> {};
 
-struct Cascade {};
-struct Spiral {};
-struct Interleave {};
-struct Entangle {};
+template<typename G=GrainStore<>> struct Cascade : GrainOperationTag<G, GrainOperationKind::Cascade> {};
+template<typename G=GrainStore<>> struct Spiral : GrainOperationTag<G, GrainOperationKind::Spiral> {};
+template<typename G=GrainStore<>> struct Interleave : GrainOperationTag<G, GrainOperationKind::Interleave> {};
+template<typename G=GrainStore<>> struct Entangle : GrainOperationTag<G, GrainOperationKind::Entangle> {};
 template<typename... MixerTypes> struct Avalanche {};
-struct FractalPermute {};
+template<typename G=GrainStore<>> struct FractalPermute : GrainOperationTag<G, GrainOperationKind::FractalPermute> {};
 template<typename... MixerTypes> struct ChaosInject {};
 
 // Mixer contract: provide static apply(value, bits, key) and inverse(value, bits, key)
@@ -4725,6 +4732,10 @@ private:
 
     // Reversible neighbor mixing uses modular carries to spread changes between
     // bit positions as well as across elements.
+    template<typename GP> static uint64_t grain_apply_value(uint64_t v, size_t bits, size_t i) { if constexpr (GP::count) return GP::apply_at(v, bits, i); return v & element_mask(bits); }
+    template<typename GP> static uint64_t grain_inverse_value(uint64_t v, size_t bits, size_t i) { if constexpr (GP::count) return GP::inverse_at(v, bits, i); return v & element_mask(bits); }
+
+    template<typename GP = GrainStore<>>
     void apply_diffuse(container_t& data) {
         size_t n = data.element_count();
         if (n < 2) return;
@@ -4733,15 +4744,16 @@ private:
         for (size_t round = 0; round < m_settings.diffusion_rounds; ++round) {
             for (size_t i = 1; i < n; ++i) {
                 const uint64_t feedback = rotl_within(data.get_element(i - 1), 1, bits);
-                data.set_element(i, (data.get_element(i) + feedback) & mask);
+                data.set_element(i, grain_apply_value<GP>((data.get_element(i) + feedback) & mask, bits, i));
             }
             for (size_t i = n - 1; i-- > 0;) {
                 const uint64_t feedback = rotl_within(data.get_element(i + 1), 1, bits);
-                data.set_element(i, (data.get_element(i) + feedback) & mask);
+                data.set_element(i, grain_apply_value<GP>((data.get_element(i) + feedback) & mask, bits, i));
             }
         }
     }
 
+    template<typename GP = GrainStore<>>
     void unapply_diffuse(container_t& data) {
         size_t n = data.element_count();
         if (n < 2) return;
@@ -4749,19 +4761,20 @@ private:
         const uint64_t mask = element_mask(bits);
         for (size_t round = m_settings.diffusion_rounds; round-- > 0;) {
             for (size_t i = 1; i < n; ++i) {
-                const uint64_t feedback = rotl_within(data.get_element(i), 1, bits);
-                data.set_element(i - 1, (data.get_element(i - 1) - feedback) & mask);
+                const uint64_t feedback = rotl_within(grain_inverse_value<GP>(data.get_element(i), bits, i), 1, bits);
+                data.set_element(i - 1, (grain_inverse_value<GP>(data.get_element(i - 1), bits, i - 1) - feedback) & mask);
             }
             for (size_t i = n; i-- > 1;) {
-                const uint64_t feedback = rotl_within(data.get_element(i - 1), 1, bits);
-                data.set_element(i, (data.get_element(i) - feedback) & mask);
+                const uint64_t feedback = rotl_within(grain_inverse_value<GP>(data.get_element(i - 1), bits, i - 1), 1, bits);
+                data.set_element(i, (grain_inverse_value<GP>(data.get_element(i), bits, i) - feedback) & mask);
             }
         }
     }
 
+    template<typename GP = GrainStore<>>
     void apply_mix(container_t& data) {
         for (size_t i = 0; i < data.element_count(); ++i) {
-            data.set_element(i, data.get_element(i) ^ m_prng.generate_u64());
+            data.set_element(i, grain_apply_value<GP>(data.get_element(i) ^ m_prng.generate_u64(), bit_mode_to_size(data.global_mode()), i));
         }
     }
 
@@ -5430,12 +5443,14 @@ private:
     // Arithmetic Operations (modulo 2^bits, odd multipliers keep them invertible)
     // ============================================================================
 
+    template<typename GP = GrainStore<>>
     void apply_arithmetic_negate(container_t& data) {
         for (size_t i = 0; i < data.element_count(); ++i) {
-            data.set_element(i, static_cast<uint64_t>(0) - data.get_element(i));
+            data.set_element(i, grain_apply_value<GP>(static_cast<uint64_t>(0) - data.get_element(i), bit_mode_to_size(data.global_mode()), i));
         }
     }
 
+    template<typename GP = GrainStore<>>
     void apply_arithmetic_add(container_t& data) {
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
@@ -5444,11 +5459,11 @@ private:
             const uint64_t k =
                 random_element_value(m_prng, bits, true);
     
-            data.set_element(
-                i, (data.get_element(i) + k) & mask);
+            data.set_element(i, grain_apply_value<GP>((data.get_element(i) + k) & mask, bits, i));
         }
     }
     
+    template<typename GP = GrainStore<>>
     void apply_arithmetic_sub(container_t& data) {
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
@@ -5457,11 +5472,11 @@ private:
             const uint64_t k =
                 random_element_value(m_prng, bits, true);
     
-            data.set_element(
-                i, (data.get_element(i) - k) & mask);
+            data.set_element(i, grain_apply_value<GP>((data.get_element(i) - k) & mask, bits, i));
         }
     }
     
+    template<typename GP = GrainStore<>>
     void apply_arithmetic_mul(container_t& data) {
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
@@ -5470,11 +5485,11 @@ private:
             const uint64_t k =
                 random_odd_element_value(m_prng, bits);
     
-            data.set_element(
-                i, (data.get_element(i) * k) & mask);
+            data.set_element(i, grain_apply_value<GP>((data.get_element(i) * k) & mask, bits, i));
         }
     }
     
+    template<typename GP = GrainStore<>>
     void unapply_arithmetic_mul(container_t& data) {
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
@@ -5484,11 +5499,12 @@ private:
                 random_odd_element_value(m_prng, bits);
     
             data.set_element(
-                i, (data.get_element(i) *
+                i, (grain_inverse_value<GP>(data.get_element(i), bits, i) *
                     mod_inverse_odd(k)) & mask);
         }
     }
     
+    template<typename GP = GrainStore<>>
     void apply_arithmetic_div(container_t& data) {
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
@@ -5503,6 +5519,7 @@ private:
         }
     }
     
+    template<typename GP = GrainStore<>>
     void unapply_arithmetic_div(container_t& data) {
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
@@ -5511,8 +5528,7 @@ private:
             const uint64_t k =
                 random_odd_element_value(m_prng, bits);
     
-            data.set_element(
-                i, (data.get_element(i) * k) & mask);
+            data.set_element(i, grain_inverse_value<GP>(data.get_element(i), bits, i) * k) & mask, bits, i));
         }
     }
 
@@ -7045,19 +7061,22 @@ private:
     // Dispatch: forward operations and their inverses
     // ============================================================================
 
+    template<typename T> void apply_operation(container_t& d){if constexpr(grain_operation_traits<T>::is){apply_operation_impl<T>(d); if constexpr(!(grain_operation_traits<T>::kind==GrainOperationKind::Diffuse || grain_operation_traits<T>::kind==GrainOperationKind::Mix || (grain_operation_traits<T>::kind>=GrainOperationKind::ArithmeticNegate && grain_operation_traits<T>::kind<=GrainOperationKind::ArithmeticDiv))) apply_grain_stage<typename grain_operation_traits<T>::grain_store>(d);}else apply_operation_impl<T>(d);}
+    template<typename T> void apply_reverse_operation(container_t& d){if constexpr(grain_operation_traits<T>::is){if constexpr(!(grain_operation_traits<T>::kind==GrainOperationKind::Diffuse || grain_operation_traits<T>::kind==GrainOperationKind::Mix || (grain_operation_traits<T>::kind>=GrainOperationKind::ArithmeticNegate && grain_operation_traits<T>::kind<=GrainOperationKind::ArithmeticDiv))) inverse_grain_stage<typename grain_operation_traits<T>::grain_store>(d);apply_reverse_operation_impl<T>(d);}else apply_reverse_operation_impl<T>(d);}
+
     template<typename T>
-    void apply_operation(container_t& data) {
+    void apply_operation_impl(container_t& data) {
         if constexpr (stealth_growth_traits<T>::is) apply_stealth_growth<stealth_growth_traits<T>::pct>(data);
-        else if constexpr (std::is_same_v<T, Scatter>) apply_scatter(data);
-        else if constexpr (std::is_same_v<T, Shuffle>) apply_shuffle(data);
-        else if constexpr (std::is_same_v<T, Diffuse>) apply_diffuse(data);
-        else if constexpr (std::is_same_v<T, Mix>) apply_mix(data);
-        else if constexpr (std::is_same_v<T, MixRotateXor>) apply_mix_rotate_xor(data, true);
-        else if constexpr (std::is_same_v<T, HashChainMixer>) apply_hash_chain_mixer(data, true);
-        else if constexpr (std::is_same_v<T, Permute>) apply_permute(data);
-        else if constexpr (std::is_same_v<T, Rotate>) apply_rotate(data);
-        else if constexpr (std::is_same_v<T, Flip>) apply_flip(data);
-        else if constexpr (std::is_same_v<T, Swap>) apply_swap(data);
+        else if constexpr (GC_IS_OPERATION(T, Scatter)) apply_scatter(data);
+        else if constexpr (GC_IS_OPERATION(T, Shuffle)) apply_shuffle(data);
+        else if constexpr (GC_IS_OPERATION(T, Diffuse)) apply_diffuse<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, Mix)) apply_mix<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, MixRotateXor)) apply_mix_rotate_xor(data, true);
+        else if constexpr (GC_IS_OPERATION(T, HashChainMixer)) apply_hash_chain_mixer(data, true);
+        else if constexpr (GC_IS_OPERATION(T, Permute)) apply_permute(data);
+        else if constexpr (GC_IS_OPERATION(T, Rotate)) apply_rotate(data);
+        else if constexpr (GC_IS_OPERATION(T, Flip)) apply_flip(data);
+        else if constexpr (GC_IS_OPERATION(T, Swap)) apply_swap(data);
         else if constexpr (is_bitwise_not<T>::value) { apply_bitwise_not<typename T::grain_store>(data); }
         else if constexpr (is_bitwise_rotl<T>::value) { apply_bitwise_rotl<typename T::grain_store>(data); }
         else if constexpr (is_bitwise_rotr<T>::value) { apply_bitwise_rotr<typename T::grain_store>(data); }
@@ -7068,36 +7087,36 @@ private:
         else if constexpr (is_bitwise_xor<T>::value) { apply_bitwise_xor<typename T::grain_store>(data); }
         else if constexpr (is_bitwise_and<T>::value) { apply_bitwise_and<typename T::grain_store>(data); }
         else if constexpr (is_bitwise_or<T>::value) { apply_bitwise_or<typename T::grain_store>(data); }
-        else if constexpr (std::is_same_v<T, BufferBitwiseTransform>) apply_buffer_bitwise_transform(data, false);
-        else if constexpr (std::is_same_v<T, BufferBitwiseTransform128>) apply_buffer_bitwise_transform128(data, false);
-        else if constexpr (std::is_same_v<T, RadixDictionaryTransform>) apply_radix_dictionary_transform(data, false);
-        else if constexpr (std::is_same_v<T, ArithmeticNegate>) apply_arithmetic_negate(data);
-        else if constexpr (std::is_same_v<T, ArithmeticAdd>) apply_arithmetic_add(data);
-        else if constexpr (std::is_same_v<T, ArithmeticSub>) apply_arithmetic_sub(data);
-        else if constexpr (std::is_same_v<T, ArithmeticMul>) apply_arithmetic_mul(data);
-        else if constexpr (std::is_same_v<T, ArithmeticDiv>) apply_arithmetic_div(data);
-        else if constexpr (std::is_same_v<T, ByteSwap>) apply_byte_swap(data);
-        else if constexpr (std::is_same_v<T, ByteReverse>) apply_byte_reverse(data);
-        else if constexpr (std::is_same_v<T, ByteRotate>) apply_byte_rotate(data);
-        else if constexpr (std::is_same_v<T, WordSwap>) apply_word_swap(data);
-        else if constexpr (std::is_same_v<T, WordMix>) apply_word_mix(data);
-        else if constexpr (std::is_same_v<T, TransformXorShift>) apply_transform_xorshift(data);
-        else if constexpr (std::is_same_v<T, TransformChaCha>) apply_transform_chacha(data);
-        else if constexpr (std::is_same_v<T, TransformSbox>) apply_transform_sbox(data);
-        else if constexpr (std::is_same_v<T, TransformChaCha20Poly1305>) seal_chacha_container(data);
-        else if constexpr (std::is_same_v<T, TransformPQC>) seal_pqc_container(data);
+        else if constexpr (GC_IS_OPERATION(T, BufferBitwiseTransform)) apply_buffer_bitwise_transform(data, false);
+        else if constexpr (GC_IS_OPERATION(T, BufferBitwiseTransform128)) apply_buffer_bitwise_transform128(data, false);
+        else if constexpr (GC_IS_OPERATION(T, RadixDictionaryTransform)) apply_radix_dictionary_transform(data, false);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticNegate)) apply_arithmetic_negate<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticAdd)) apply_arithmetic_add<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticSub)) apply_arithmetic_sub<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticMul)) apply_arithmetic_mul<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticDiv)) apply_arithmetic_div<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteSwap)) apply_byte_swap(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteReverse)) apply_byte_reverse(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteRotate)) apply_byte_rotate(data);
+        else if constexpr (GC_IS_OPERATION(T, WordSwap)) apply_word_swap(data);
+        else if constexpr (GC_IS_OPERATION(T, WordMix)) apply_word_mix(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformXorShift)) apply_transform_xorshift(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformChaCha)) apply_transform_chacha(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformSbox)) apply_transform_sbox(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformChaCha20Poly1305)) seal_chacha_container(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformPQC)) seal_pqc_container(data);
         else if constexpr (std::is_same_v<T, PushMode>) apply_push_mode(data);
         else if constexpr (std::is_same_v<T, PopMode>) apply_pop_mode(data);
         else if constexpr (std::is_same_v<T, SwitchMode>) apply_switch_mode(data);
         else if constexpr (std::is_same_v<T, ModeCycle>) apply_mode_cycle(data);
         else if constexpr (std::is_same_v<T, ModeFeedback>) apply_mode_feedback(data);
-        else if constexpr (std::is_same_v<T, ChunkPermute>) apply_chunk_permute(data);
-        else if constexpr (std::is_same_v<T, ChunkCascade>) apply_chunk_cascade(data);
-        else if constexpr (std::is_same_v<T, Cascade>) apply_cascade(data);
-        else if constexpr (std::is_same_v<T, Spiral>) apply_spiral(data);
-        else if constexpr (std::is_same_v<T, Interleave>) apply_interleave(data);
-        else if constexpr (std::is_same_v<T, Entangle>) apply_entangle(data);
-        else if constexpr (std::is_same_v<T, FractalPermute>) apply_fractal_permute(data);
+        else if constexpr (GC_IS_OPERATION(T, ChunkPermute)) apply_chunk_permute(data);
+        else if constexpr (GC_IS_OPERATION(T, ChunkCascade)) apply_chunk_cascade(data);
+        else if constexpr (GC_IS_OPERATION(T, Cascade)) apply_cascade(data);
+        else if constexpr (GC_IS_OPERATION(T, Spiral)) apply_spiral(data);
+        else if constexpr (GC_IS_OPERATION(T, Interleave)) apply_interleave(data);
+        else if constexpr (GC_IS_OPERATION(T, Entangle)) apply_entangle(data);
+        else if constexpr (GC_IS_OPERATION(T, FractalPermute)) apply_fractal_permute(data);
         else if constexpr (mixer_transform_traits<T>::kind == 1) apply_buffer_mixer<typename mixer_transform_traits<T>::tuple>(data, false);
         else if constexpr (mixer_transform_traits<T>::kind == 2) apply_dual_block_weave<typename mixer_transform_traits<T>::tuple>(data, false);
         else if constexpr (mixer_transform_traits<T>::kind == 3) apply_state_machine_mix<typename mixer_transform_traits<T>::tuple>(data, false);
@@ -7132,18 +7151,18 @@ private:
     }
 
     template<typename T>
-    void apply_reverse_operation(container_t& data) {
+    void apply_reverse_operation_impl(container_t& data) {
         if constexpr (stealth_growth_traits<T>::is) unapply_stealth_growth<stealth_growth_traits<T>::pct>(data);
-        else if constexpr (std::is_same_v<T, Scatter>) unapply_scatter(data);
-        else if constexpr (std::is_same_v<T, Shuffle>) unapply_shuffle(data);
-        else if constexpr (std::is_same_v<T, Diffuse>) unapply_diffuse(data);
-        else if constexpr (std::is_same_v<T, Mix>) apply_mix(data);
-        else if constexpr (std::is_same_v<T, MixRotateXor>) apply_mix_rotate_xor(data, false);
-        else if constexpr (std::is_same_v<T, HashChainMixer>) apply_hash_chain_mixer(data, false);
-        else if constexpr (std::is_same_v<T, Permute>) unapply_permute(data);
-        else if constexpr (std::is_same_v<T, Rotate>) unapply_rotate(data);
-        else if constexpr (std::is_same_v<T, Flip>) apply_flip(data);
-        else if constexpr (std::is_same_v<T, Swap>) apply_swap(data);
+        else if constexpr (GC_IS_OPERATION(T, Scatter)) unapply_scatter(data);
+        else if constexpr (GC_IS_OPERATION(T, Shuffle)) unapply_shuffle(data);
+        else if constexpr (GC_IS_OPERATION(T, Diffuse)) unapply_diffuse<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, Mix)) apply_mix<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, MixRotateXor)) apply_mix_rotate_xor(data, false);
+        else if constexpr (GC_IS_OPERATION(T, HashChainMixer)) apply_hash_chain_mixer(data, false);
+        else if constexpr (GC_IS_OPERATION(T, Permute)) unapply_permute(data);
+        else if constexpr (GC_IS_OPERATION(T, Rotate)) unapply_rotate(data);
+        else if constexpr (GC_IS_OPERATION(T, Flip)) apply_flip(data);
+        else if constexpr (GC_IS_OPERATION(T, Swap)) apply_swap(data);
         else if constexpr (is_bitwise_not<T>::value) { unapply_bitwise_not<typename T::grain_store>(data); }
         else if constexpr (is_bitwise_rotl<T>::value) { unapply_bitwise_rotl<typename T::grain_store>(data); }
         else if constexpr (is_bitwise_rotr<T>::value) { unapply_bitwise_rotr<typename T::grain_store>(data); }
@@ -7154,36 +7173,36 @@ private:
         else if constexpr (is_bitwise_xor<T>::value) { unapply_bitwise_xor<typename T::grain_store>(data); }
         else if constexpr (is_bitwise_and<T>::value) { unapply_bitwise_and<typename T::grain_store>(data); }
         else if constexpr (is_bitwise_or<T>::value) { unapply_bitwise_or<typename T::grain_store>(data); }
-        else if constexpr (std::is_same_v<T, BufferBitwiseTransform>) apply_buffer_bitwise_transform(data, true);
-        else if constexpr (std::is_same_v<T, BufferBitwiseTransform128>) apply_buffer_bitwise_transform128(data, true);
-        else if constexpr (std::is_same_v<T, RadixDictionaryTransform>) apply_radix_dictionary_transform(data, true);
-        else if constexpr (std::is_same_v<T, ArithmeticNegate>) apply_arithmetic_negate(data);
-        else if constexpr (std::is_same_v<T, ArithmeticAdd>) apply_arithmetic_sub(data);
-        else if constexpr (std::is_same_v<T, ArithmeticSub>) apply_arithmetic_add(data);
-        else if constexpr (std::is_same_v<T, ArithmeticMul>) unapply_arithmetic_mul(data);
-        else if constexpr (std::is_same_v<T, ArithmeticDiv>) unapply_arithmetic_div(data);
-        else if constexpr (std::is_same_v<T, ByteSwap>) apply_byte_swap(data);
-        else if constexpr (std::is_same_v<T, ByteReverse>) apply_byte_reverse(data);
-        else if constexpr (std::is_same_v<T, ByteRotate>) unapply_byte_rotate(data);
-        else if constexpr (std::is_same_v<T, WordSwap>) apply_word_swap(data);
-        else if constexpr (std::is_same_v<T, WordMix>) unapply_word_mix(data);
-        else if constexpr (std::is_same_v<T, TransformXorShift>) unapply_transform_xorshift(data);
-        else if constexpr (std::is_same_v<T, TransformChaCha>) unapply_transform_chacha(data);
-        else if constexpr (std::is_same_v<T, TransformSbox>) unapply_transform_sbox(data);
-        else if constexpr (std::is_same_v<T, TransformChaCha20Poly1305>) { }
-        else if constexpr (std::is_same_v<T, TransformPQC>) { }
+        else if constexpr (GC_IS_OPERATION(T, BufferBitwiseTransform)) apply_buffer_bitwise_transform(data, true);
+        else if constexpr (GC_IS_OPERATION(T, BufferBitwiseTransform128)) apply_buffer_bitwise_transform128(data, true);
+        else if constexpr (GC_IS_OPERATION(T, RadixDictionaryTransform)) apply_radix_dictionary_transform(data, true);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticNegate)) apply_arithmetic_negate<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticAdd)) apply_arithmetic_sub<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticSub)) apply_arithmetic_add<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticMul)) unapply_arithmetic_mul<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticDiv)) unapply_arithmetic_div<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteSwap)) apply_byte_swap(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteReverse)) apply_byte_reverse(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteRotate)) unapply_byte_rotate(data);
+        else if constexpr (GC_IS_OPERATION(T, WordSwap)) apply_word_swap(data);
+        else if constexpr (GC_IS_OPERATION(T, WordMix)) unapply_word_mix(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformXorShift)) unapply_transform_xorshift(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformChaCha)) unapply_transform_chacha(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformSbox)) unapply_transform_sbox(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformChaCha20Poly1305)) { }
+        else if constexpr (GC_IS_OPERATION(T, TransformPQC)) { }
         else if constexpr (std::is_same_v<T, PushMode>) unapply_push_mode(data);
         else if constexpr (std::is_same_v<T, PopMode>) unapply_pop_mode(data);
         else if constexpr (std::is_same_v<T, SwitchMode>) apply_switch_mode(data);
         else if constexpr (std::is_same_v<T, ModeCycle>) unapply_mode_cycle(data);
         else if constexpr (std::is_same_v<T, ModeFeedback>) apply_mode_feedback(data);
-        else if constexpr (std::is_same_v<T, ChunkPermute>) unapply_chunk_permute(data);
-        else if constexpr (std::is_same_v<T, ChunkCascade>) unapply_chunk_cascade(data);
-        else if constexpr (std::is_same_v<T, Cascade>) unapply_cascade(data);
-        else if constexpr (std::is_same_v<T, Spiral>) unapply_spiral(data);
-        else if constexpr (std::is_same_v<T, Interleave>) unapply_interleave(data);
-        else if constexpr (std::is_same_v<T, Entangle>) unapply_entangle(data);
-        else if constexpr (std::is_same_v<T, FractalPermute>) unapply_fractal_permute(data);
+        else if constexpr (GC_IS_OPERATION(T, ChunkPermute)) unapply_chunk_permute(data);
+        else if constexpr (GC_IS_OPERATION(T, ChunkCascade)) unapply_chunk_cascade(data);
+        else if constexpr (GC_IS_OPERATION(T, Cascade)) unapply_cascade(data);
+        else if constexpr (GC_IS_OPERATION(T, Spiral)) unapply_spiral(data);
+        else if constexpr (GC_IS_OPERATION(T, Interleave)) unapply_interleave(data);
+        else if constexpr (GC_IS_OPERATION(T, Entangle)) unapply_entangle(data);
+        else if constexpr (GC_IS_OPERATION(T, FractalPermute)) unapply_fractal_permute(data);
         else if constexpr (mixer_transform_traits<T>::kind == 1) apply_buffer_mixer<typename mixer_transform_traits<T>::tuple>(data, true);
         else if constexpr (mixer_transform_traits<T>::kind == 2) apply_dual_block_weave<typename mixer_transform_traits<T>::tuple>(data, true);
         else if constexpr (mixer_transform_traits<T>::kind == 3) apply_state_machine_mix<typename mixer_transform_traits<T>::tuple>(data, true);
@@ -7273,7 +7292,7 @@ private:
             // never execute inside a bulk window or mode-XOR wrapper.
             m_prng.reseed(op_token(Index));
             apply_operation<T>(data);
-        } else if constexpr (std::is_same_v<T, TransformPQC> || std::is_same_v<T, TransformChaCha20Poly1305>) {
+        } else if constexpr (GC_IS_OPERATION(T, TransformPQC) || GC_IS_OPERATION(T, TransformChaCha20Poly1305)) {
             m_prng.reseed(op_token(Index));
             apply_operation<T>(data);
         } else {
@@ -7305,7 +7324,7 @@ private:
                       stealth_growth_traits<T>::pct != 0) {
             m_prng.reseed(op_token(Index));
             apply_reverse_operation<T>(data);
-        } else if constexpr (std::is_same_v<T, TransformPQC> || std::is_same_v<T, TransformChaCha20Poly1305>) {
+        } else if constexpr (GC_IS_OPERATION(T, TransformPQC) || GC_IS_OPERATION(T, TransformChaCha20Poly1305)) {
             m_prng.reseed(op_token(Index));
             apply_reverse_operation<T>(data);
         } else {
