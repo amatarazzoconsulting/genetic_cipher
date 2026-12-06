@@ -2512,6 +2512,363 @@ public:
 };
 
 // ============================================================================
+// Reversible mathematical transform plugins (integrated into this header)
+// ============================================================================
+namespace math_transform_detail {
+
+inline constexpr std::array<std::uint8_t, 12> k8BitPrimes{{
+    5, 13, 29, 37, 53, 61, 101, 109, 149, 157, 173, 181
+}};
+inline constexpr std::array<std::uint16_t, 12> k16BitPrimes{{
+    0xff9d, 0xff85, 0xff65, 0xff4d, 0xff1d, 0xff0d,
+    0xfef5, 0xfebd, 0xfe95, 0xfe75, 0xfe4d, 0xfe1d
+}};
+inline constexpr std::array<std::uint32_t, 12> k32BitPrimes{{
+    0xffffff9dU, 0xffffff95U, 0xfffffef5U, 0xfffffed5U,
+    0xfffffec5U, 0xfffffe7dU, 0xfffffe5dU, 0xfffffe2dU,
+    0xfffffe1dU, 0xfffffd85U, 0xfffffccdU, 0xfffffc65U
+}};
+inline constexpr std::array<std::uint64_t, 12> k64BitPrimes{{
+    UINT64_C(0xffffffffffffffc5), UINT64_C(0xffffffffffffffad),
+    UINT64_C(0xffffffffffffff4d), UINT64_C(0xfffffffffffffebd),
+    UINT64_C(0xfffffffffffffe95), UINT64_C(0xfffffffffffffcb5),
+    UINT64_C(0xfffffffffffffc7d), UINT64_C(0xfffffffffffffb2d),
+    UINT64_C(0xfffffffffffffb05), UINT64_C(0xfffffffffffffad5),
+    UINT64_C(0xfffffffffffffa9d), UINT64_C(0xfffffffffffffa3d)
+}};
+
+inline constexpr std::uint64_t mask_for_width(std::size_t width) noexcept {
+    return width >= 64 ? UINT64_MAX : (width == 0 ? 0 : ((UINT64_C(1) << width) - 1));
+}
+
+inline std::uint64_t prime_for_width(std::size_t width, std::size_t index) noexcept {
+    if (width <= 8)  return k8BitPrimes[index % k8BitPrimes.size()];
+    if (width <= 16) return k16BitPrimes[index % k16BitPrimes.size()];
+    if (width <= 32) return k32BitPrimes[index % k32BitPrimes.size()];
+    return k64BitPrimes[index % k64BitPrimes.size()];
+}
+
+// Unsigned overflow is defined modulo 2^64; masking therefore gives exact
+// multiplication modulo 2^width for every supported width <= 64.
+inline std::uint64_t mul2w(std::uint64_t a, std::uint64_t b,
+                           std::size_t width) noexcept {
+    return (a * b) & mask_for_width(width);
+}
+inline std::uint64_t add2w(std::uint64_t a, std::uint64_t b,
+                           std::size_t width) noexcept {
+    return (a + b) & mask_for_width(width);
+}
+inline std::uint64_t sub2w(std::uint64_t a, std::uint64_t b,
+                           std::size_t width) noexcept {
+    return (a - b) & mask_for_width(width);
+}
+
+inline std::uint64_t pow2w(std::uint64_t base, std::uint64_t exponent,
+                           std::size_t width) noexcept {
+    const auto mask = mask_for_width(width);
+    std::uint64_t result = UINT64_C(1) & mask;
+    base &= mask;
+    while (exponent) {
+        if (exponent & 1U) result = mul2w(result, base, width);
+        exponent >>= 1U;
+        if (exponent) base = mul2w(base, base, width);
+    }
+    return result;
+}
+
+// Newton iteration; value must be odd. Six rounds reach 64 bits from
+// a one-bit inverse, and fewer-width results are obtained by masking.
+inline std::uint64_t inverse_odd2w(std::uint64_t value,
+                                  std::size_t width) {
+    if ((value & 1U) == 0 || width == 0 || width > 64)
+        throw std::logic_error("inverse_odd2w requires an odd value and width 1..64");
+    std::uint64_t x = value;
+    for (unsigned i = 0; i < 6; ++i)
+        x = mul2w(x, sub2w(2, mul2w(value, x, width), width), width);
+    return x & mask_for_width(width);
+}
+
+// Discrete logarithm in the cyclic subgroup {z : z == 1 (mod 4)}.
+// The supplied base must be 5 (mod 8), hence has order 2^(width-2).
+inline std::uint64_t log_generator2w(std::uint64_t base,
+                                     std::uint64_t target,
+                                     std::size_t width) {
+    if (width < 4 || width > 64 || (base & 7U) != 5U || (target & 3U) != 1U)
+        throw std::logic_error("invalid 2-adic discrete-log domain");
+    std::uint64_t exponent = 0;
+    std::uint64_t current = 1;
+    for (std::size_t bit = 0; bit < width - 2; ++bit) {
+        const std::uint64_t ratio = mul2w(target, inverse_odd2w(current, width), width);
+        if ((ratio >> (bit + 2)) & 1U) {
+            exponent |= (UINT64_C(1) << bit);
+            current = mul2w(current, pow2w(base, UINT64_C(1) << bit, width), width);
+        }
+    }
+    return exponent & mask_for_width(width - 2);
+}
+
+inline std::uint64_t choose_generator(std::uint64_t random, std::size_t width) noexcept {
+    // Every table member is prime and 5 mod 8. Masking to width >= 4
+    // preserves the 5 mod 8 residue and full order 2^(width-2).
+    return prime_for_width(width, static_cast<std::size_t>(random % 12U)) &
+           mask_for_width(width);
+}
+
+inline std::vector<std::size_t> affine_permutation(std::size_t count,
+                                                    std::uint64_t seed,
+                                                    bool stern_brocot) {
+    std::vector<std::size_t> p(count);
+    if (count == 0) return p;
+
+    // Derive a candidate multiplier from prime material or a Stern-Brocot
+    // left/right mediant walk. Then advance to a unit modulo count.
+    std::uint64_t candidate = seed | 1U;
+    if (stern_brocot) {
+        std::uint64_t left = 0, right = 1;
+        std::uint64_t numerator = 1, denominator = 1;
+        for (unsigned bit = 0; bit < 64; ++bit) {
+            if ((seed >> bit) & 1U) {
+                left = numerator;
+                numerator = left + right;
+            } else {
+                right = denominator;
+                denominator = left + right;
+            }
+            // Keep the path arithmetic bounded and deterministic.
+            numerator = (numerator | 1U);
+            denominator = (denominator | 1U);
+        }
+        candidate ^= numerator + (denominator << 1U);
+    } else {
+        candidate = prime_for_width(64, static_cast<std::size_t>(seed % 12U));
+        candidate ^= (seed << 1U);
+    }
+
+    std::size_t a = static_cast<std::size_t>(candidate % count);
+    if (a == 0) a = 1;
+    while (std::gcd(a, count) != 1) {
+        ++a;
+        if (a == count) a = 1;
+    }
+    const std::size_t b = static_cast<std::size_t>((seed >> 17U) % count);
+    for (std::size_t i = 0; i < count; ++i) {
+        // Overflow-safe modular multiplication by repeated doubling.
+        std::size_t x = a, y = i, product = 0;
+        while (y) {
+            if (y & 1U) product = (product >= count - x) ? product - (count - x) : product + x;
+            y >>= 1U;
+            if (y) x = (x >= count - x) ? x - (count - x) : x + x;
+        }
+        p[i] = (product >= count - b) ? product - (count - b) : product + b;
+    }
+    return p;
+}
+
+inline void permute_forward(container_t& data,
+                            const std::vector<std::size_t>& permutation) {
+    const std::size_t n = permutation.size();
+    std::vector<std::uint64_t> old(n);
+    for (std::size_t i = 0; i < n; ++i) old[i] = data.get_element(i);
+    for (std::size_t i = 0; i < n; ++i) data.set_element(permutation[i], old[i]);
+}
+inline void permute_inverse(container_t& data,
+                            const std::vector<std::size_t>& permutation) {
+    const std::size_t n = permutation.size();
+    std::vector<std::uint64_t> old(n);
+    for (std::size_t i = 0; i < n; ++i) old[i] = data.get_element(i);
+    for (std::size_t i = 0; i < n; ++i) data.set_element(i, old[permutation[i]]);
+}
+
+} // namespace math_transform_detail
+
+// Exponentiation on the subgroup 1 (mod 4), while preserving the low two
+// bits. This is a permutation of every w-bit value for w >= 4.
+class ModExpTransform final : public ShapeTransform {
+public:
+    explicit ModExpTransform(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "ModExpTransform"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto random = ctx.prng.generate_u64(); // also consumed for no-op widths
+        if (width < 4 || width > 64) return;
+        const auto base = math_transform_detail::choose_generator(random, width);
+        const auto low_mask = UINT64_C(3);
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto x = data.get_element(i);
+            const auto e = x >> 2U;
+            const auto y = math_transform_detail::pow2w(base, e, width);
+            data.set_element(i, (y & ~low_mask) | (x & low_mask));
+        }
+    }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto random = ctx.prng.generate_u64();
+        if (width < 4 || width > 64) return;
+        const auto base = math_transform_detail::choose_generator(random, width);
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto y = data.get_element(i);
+            const auto target = (y & ~UINT64_C(3)) | UINT64_C(1);
+            const auto e = math_transform_detail::log_generator2w(base, target, width);
+            data.set_element(i, (e << 2U) | (y & UINT64_C(3)));
+        }
+    }
+};
+
+// The forward is the inverse mapping of ModExpTransform; inverse_transform
+// performs exponentiation. It is useful as an independently selectable stage.
+class DiscreteLogTransform final : public ShapeTransform {
+public:
+    explicit DiscreteLogTransform(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "DiscreteLogTransform"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto random = ctx.prng.generate_u64();
+        if (width < 4 || width > 64) return;
+        const auto base = math_transform_detail::choose_generator(random, width);
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto x = data.get_element(i);
+            const auto target = (x & ~UINT64_C(3)) | UINT64_C(1);
+            const auto e = math_transform_detail::log_generator2w(base, target, width);
+            data.set_element(i, (e << 2U) | (x & UINT64_C(3)));
+        }
+    }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto random = ctx.prng.generate_u64();
+        if (width < 4 || width > 64) return;
+        const auto base = math_transform_detail::choose_generator(random, width);
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto x = data.get_element(i);
+            const auto e = x >> 2U;
+            const auto y = math_transform_detail::pow2w(base, e, width);
+            data.set_element(i, (y & ~UINT64_C(3)) | (x & UINT64_C(3)));
+        }
+    }
+};
+
+// Bijective affine permutation i -> a*i+b (mod n), with gcd(a,n)=1.
+class PrimeIndexPermute final : public ShapeTransform {
+public:
+    explicit PrimeIndexPermute(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "PrimeIndexPermute"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto seed = ctx.prng.generate_u64();
+        const auto p = math_transform_detail::affine_permutation(data.element_count(), seed, false);
+        math_transform_detail::permute_forward(data, p);
+    }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto seed = ctx.prng.generate_u64();
+        const auto p = math_transform_detail::affine_permutation(data.element_count(), seed, false);
+        math_transform_detail::permute_inverse(data, p);
+    }
+};
+
+// Per-position multiplication by an odd embedded prime, followed by a
+// seed-derived translation. Both operations are invertible modulo 2^width.
+class PrimeFactorCascade final : public ShapeTransform {
+public:
+    explicit PrimeFactorCascade(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "PrimeFactorCascade"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto seed = ctx.prng.generate_u64();
+        if (width == 0 || width > 64) return;
+        const auto mask = math_transform_detail::mask_for_width(width);
+        const auto addend = seed & mask;
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto prime = math_transform_detail::prime_for_width(width, i) & mask;
+            const auto x = data.get_element(i);
+            data.set_element(i, math_transform_detail::add2w(
+                math_transform_detail::mul2w(x, prime, width), addend, width));
+        }
+    }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto seed = ctx.prng.generate_u64();
+        if (width == 0 || width > 64) return;
+        const auto mask = math_transform_detail::mask_for_width(width);
+        const auto addend = seed & mask;
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto prime = math_transform_detail::prime_for_width(width, i) & mask;
+            const auto inv = math_transform_detail::inverse_odd2w(prime, width);
+            const auto y = data.get_element(i);
+            data.set_element(i, math_transform_detail::mul2w(
+                math_transform_detail::sub2w(y, addend, width), inv, width));
+        }
+    }
+};
+
+// Reversible continued-fraction-inspired adjacent-pair matrix steps:
+// (x,y) -> (a*x+y,x), determinant -1 modulo 2^width.
+class ContinuedFractionTransform final : public ShapeTransform {
+public:
+    explicit ContinuedFractionTransform(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "ContinuedFractionTransform"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto n = data.element_count();
+        std::vector<std::uint64_t> coefficients(n > 0 ? n - 1 : 0);
+        for (auto& a : coefficients) a = ctx.prng.generate_u64() & math_transform_detail::mask_for_width(width);
+        if (width == 0 || width > 64) return;
+        for (std::size_t i = 0; i + 1 < n; ++i) {
+            const auto x = data.get_element(i);
+            const auto y = data.get_element(i + 1);
+            const auto u = math_transform_detail::add2w(
+                math_transform_detail::mul2w(coefficients[i], x, width), y, width);
+            data.set_element(i, u);
+            data.set_element(i + 1, x);
+        }
+    }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto n = data.element_count();
+        std::vector<std::uint64_t> coefficients(n > 0 ? n - 1 : 0);
+        for (auto& a : coefficients) a = ctx.prng.generate_u64() & math_transform_detail::mask_for_width(width);
+        if (width == 0 || width > 64) return;
+        for (std::size_t j = n; j > 1; --j) {
+            const std::size_t i = j - 2;
+            const auto u = data.get_element(i);
+            const auto x = data.get_element(i + 1);
+            const auto y = math_transform_detail::sub2w(
+                u, math_transform_detail::mul2w(coefficients[i], x, width), width);
+            data.set_element(i, x);
+            data.set_element(i + 1, y);
+        }
+    }
+};
+
+// A Stern-Brocot-path-derived affine permutation. The path determines the
+// affine multiplier candidate; coprimality adjustment guarantees bijection.
+class SternBrocotPermute final : public ShapeTransform {
+public:
+    explicit SternBrocotPermute(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "SternBrocotPermute"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto seed = ctx.prng.generate_u64();
+        const auto p = math_transform_detail::affine_permutation(data.element_count(), seed, true);
+        math_transform_detail::permute_forward(data, p);
+    }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto seed = ctx.prng.generate_u64();
+        const auto p = math_transform_detail::affine_permutation(data.element_count(), seed, true);
+        math_transform_detail::permute_inverse(data, p);
+    }
+};
+
+
+// ============================================================================
 // Built-in Shape Transforms
 // ============================================================================
 class SquareTransform : public ShapeTransform {
