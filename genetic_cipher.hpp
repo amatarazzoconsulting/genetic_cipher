@@ -85,7 +85,7 @@ constexpr size_t MAX_CONCURRENT_CHUNKS = 16;
 // Version Information
 // ============================================================================
 constexpr uint32_t VERSION_MAJOR = 6;
-constexpr uint32_t VERSION_MINOR = 2;
+constexpr uint32_t VERSION_MINOR = 3;
 constexpr uint32_t VERSION_PATCH = 0;
 
 // ============================================================================
@@ -3357,10 +3357,41 @@ struct BitwiseRotR {};
 struct BitwiseReverse {};
 struct BitwiseSwapNibbles {};
 struct BitwiseGrayCode {};
+
+// Available reversible Gray-code mask families.
+enum class GrayCodeStyle : uint8_t {
+    Standard = 0, // x ^ (x >> 1)
+    Shifted  = 1, // x ^ (x >> k)
+    Left     = 2, // x ^ (x << k)
+    Split    = 3, // independent standard Gray code on each half
+    Rotated  = 4  // rotate, standard Gray code, rotate back
+};
+
+template<GrayCodeStyle... Styles>
+struct GrayCodeStyleList {
+    static_assert(sizeof...(Styles) > 0, "GrayCodeStyleList needs at least one style");
+    static constexpr size_t count = sizeof...(Styles);
+    inline static constexpr std::array<GrayCodeStyle, sizeof...(Styles)> styles{Styles...};
+
+    static constexpr GrayCodeStyle at(uint64_t index) noexcept {
+        return styles[static_cast<size_t>(index % count)];
+    }
+};
+
+template<typename StyleList, bool UsePRNG = false>
+struct MultiGrayCode {
+    using style_list = StyleList;
+    static constexpr bool use_prng = UsePRNG;
+};
+
+template<typename T> struct is_multi_gray_code : std::false_type {};
+template<typename SL, bool UP>
+struct is_multi_gray_code<MultiGrayCode<SL, UP>> : std::true_type {};
 struct BitwiseXor {};
 struct BitwiseAnd {};
 struct BitwiseOr {};
 struct BufferBitwiseTransform {};
+struct BufferBitwiseTransform128 {};
 struct RadixDictionaryTransform {};
 
 struct ArithmeticNegate {};
@@ -3376,9 +3407,12 @@ struct WordSwap {};
 struct WordMix {};
 
 struct TransformXorShift {};
-struct TransformChaCha {};
-struct TransformAES {};
+struct TransformChaCha {}; // legacy reversible quarter-round-like mixer; not RFC 8439 AEAD
+struct TransformSbox {};
+using TransformAES = TransformSbox; // source-compatibility alias; this is not AES
 struct TransformPQC {};
+struct TransformChaCha20Poly1305 {}; // OpenSSL EVP authenticated-encryption terminal stage
+
 
 struct PushMode {};
 struct PopMode {};
@@ -3393,16 +3427,103 @@ struct Cascade {};
 struct Spiral {};
 struct Interleave {};
 struct Entangle {};
-struct Avalanche {};
+template<typename... MixerTypes> struct Avalanche {};
 struct FractalPermute {};
-struct ChaosInject {};
+template<typename... MixerTypes> struct ChaosInject {};
 
-struct BufferMixer {};
-struct DualBlockWeave {};
-struct InstructionCascade {};
-struct StateMachineMix {};
-struct LoopFusion {};
-struct BlockResonance {};
+// Mixer contract: provide static apply(value, bits, key) and inverse(value, bits, key)
+// functions. Each must be a bijection modulo 2^bits. The pipeline selects mixer
+// types and repeat counts from its operation PRNG and regenerates the same schedule
+// during inversion.
+struct MixerXor {
+    static uint64_t apply(uint64_t v, size_t bits, uint64_t key) { return (v ^ key) & width_mask(bits); }
+    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) { return apply(v, bits, key); }
+};
+struct MixerAdd {
+    static uint64_t apply(uint64_t v, size_t bits, uint64_t key) { return (v + key) & width_mask(bits); }
+    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) { return (v - key) & width_mask(bits); }
+};
+struct MixerRotate {
+    static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+        if (bits <= 1) return v & width_mask(bits);
+        const unsigned r = static_cast<unsigned>(key % bits);
+        return r ? ((v << r) | (v >> (bits - r))) & width_mask(bits) : v & width_mask(bits);
+    }
+    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+        if (bits <= 1) return v & width_mask(bits);
+        const unsigned r = static_cast<unsigned>(key % bits);
+        return r ? ((v >> r) | (v << (bits - r))) & width_mask(bits) : v & width_mask(bits);
+    }
+};
+struct MixerMultiply {
+    static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+        const uint64_t mask = width_mask(bits);
+        return (v * ((key | 1ULL) & mask)) & mask;
+    }
+    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+        const uint64_t mask = width_mask(bits);
+        uint64_t odd = (key | 1ULL) & mask;
+        if (bits == 1) odd = 1;
+        uint64_t x = odd;
+        for (int i = 0; i < 6; ++i) x *= 2 - odd * x;
+        return (v * x) & mask;
+    }
+};
+
+template<typename... MixerTypes> struct BufferMixer {};
+template<typename... MixerTypes> struct DualBlockWeave {};
+template<typename... MixerTypes> struct InstructionCascade {};
+template<typename... MixerTypes> struct StateMachineMix {};
+template<typename... MixerTypes> struct LoopFusion {};
+template<typename... MixerTypes> struct BlockResonance {};
+
+template<typename T> struct mixer_transform_traits {
+    static constexpr int kind = 0;
+    using tuple = std::tuple<>;
+};
+using DefaultMixerTuple = std::tuple<MixerXor, MixerRotate, MixerAdd, MixerMultiply>;
+template<typename... M> struct mixer_transform_traits<BufferMixer<M...>> {
+    static constexpr int kind = 1;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<DualBlockWeave<M...>> {
+    static constexpr int kind = 2;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<StateMachineMix<M...>> {
+    static constexpr int kind = 3;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<LoopFusion<M...>> {
+    static constexpr int kind = 4;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<BlockResonance<M...>> {
+    static constexpr int kind = 5;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<Avalanche<M...>> {
+    static constexpr int kind = 6;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<ChaosInject<M...>> {
+    static constexpr int kind = 7;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<InstructionCascade<M...>> {
+    static constexpr int kind = 8;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+// Explicit names for default mixer packs. Existing source that previously used
+// bare tags must now spell DualBlockWeave<>, BufferMixer<>, etc.
+using DefaultDualBlockWeave = DualBlockWeave<>;
+using DefaultBufferMixer = BufferMixer<>;
+using DefaultStateMachineMix = StateMachineMix<>;
+using DefaultLoopFusion = LoopFusion<>;
+using DefaultBlockResonance = BlockResonance<>;
+using DefaultAvalanche = Avalanche<>;
+using DefaultChaosInject = ChaosInject<>;
+using DefaultInstructionCascade = InstructionCascade<>;
 
 struct ParallelScatter {};
 struct ParallelShuffle {};
@@ -3467,6 +3588,20 @@ private:
                   "TransformPQC may appear only once");
     static_assert(pqc_transform_count == 0 || pqc_transform_is_last,
                   "TransformPQC must be the final operation");
+    static constexpr size_t chacha_aead_count =
+        (size_t{0} + ... + (std::is_same_v<Operations, TransformChaCha20Poly1305> ? 1 : 0));
+    static constexpr bool chacha_aead_is_last = [] {
+        if constexpr (sizeof...(Operations) == 0) return false;
+        else return std::is_same_v<
+            std::tuple_element_t<sizeof...(Operations) - 1, std::tuple<Operations...>>,
+            TransformChaCha20Poly1305>;
+    }();
+    static_assert(chacha_aead_count == 0 || chacha_aead_count == 1,
+                  "TransformChaCha20Poly1305 may appear only once");
+    static_assert(chacha_aead_count == 0 || chacha_aead_is_last,
+                  "TransformChaCha20Poly1305 must be the final operation");
+    static_assert(pqc_transform_count == 0 || chacha_aead_count == 0,
+                  "Select only one terminal authenticated-encryption stage");
 
     CryptographicPRNG m_prng;
     EncryptionSettings m_settings;
@@ -3475,6 +3610,10 @@ private:
     std::vector<uint8_t> m_electronic_password;
     pqc::PKey m_pqc_public_key;
     pqc::PKey m_pqc_private_key;
+    std::array<uint8_t, 32> m_chacha20_poly1305_key{};
+    std::vector<uint8_t> m_chacha20_poly1305_aad;
+    size_t m_chacha_original_element_count = 0;
+    bool m_has_chacha20_poly1305_key = false;
     std::vector<std::unique_ptr<ShapeTransform>> m_custom_transforms;
     std::vector<BitMode> m_mode_stack;
     std::array<std::vector<BitMode>, sizeof...(Operations) + 1> m_mode_history;
@@ -3759,6 +3898,82 @@ private:
         uint64_t mask = element_mask(bits);
         v &= mask;
         return ((v >> r) | (v << (bits - r))) & mask;
+    }
+
+    static uint64_t reverse_bits_width(uint64_t value, size_t bits) {
+        uint64_t out = 0;
+        for (size_t i = 0; i < bits; ++i)
+            out |= ((value >> i) & 1ULL) << (bits - 1 - i);
+        return out & element_mask(bits);
+    }
+
+    static uint64_t gray_decode_width(uint64_t value, size_t bits) {
+        uint64_t out = value & element_mask(bits);
+        for (unsigned shift = 1; shift < bits; shift <<= 1) out ^= out >> shift;
+        return out & element_mask(bits);
+    }
+
+    static uint64_t undo_xorshift_right_width(uint64_t value, unsigned shift, size_t bits) {
+        value &= element_mask(bits);
+        uint64_t out = value;
+        for (unsigned s = shift; s < bits; s += shift) out ^= value >> s;
+        return out & element_mask(bits);
+    }
+
+    template<typename Tuple, size_t I = 0>
+    static uint64_t dispatch_mixer(size_t selected, uint64_t value, size_t bits,
+                                   uint64_t key, bool inverse) {
+        if constexpr (I < std::tuple_size_v<Tuple>) {
+            if (selected == I) {
+                using Mixer = std::tuple_element_t<I, Tuple>;
+                static_assert(requires(uint64_t v, size_t w, uint64_t k) {
+                    { Mixer::apply(v, w, k) } -> std::convertible_to<uint64_t>;
+                    { Mixer::inverse(v, w, k) } -> std::convertible_to<uint64_t>;
+                }, "Mixer types must provide static apply(value,bits,key) and inverse(value,bits,key)");
+                return inverse ? Mixer::inverse(value, bits, key)
+                               : Mixer::apply(value, bits, key);
+            }
+            return dispatch_mixer<Tuple, I + 1>(selected, value, bits, key, inverse);
+        } else {
+            throw std::logic_error("Mixer selection is outside the configured mixer pack");
+        }
+    }
+
+    template<typename Tuple>
+    void apply_mixer_chain(uint64_t& value, size_t bits, bool inverse) {
+        static_assert(std::tuple_size_v<Tuple> > 0, "Mixer pack must not be empty");
+        struct Step { size_t type; uint64_t key; };
+        const size_t rounds = static_cast<size_t>(m_prng.generate_range_u64(1, 3));
+        std::array<Step, 3> schedule{};
+        for (size_t r = 0; r < rounds; ++r) {
+            schedule[r].type = static_cast<size_t>(
+                m_prng.generate_range_u64(0, std::tuple_size_v<Tuple> - 1));
+            schedule[r].key = m_prng.generate_u64();
+        }
+        if (!inverse) {
+            for (size_t r = 0; r < rounds; ++r)
+                value = dispatch_mixer<Tuple>(schedule[r].type, value, bits,
+                                               schedule[r].key, false);
+        } else {
+            for (size_t r = rounds; r-- > 0;)
+                value = dispatch_mixer<Tuple>(schedule[r].type, value, bits,
+                                               schedule[r].key, true);
+        }
+        value &= element_mask(bits);
+    }
+
+    static u128 reverse_bits_128(u128 value) {
+        u128 out{};
+        for (unsigned i = 0; i < 128; ++i) {
+            const uint64_t bit = i < 64 ? ((value.lo >> i) & 1ULL)
+                                        : ((value.hi >> (i - 64)) & 1ULL);
+            if (bit) {
+                const unsigned dst = 127 - i;
+                if (dst < 64) out.lo |= uint64_t{1} << dst;
+                else out.hi |= uint64_t{1} << (dst - 64);
+            }
+        }
+        return out;
     }
 
     static uint64_t mix64(uint64_t z) {
@@ -4501,6 +4716,112 @@ private:
         }
     }
 
+    // ========================================================================
+    // Multi-style Gray-code transform
+    // ========================================================================
+    template<typename StyleList, bool UsePRNG>
+    void apply_multi_gray_code(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 2) return;
+        const uint64_t mask = element_mask(bits);
+
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t val = data.get_element(i) & mask;
+            const GrayCodeStyle style = UsePRNG
+                ? StyleList::at(m_prng.generate_u64())
+                : StyleList::at(static_cast<uint64_t>(i));
+            uint64_t result = val;
+
+            switch (style) {
+                case GrayCodeStyle::Standard:
+                    result = val ^ (val >> 1);
+                    break;
+                case GrayCodeStyle::Shifted: {
+                    const unsigned k = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                    result = val ^ (val >> k);
+                    break;
+                }
+                case GrayCodeStyle::Left: {
+                    const unsigned k = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                    result = (val ^ (val << k)) & mask;
+                    break;
+                }
+                case GrayCodeStyle::Split: {
+                    const size_t half = bits / 2;
+                    const uint64_t low_mask = element_mask(half);
+                    const uint64_t low = (val & low_mask) ^ ((val & low_mask) >> 1);
+                    const uint64_t high = (val >> half) ^ ((val >> half) >> 1);
+                    result = ((high << half) | low) & mask;
+                    break;
+                }
+                case GrayCodeStyle::Rotated: {
+                    const unsigned r = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                    const uint64_t rotated = rotl_within(val, r, bits);
+                    result = rotr_within(rotated ^ (rotated >> 1), r, bits);
+                    break;
+                }
+                default:
+                    throw std::logic_error("MultiGrayCode: invalid GrayCodeStyle");
+            }
+            data.set_element(i, result & mask);
+        }
+    }
+
+    template<typename StyleList, bool UsePRNG>
+    void unapply_multi_gray_code(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 2) return;
+        const uint64_t mask = element_mask(bits);
+
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i) & mask;
+            const GrayCodeStyle style = UsePRNG
+                ? StyleList::at(m_prng.generate_u64())
+                : StyleList::at(static_cast<uint64_t>(i));
+            uint64_t result = val;
+
+            switch (style) {
+                case GrayCodeStyle::Standard:
+                    for (size_t shift = 1; shift < bits; shift <<= 1) val ^= (val >> shift);
+                    result = val;
+                    break;
+                case GrayCodeStyle::Shifted: {
+                    const unsigned k = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                    for (size_t shift = k; shift < bits; shift <<= 1) val ^= (val >> shift);
+                    result = val;
+                    break;
+                }
+                case GrayCodeStyle::Left: {
+                    const unsigned k = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                    for (size_t shift = k; shift < bits; shift <<= 1)
+                        val = (val ^ (val << shift)) & mask;
+                    result = val;
+                    break;
+                }
+                case GrayCodeStyle::Split: {
+                    const size_t half = bits / 2;
+                    const size_t high_bits = bits - half;
+                    uint64_t low = val & element_mask(half);
+                    uint64_t high = (val >> half) & element_mask(high_bits);
+                    for (size_t shift = 1; shift < half; shift <<= 1) low ^= (low >> shift);
+                    for (size_t shift = 1; shift < high_bits; shift <<= 1) high ^= (high >> shift);
+                    result = ((high << half) | low) & mask;
+                    break;
+                }
+                case GrayCodeStyle::Rotated: {
+                    const unsigned r = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                    uint64_t rotated = rotl_within(val, r, bits);
+                    for (size_t shift = 1; shift < bits; shift <<= 1) rotated ^= (rotated >> shift);
+                    result = rotr_within(rotated, r, bits);
+                    break;
+                }
+                default:
+                    throw std::logic_error("MultiGrayCode: invalid GrayCodeStyle");
+            }
+            data.set_element(i, result & mask);
+        }
+    }
+
     void apply_bitwise_xor(container_t& data) {
         for (size_t i = 0; i < data.element_count(); ++i) {
             data.set_element(i, data.get_element(i) ^ m_prng.generate_u64());
@@ -4545,46 +4866,123 @@ private:
         if (bits == 0 || bits > 64)
             throw std::invalid_argument("BufferBitwiseTransform requires a 1..64-bit scalar mode");
         const uint64_t mask = element_mask(bits);
-
-        auto rotate = [this](uint64_t value, size_t width, bool right) {
-            if (width < 2) return value;
-            const unsigned amount = static_cast<unsigned>(
-                m_prng.generate_range_u64(1, width - 1));
-            return right ? rotr_within(value, amount, width)
-                         : rotl_within(value, amount, width);
+        auto shift_for = [this](size_t width) -> unsigned {
+            return width <= 1 ? 1U : static_cast<unsigned>(m_prng.generate_range_u64(1, width - 1));
         };
-
         for (size_t i = 0; i < data.element_count(); ++i) {
             uint64_t value = data.get_element(i) & mask;
-            const uint64_t operation = m_prng.generate_range_u64(1, 5);
+            const uint64_t operation = m_prng.generate_range_u64(1, 12);
+            const uint64_t key = m_prng.generate_u64() & mask;
+            const unsigned shift = shift_for(bits);
+            const size_t low_bits = bits / 2;
+            const size_t high_bits = bits - low_bits;
+            const unsigned low_rot = shift_for(low_bits);
+            const unsigned high_rot = shift_for(high_bits);
             switch (operation) {
-                case 1:
-                    value = ~value & mask;
+                case 1: value = ~value & mask; break;
+                case 2: value = inverse ? rotr_within(value, shift, bits)
+                                        : rotl_within(value, shift, bits); break;
+                case 3: value = inverse ? rotl_within(value, shift, bits)
+                                        : rotr_within(value, shift, bits); break;
+                case 4: value ^= key; break;
+                case 5: value = (inverse ? value - key : value + key) & mask; break;
+                case 6: {
+                    uint64_t odd = (key | 1ULL) & mask;
+                    if (bits == 1) odd = 1;
+                    if (inverse) odd = mod_inverse_odd(odd) & mask;
+                    value = (value * odd) & mask;
                     break;
-                case 2:
-                    value = rotate(value, bits, inverse);
+                }
+                case 7: value = reverse_bits_width(value, bits); break;
+                case 8: value = inverse ? gray_decode_width(value, bits) : ((value ^ (value >> 1)) & mask); break;
+                case 9: value = inverse ? undo_xorshift_left_width(value, shift, bits)
+                                        : ((value ^ ((value << shift) & mask)) & mask); break;
+                case 10: value = inverse ? undo_xorshift_right_width(value, shift, bits)
+                                         : ((value ^ (value >> shift)) & mask); break;
+                case 11: {
+                    uint64_t swapped = 0;
+                    for (size_t b = 0; b + 1 < bits; b += 2) {
+                        swapped |= ((value >> b) & 1ULL) << (b + 1);
+                        swapped |= ((value >> (b + 1)) & 1ULL) << b;
+                    }
+                    if (bits & 1U) swapped |= value & (uint64_t{1} << (bits - 1));
+                    value = swapped & mask;
                     break;
-                case 3:
-                    value = rotate(value, bits, !inverse);
-                    break;
-                case 4: {
-                    const size_t low_bits = bits / 2;
-                    const size_t high_bits = bits - low_bits;
+                }
+                case 12: {
                     const uint64_t low_mask = element_mask(low_bits);
                     const uint64_t low = value & low_mask;
                     const uint64_t high = value >> low_bits;
-                    const uint64_t rotated_low = rotate(low, low_bits, inverse);
-                    const uint64_t rotated_high = rotate(high, high_bits, inverse);
-                    value = (rotated_high << low_bits) | rotated_low;
-                    break;
-                }
-                case 5: {
-                    const uint64_t amount = m_prng.generate_u64() & mask;
-                    value = (inverse ? value - amount : value + amount) & mask;
+                    const uint64_t l = low_bits <= 1 ? low :
+                        (inverse ? rotr_within(low, low_rot, low_bits) : rotl_within(low, low_rot, low_bits));
+                    const uint64_t h = high_bits <= 1 ? high :
+                        (inverse ? rotr_within(high, high_rot, high_bits) : rotl_within(high, high_rot, high_bits));
+                    value = ((h << low_bits) | l) & mask;
                     break;
                 }
             }
             data.set_element(i, value);
+        }
+    }
+
+    // A 128-bit transform works on adjacent high/low WORD64 lanes. BLOCK mode is
+    // temporarily viewed as WORD64 by run_on_limbs(), so this preserves the true
+    // 128-bit element grouping without relying on compiler-specific __int128.
+    void apply_buffer_bitwise_transform128(container_t& data, bool inverse) {
+        if (bit_mode_to_size(data.global_mode()) != 64 || (data.element_count() & 1U))
+            throw std::invalid_argument("BufferBitwiseTransform128 requires complete pairs of 64-bit lanes");
+        const modular128_t mod(128);
+        auto random128 = [this]() -> u128 { return {m_prng.generate_u64(), m_prng.generate_u64()}; };
+        for (size_t i = 0; i < data.element_count(); i += 2) {
+            u128 value{data.get_element(i), data.get_element(i + 1)};
+            const uint64_t op = m_prng.generate_range_u64(1, 10);
+            const u128 key = random128();
+            const unsigned shift = static_cast<unsigned>(m_prng.generate_range_u64(1, 127));
+            switch (op) {
+                case 1: value = u128_xor(value, mod.mask); break;
+                case 2: value = inverse ? mod.rotr(value, shift) : mod.rotl(value, shift); break;
+                case 3: value = inverse ? mod.rotl(value, shift) : mod.rotr(value, shift); break;
+                case 4: value = u128_xor(value, key); break;
+                case 5: value = inverse ? mod.sub(value, key) : mod.add(value, key); break;
+                case 6: {
+                    u128 odd = u128_or(key, u128{0, 1});
+                    value = mod.mul(value, inverse ? mod.inverse_odd(odd) : odd);
+                    break;
+                }
+                case 7: value = reverse_bits_128(value); break;
+                case 8: {
+                    if (!inverse) value = u128_xor(value, u128_shr(value, 1));
+                    else {
+                        u128 decoded = value;
+                        for (unsigned sh = 1; sh < 128; sh <<= 1)
+                            decoded = u128_xor(decoded, u128_shr(decoded, sh));
+                        value = decoded;
+                    }
+                    break;
+                }
+                case 9: {
+                    if (!inverse) value = u128_xor(value, u128_shl(value, shift));
+                    else {
+                        u128 decoded = value;
+                        for (unsigned sh = shift; sh < 128; sh <<= 1)
+                            decoded = u128_xor(decoded, u128_shl(decoded, sh));
+                        value = decoded;
+                    }
+                    break;
+                }
+                case 10: {
+                    if (!inverse) value = u128_xor(value, u128_shr(value, shift));
+                    else {
+                        u128 decoded = value;
+                        for (unsigned sh = shift; sh < 128; sh <<= 1)
+                            decoded = u128_xor(decoded, u128_shr(decoded, sh));
+                        value = decoded;
+                    }
+                    break;
+                }
+            }
+            data.set_element(i, value.hi);
+            data.set_element(i + 1, value.lo);
         }
     }
 
@@ -4887,7 +5285,7 @@ private:
         }
     }
 
-    void apply_transform_aes(container_t& data) {
+    void apply_transform_sbox(container_t& data) {
         const size_t bits = bit_mode_to_size(data.global_mode());
         const size_t bytes = bits / 8;
         if (bytes == 0) return;
@@ -4904,7 +5302,7 @@ private:
         }
     }
 
-    void unapply_transform_aes(container_t& data) {
+    void unapply_transform_sbox(container_t& data) {
         const size_t bits = bit_mode_to_size(data.global_mode());
         const size_t bytes = bits / 8;
         if (bytes == 0) return;
@@ -5171,12 +5569,30 @@ private:
     }
 
     // Sequential state feedback; the same keystream is rebuilt on both sides.
-    void apply_avalanche(container_t& data) {
-        size_t n = data.element_count();
-        uint64_t state = m_prng.generate_u64();
-        for (size_t i = 0; i < n; ++i) {
-            state = state * 0x9E3779B97F4A7C15ULL + 1;
-            data.set_element(i, data.get_element(i) ^ state);
+    template<typename MixerTuple>
+    void apply_avalanche(container_t& data, bool inverse) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        uint64_t s0 = m_prng.generate_u64();
+        uint64_t s1 = m_prng.generate_u64();
+        uint64_t s2 = m_prng.generate_u64();
+        uint64_t s3 = m_prng.generate_u64();
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t index = static_cast<uint64_t>(i);
+            s0 = mix64(s0 + index + 0x9E3779B97F4A7C15ULL);
+            s1 = mix64(s1 ^ s0 ^ (index * 0xD6E8FEB86659FD93ULL));
+            s2 = mix64(s2 + s1 + (index << 1));
+            s3 = mix64(s3 ^ s2 ^ (index * 0xA0761D6478BD642FULL));
+            uint64_t stream = s0 ^ rotl_within(s1, static_cast<unsigned>(i % bits), bits)
+                                  ^ rotl_within(s2, static_cast<unsigned>((i * 7 + 3) % bits), bits)
+                                  ^ rotl_within(s3, static_cast<unsigned>((i * 13 + 1) % bits), bits);
+            stream ^= mix64(s0 + s2 + s3);
+            uint64_t value = data.get_element(i) & mask;
+            // Forward: avalanche XOR then mixer. Reverse: inverse mixer then XOR.
+            if (inverse) apply_mixer_chain<MixerTuple>(value, bits, true);
+            value = (value ^ stream) & mask;
+            if (!inverse) apply_mixer_chain<MixerTuple>(value, bits, false);
+            data.set_element(i, value & mask);
         }
     }
 
@@ -5223,187 +5639,293 @@ private:
         }
     }
 
-    void apply_chaos_inject(container_t& data) {
-        size_t n = data.element_count();
+    template<typename MixerTuple>
+    void apply_chaos_inject(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
         if (n == 0) return;
-        double chaos = m_prng.generate_double();
-        size_t count = static_cast<size_t>(static_cast<double>(n) * chaos);
-        for (size_t i = 0; i < count; ++i) {
-            size_t pos = m_prng.generate_range_u64(0, n - 1);
-            data.set_element(pos, data.get_element(pos) ^ m_prng.generate_u64());
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64) throw std::invalid_argument("ChaosInject requires scalar widths");
+        const uint64_t mask = element_mask(bits);
+        struct ChaosStep { uint8_t kind; uint64_t key; unsigned shift; unsigned rotate; };
+        for (size_t i = 0; i < n; ++i) {
+            std::array<ChaosStep, 3> steps{};
+            for (auto& step : steps) {
+                step.kind = static_cast<uint8_t>(m_prng.generate_range_u64(0, 5));
+                step.key = m_prng.generate_u64() & mask;
+                step.shift = bits <= 1 ? 1U : static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                step.rotate = bits <= 1 ? 0U : static_cast<unsigned>(m_prng.generate_range_u64(0, bits - 1));
+            }
+            uint64_t value = data.get_element(i) & mask;
+            if (inverse) apply_mixer_chain<MixerTuple>(value, bits, true);
+            auto apply_step = [&](const ChaosStep& step, bool undo) {
+                switch (step.kind) {
+                    case 0: value ^= step.key; break; // sparse/random XOR injection
+                    case 1: value = (undo ? value - step.key : value + step.key) & mask; break;
+                    case 2: value = undo ? rotr_within(value, step.rotate, bits)
+                                         : rotl_within(value, step.rotate, bits); break;
+                    case 3: {
+                        uint64_t odd = (step.key | 1ULL) & mask;
+                        if (bits == 1) odd = 1;
+                        if (undo) odd = mod_inverse_odd(odd) & mask;
+                        value = (value * odd) & mask;
+                        break;
+                    }
+                    case 4: value = undo ? undo_xorshift_left_width(value, step.shift, bits)
+                                         : (value ^ ((value << step.shift) & mask)) & mask; break;
+                    case 5: {
+                        if (bits <= 1) { value ^= step.key; break; }
+                        const size_t low_bits = bits / 2;
+                        const size_t high_bits = bits - low_bits;
+                        const uint64_t low_mask = element_mask(low_bits);
+                        uint64_t low = value & low_mask;
+                        uint64_t high = value >> low_bits;
+                        low = (uint64_t{0} - low) & low_mask; // partial modular negation
+                        high ^= (step.key >> low_bits) & element_mask(high_bits);
+                        value = ((high << low_bits) | low) & mask;
+                        break;
+                    }
+                }
+            };
+            if (!inverse) {
+                for (const auto& step : steps) apply_step(step, false);
+                apply_mixer_chain<MixerTuple>(value, bits, false);
+            } else {
+                for (size_t k = steps.size(); k-- > 0;) apply_step(steps[k], true);
+            }
+            data.set_element(i, value & mask);
         }
     }
 
-    void apply_buffer_mixer(container_t& data) {
-        size_t n = data.element_count();
+    template<typename MixerTuple>
+    void apply_buffer_mixer(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
         const size_t block = 256;
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
-                
         for (size_t off = 0; off + block < n; off += block * 2) {
             for (size_t i = off; i < std::min(off + block, n); ++i) {
-                size_t j = off + block + (i - off);
+                const size_t j = off + block + (i - off);
                 if (j >= n) continue;
-                uint64_t k = m_prng.generate_u64();
-                uint64_t a = data.get_element(i);
-                uint64_t b = data.get_element(j);
-                data.set_element(i,
-                    ((a ^ rotl_within(b, static_cast<unsigned>((i - off) % 13), bits)) + k) & mask);            }
+                const uint64_t k = m_prng.generate_u64();
+                uint64_t a = data.get_element(i) & mask;
+                const uint64_t b = data.get_element(j) & mask;
+                if (inverse) apply_mixer_chain<MixerTuple>(a, bits, true);
+                const uint64_t feedback = rotl_within(b, static_cast<unsigned>((i - off) % bits), bits);
+                a = inverse ? ((a - k) ^ feedback) & mask : ((a ^ feedback) + k) & mask;
+                if (!inverse) apply_mixer_chain<MixerTuple>(a, bits, false);
+                data.set_element(i, a);
+            }
         }
     }
 
-    void unapply_buffer_mixer(container_t& data) {
-        size_t n = data.element_count();
+    // Feistel pair plus a PRNG-selected mixer schedule. Mixer types must satisfy
+    // the static apply/inverse contract documented above.
+    template<typename MixerTuple>
+    void apply_dual_block_weave(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
-        const size_t block = 256;
-        for (size_t off = 0; off + block < n; off += block * 2) {
-            for (size_t i = off; i < std::min(off + block, n); ++i) {
-                size_t j = off + block + (i - off);
-                if (j >= n) continue;
-                uint64_t k = m_prng.generate_u64();
-                uint64_t b = data.get_element(j);
-                uint64_t r = data.get_element(i);
-                data.set_element(i,
-                    ((r - k) ^ rotl_within(b, static_cast<unsigned>((i - off) % 13), bits)) & mask);            }
-        }
-    }
-
-    // Feistel pair: invertible without losing bits.
-    void apply_dual_block_weave(container_t& data) {
-        size_t n = data.element_count();
         const size_t block = 128;
         for (size_t off = 0; off + block * 2 <= n; off += block * 2) {
             for (size_t i = 0; i < block; ++i) {
-                uint64_t k = m_prng.generate_u64();
-                uint64_t a = data.get_element(off + i);
-                uint64_t b = data.get_element(off + block + i);
-                uint64_t a2 = a ^ (b + k);
-                uint64_t b2 = b ^ (a2 + k);
-                data.set_element(off + i, a2);
-                data.set_element(off + block + i, b2);
+                const uint64_t k = m_prng.generate_u64();
+                uint64_t a = data.get_element(off + i) & mask;
+                uint64_t b = data.get_element(off + block + i) & mask;
+                if (!inverse) {
+                    uint64_t a2 = a ^ ((b + k) & mask);
+                    uint64_t b2 = b ^ ((a2 + k) & mask);
+                    apply_mixer_chain<MixerTuple>(a2, bits, false);
+                    apply_mixer_chain<MixerTuple>(b2, bits, false);
+                    data.set_element(off + i, a2);
+                    data.set_element(off + block + i, b2);
+                } else {
+                    apply_mixer_chain<MixerTuple>(a, bits, true);
+                    apply_mixer_chain<MixerTuple>(b, bits, true);
+                    const uint64_t b0 = b ^ ((a + k) & mask);
+                    const uint64_t a0 = a ^ ((b0 + k) & mask);
+                    data.set_element(off + i, a0);
+                    data.set_element(off + block + i, b0);
+                }
             }
         }
     }
 
-    void unapply_dual_block_weave(container_t& data) {
-        size_t n = data.element_count();
-        const size_t block = 128;
-        for (size_t off = 0; off + block * 2 <= n; off += block * 2) {
-            for (size_t i = 0; i < block; ++i) {
-                uint64_t k = m_prng.generate_u64();
-                uint64_t a2 = data.get_element(off + i);
-                uint64_t b2 = data.get_element(off + block + i);
-                uint64_t b = b2 ^ (a2 + k);
-                uint64_t a = a2 ^ (b + k);
-                data.set_element(off + i, a);
-                data.set_element(off + block + i, b);
-            }
-        }
-    }
 
-    void apply_instruction_cascade(container_t& data) {
-        size_t bits = bit_mode_to_size(data.global_mode());
-        const uint64_t mask = element_mask(bits);
-                
-        for (size_t i = 0; i < data.element_count(); ++i) {
-            uint64_t instr = m_prng.generate_u64();
-            uint64_t v = data.get_element(i);
-            switch (instr % 4) {
-                case 0: v ^= (v << 7) & mask; break;
-                case 1: v += m_prng.generate_u64(); break;
-                case 2: v = rotl_within(v, 11, bits); break;
-                default: v ^= m_prng.generate_u64(); break;
-            }
-            data.set_element(i, v);
-        }
-    }
-
-    void unapply_instruction_cascade(container_t& data) {
-        size_t bits = bit_mode_to_size(data.global_mode());
-        for (size_t i = 0; i < data.element_count(); ++i) {
-            uint64_t instr = m_prng.generate_u64();
-            uint64_t v = data.get_element(i);
-            switch (instr % 4) {
-                case 0: v = undo_xorshift_left_width(v, 7, bits); break;
-                case 1: v -= m_prng.generate_u64(); break;
-                case 2: v = rotr_within(v, 11, bits); break;
-                default: v ^= m_prng.generate_u64(); break;
-            }
-            data.set_element(i, v);
-        }
-    }
-
-    void apply_state_machine_mix(container_t& data) {
-        size_t n = data.element_count();
-        size_t bits = bit_mode_to_size(data.global_mode());
-        uint64_t state = m_prng.generate_u64();
-        for (size_t i = 0; i < n; ++i) {
-            uint64_t v = data.get_element(i);
-            state = state * 6364136223846793005ULL + 1;
-            switch (state & 3) {
-                case 0: v ^= state; break;
-                case 1: v += (state << (i % 17)); break;
-                case 2: v ^= (v >> ((i % 11) + 1)); break;
-                default: v = rotl_within(v, 9, bits); break;
-            }
-            data.set_element(i, v);
-        }
-    }
-
-    void unapply_state_machine_mix(container_t& data) {
-        size_t n = data.element_count();
-        size_t bits = bit_mode_to_size(data.global_mode());
-        uint64_t state = m_prng.generate_u64();
-        for (size_t i = 0; i < n; ++i) {
-            uint64_t v = data.get_element(i);
-            state = state * 6364136223846793005ULL + 1;
-            switch (state & 3) {
-                case 0: v ^= state; break;
-                case 1: v -= (state << (i % 17)); break;
-                case 2: v = undo_xorshift_right(v, static_cast<unsigned>((i % 11) + 1)); break;
-                default: v = rotr_within(v, 9, bits); break;
-            }
-            data.set_element(i, v);
-        }
-    }
-
-    void apply_loop_fusion(container_t& data) {
-        size_t n = data.element_count();
-        for (size_t i = 0; i + 1 < n; i += 2) {
-            uint64_t k = m_prng.generate_u64();
-            uint64_t a = data.get_element(i);
-            uint64_t b = data.get_element(i + 1);
-            uint64_t a2 = a ^ (b + k);
-            uint64_t b2 = b ^ (a2 + k);
-            data.set_element(i, a2);
-            data.set_element(i + 1, b2);
-        }
-    }
-
-    void unapply_loop_fusion(container_t& data) {
-        size_t n = data.element_count();
-        for (size_t i = 0; i + 1 < n; i += 2) {
-            uint64_t k = m_prng.generate_u64();
-            uint64_t a2 = data.get_element(i);
-            uint64_t b2 = data.get_element(i + 1);
-            uint64_t b = b2 ^ (a2 + k);
-            uint64_t a = a2 ^ (b + k);
-            data.set_element(i, a);
-            data.set_element(i + 1, b);
-        }
-    }
-
-    void apply_block_resonance(container_t& data) {
-        size_t n = data.element_count();
+    template<typename MixerTuple>
+    void apply_instruction_cascade(container_t& data, bool inverse) {
         const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64) throw std::invalid_argument("InstructionCascade requires scalar widths");
+        const uint64_t mask = element_mask(bits);
+        struct Step { uint8_t op; uint64_t key; unsigned shift; unsigned rotate; };
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            std::array<Step, 3> program{};
+            for (auto& step : program) {
+                step.op = static_cast<uint8_t>(m_prng.generate_range_u64(0, 11));
+                step.key = m_prng.generate_u64() & mask;
+                step.shift = bits <= 1 ? 1U : static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                step.rotate = bits <= 1 ? 0U : static_cast<unsigned>(m_prng.generate_range_u64(0, bits - 1));
+            }
+            uint64_t value = data.get_element(i) & mask;
+            if (inverse) apply_mixer_chain<MixerTuple>(value, bits, true);
+            auto execute = [&](const Step& step, bool undo) {
+                switch (step.op) {
+                    case 0: value ^= step.key; break;
+                    case 1: value = (undo ? value - step.key : value + step.key) & mask; break;
+                    case 2: value = undo ? rotr_within(value, step.rotate, bits)
+                                         : rotl_within(value, step.rotate, bits); break;
+                    case 3: value = (uint64_t{0} - value) & mask; break;
+                    case 4: { // negate low field, inject noise into high field
+                        if (bits == 1) { value ^= step.key; break; }
+                        const size_t lo_bits = bits / 2, hi_bits = bits - lo_bits;
+                        const uint64_t lo_mask = element_mask(lo_bits);
+                        uint64_t lo = (uint64_t{0} - (value & lo_mask)) & lo_mask;
+                        uint64_t hi = (value >> lo_bits) ^ ((step.key >> lo_bits) & element_mask(hi_bits));
+                        value = ((hi << lo_bits) | lo) & mask;
+                        break;
+                    }
+                    case 5: value = undo ? undo_xorshift_left_width(value, step.shift, bits)
+                                         : (value ^ ((value << step.shift) & mask)) & mask; break;
+                    case 6: value = undo ? undo_xorshift_right_width(value, step.shift, bits)
+                                         : (value ^ (value >> step.shift)) & mask; break;
+                    case 7: {
+                        uint64_t odd = (step.key | 1ULL) & mask;
+                        if (bits == 1) odd = 1;
+                        if (undo) odd = mod_inverse_odd(odd) & mask;
+                        value = (value * odd) & mask;
+                        break;
+                    }
+                    case 8: { // three-op compound: negate low, rotate high, XOR mask
+                        if (bits == 1) { value ^= step.key; break; }
+                        if (undo) value ^= step.key;
+                        const size_t lo_bits = bits / 2, hi_bits = bits - lo_bits;
+                        const uint64_t lo_mask = element_mask(lo_bits);
+                        uint64_t lo = (uint64_t{0} - (value & lo_mask)) & lo_mask;
+                        uint64_t hi = value >> lo_bits;
+                        hi = undo ? rotr_within(hi, step.rotate, hi_bits)
+                                  : rotl_within(hi, step.rotate, hi_bits);
+                        value = ((hi << lo_bits) | lo) & mask;
+                        if (!undo) value ^= step.key;
+                        break;
+                    }
+                    case 9: { // partial negate + high-field noise + whole-word rotation
+                        if (bits == 1) { value ^= step.key; break; }
+                        if (undo) value = rotr_within(value, step.rotate, bits);
+                        const size_t lo_bits = bits / 2, hi_bits = bits - lo_bits;
+                        const uint64_t lo_mask = element_mask(lo_bits);
+                        uint64_t lo = (uint64_t{0} - (value & lo_mask)) & lo_mask;
+                        uint64_t hi = (value >> lo_bits) ^ ((step.key >> lo_bits) & element_mask(hi_bits));
+                        value = ((hi << lo_bits) | lo) & mask;
+                        if (!undo) value = rotl_within(value, step.rotate, bits);
+                        break;
+                    }
+                    case 10: { // reverse low field + high-field xorshift + whole-word XOR
+                        if (bits == 1) { value ^= step.key; break; }
+                        const size_t lo_bits = bits / 2, hi_bits = bits - lo_bits;
+                        const uint64_t lo_mask = element_mask(lo_bits);
+                        if (undo) value ^= step.key;
+                        uint64_t lo = value & lo_mask;
+                        uint64_t hi = value >> lo_bits;
+                        if (hi_bits > 1) {
+                            unsigned sh = step.shift % static_cast<unsigned>(hi_bits);
+                            if (sh == 0) sh = 1;
+                            hi = undo ? undo_xorshift_right_width(hi, sh, hi_bits)
+                                      : (hi ^ (hi >> sh)) & element_mask(hi_bits);
+                        }
+                        lo = reverse_bits_width(lo, lo_bits);
+                        value = ((hi << lo_bits) | lo) & mask;
+                        if (!undo) value ^= step.key;
+                        break;
+                    }
+                    case 11: { // full-word rotate + xorshift + XOR
+                        if (!undo) {
+                            value = rotl_within(value, step.rotate, bits);
+                            value = (value ^ ((value << step.shift) & mask)) & mask;
+                            value ^= step.key;
+                        } else {
+                            value ^= step.key;
+                            value = undo_xorshift_left_width(value, step.shift, bits);
+                            value = rotr_within(value, step.rotate, bits);
+                        }
+                        break;
+                    }
+                }
+            };
+            if (!inverse) {
+                for (const auto& step : program) execute(step, false);
+                apply_mixer_chain<MixerTuple>(value, bits, false);
+            } else {
+                for (size_t k = program.size(); k-- > 0;) execute(program[k], true);
+            }
+            data.set_element(i, value & mask);
+        }
+    }
+
+    template<typename MixerTuple>
+    void apply_state_machine_mix(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        uint64_t state = m_prng.generate_u64();
+        for (size_t i = 0; i < n; ++i) {
+            state = state * 6364136223846793005ULL + 1;
+            uint64_t value = data.get_element(i) & mask;
+            if (inverse) apply_mixer_chain<MixerTuple>(value, bits, true);
+            switch (state & 3) {
+                case 0: value ^= state & mask; break;
+                case 1: value = (inverse ? value - ((state << (i % 17)) & mask)
+                                         : value + ((state << (i % 17)) & mask)) & mask; break;
+                case 2: value = inverse ? undo_xorshift_right_width(value, static_cast<unsigned>((i % 11) + 1), bits)
+                                        : (value ^ (value >> ((i % 11) + 1))) & mask; break;
+                default: value = inverse ? rotr_within(value, 9, bits) : rotl_within(value, 9, bits); break;
+            }
+            if (!inverse) apply_mixer_chain<MixerTuple>(value, bits, false);
+            data.set_element(i, value & mask);
+        }
+    }
+
+    template<typename MixerTuple>
+    void apply_loop_fusion(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i + 1 < n; i += 2) {
+            const uint64_t k = m_prng.generate_u64();
+            uint64_t a = data.get_element(i) & mask;
+            uint64_t b = data.get_element(i + 1) & mask;
+            if (!inverse) {
+                uint64_t a2 = a ^ ((b + k) & mask);
+                uint64_t b2 = b ^ ((a2 + k) & mask);
+                apply_mixer_chain<MixerTuple>(a2, bits, false);
+                apply_mixer_chain<MixerTuple>(b2, bits, false);
+                data.set_element(i, a2);
+                data.set_element(i + 1, b2);
+            } else {
+                apply_mixer_chain<MixerTuple>(a, bits, true);
+                apply_mixer_chain<MixerTuple>(b, bits, true);
+                uint64_t b0 = b ^ ((a + k) & mask);
+                uint64_t a0 = a ^ ((b0 + k) & mask);
+                data.set_element(i, a0);
+                data.set_element(i + 1, b0);
+            }
+        }
+    }
+
+    template<typename MixerTuple>
+    void apply_block_resonance(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
         const size_t block = 64;
         for (size_t off = 0; off < n; off += block) {
-            uint64_t resonance = m_prng.generate_u64();
-            size_t end = std::min(off + block, n);
+            const uint64_t resonance = m_prng.generate_u64() & mask;
+            const size_t end = std::min(off + block, n);
             for (size_t i = off; i < end; ++i) {
+                uint64_t value = data.get_element(i) & mask;
+                if (inverse) apply_mixer_chain<MixerTuple>(value, bits, true);
                 const unsigned rotation = static_cast<unsigned>((i - off) % bits);
-                data.set_element(i, data.get_element(i) ^ rotl_within(resonance, rotation, bits));
+                value ^= rotl_within(resonance, rotation, bits);
+                if (!inverse) apply_mixer_chain<MixerTuple>(value, bits, false);
+                data.set_element(i, value & mask);
             }
         }
     }
@@ -5713,6 +6235,84 @@ private:
         if (!restored_elements.empty())
             restored.append_elements(restored_elements.data(), restored_elements.size());
         data = std::move(restored);
+    }
+
+
+    void seal_chacha_container(container_t& data) {
+        if (!m_has_chacha20_poly1305_key)
+            throw std::runtime_error("TransformChaCha20Poly1305 requires a 32-byte key");
+        const auto mode = data.global_mode();
+        const size_t bits = bit_mode_to_size(mode);
+        const size_t elements = data.element_count();
+        constexpr size_t frame_header_size = 4 + 1 + 1 + 8 + 8 + 8;
+        if (bits == 0 || bits > MAX_SCALAR_BITS ||
+            m_chacha_original_element_count == 0 || m_chacha_original_element_count > elements ||
+            elements > (std::numeric_limits<size_t>::max() - 7) / bits ||
+            elements > std::numeric_limits<uint64_t>::max())
+            throw std::length_error("Container cannot be represented in a ChaCha20-Poly1305 frame");
+        const auto values = data.to_elements();
+        if (values.size() != elements)
+            throw std::runtime_error("Container changed while preparing ChaCha20-Poly1305 frame");
+        const size_t payload_size = bits_to_bytes(elements * bits);
+        if (payload_size > std::numeric_limits<size_t>::max() - frame_header_size ||
+            payload_size > std::numeric_limits<uint64_t>::max())
+            throw std::length_error("Container payload too large for ChaCha20-Poly1305");
+        std::vector<uint8_t> payload(payload_size, 0);
+        for (size_t i = 0; i < elements; ++i) {
+            for (size_t bit = 0; bit < bits; ++bit) {
+                if ((values[i] >> (bits - 1 - bit)) & 1U) {
+                    const size_t bit_pos = i * bits + bit;
+                    payload[bit_pos / 8] |= static_cast<uint8_t>(1U << (7 - bit_pos % 8));
+                }
+            }
+        }
+        pqc::Bytes framed{'G','C','D','2',1,static_cast<uint8_t>(mode)};
+        pqc::put_u64(framed, static_cast<uint64_t>(m_chacha_original_element_count));
+        pqc::put_u64(framed, static_cast<uint64_t>(elements));
+        pqc::put_u64(framed, static_cast<uint64_t>(payload_size));
+        pqc::append(framed, payload);
+        const auto envelope = pqc::chacha20poly1305_seal(
+            m_chacha20_poly1305_key, framed, m_chacha20_poly1305_aad);
+        container_t wrapped(m_settings.container_chunk_size, BitMode::BYTE);
+        wrapped.append_bytes(envelope.data(), envelope.size());
+        data = std::move(wrapped);
+    }
+
+    void open_chacha_container(container_t& data) {
+        if (!m_has_chacha20_poly1305_key)
+            throw std::runtime_error("TransformChaCha20Poly1305 requires the matching 32-byte key");
+        const auto envelope = data.to_bytes();
+        const auto framed = pqc::chacha20poly1305_open(
+            m_chacha20_poly1305_key, envelope, m_chacha20_poly1305_aad);
+        constexpr size_t frame_size = 4 + 1 + 1 + 8 + 8 + 8;
+        if (framed.size() < frame_size || std::memcmp(framed.data(), "GCD2", 4) != 0 || framed[4] != 1)
+            throw std::runtime_error("Invalid ChaCha20-Poly1305 container frame");
+        size_t pos = 5;
+        const auto mode = static_cast<BitMode>(framed[pos++]);
+        const size_t bits = bit_mode_to_size(mode);
+        const uint64_t original64 = pqc::get_u64(framed, pos);
+        const uint64_t count64 = pqc::get_u64(framed, pos);
+        const uint64_t payload64 = pqc::get_u64(framed, pos);
+        if (bits < 1 || bits > MAX_SCALAR_BITS || original64 == 0 || original64 > count64 ||
+            count64 > std::numeric_limits<size_t>::max() ||
+            count64 > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::runtime_error("Invalid ChaCha20-Poly1305 container dimensions");
+        const size_t count = static_cast<size_t>(count64);
+        m_chacha_original_element_count = static_cast<size_t>(original64);
+        const size_t expected = bits_to_bytes(count * bits);
+        if (payload64 != expected || pos > framed.size() || expected != framed.size() - pos)
+            throw std::runtime_error("Invalid ChaCha20-Poly1305 payload length");
+        std::vector<uint64_t> restored(count, 0);
+        for (size_t i = 0; i < count; ++i) {
+            for (size_t bit = 0; bit < bits; ++bit) {
+                const size_t bit_pos = i * bits + bit;
+                if ((framed[pos + bit_pos / 8] >> (7 - bit_pos % 8)) & 1U)
+                    restored[i] |= uint64_t{1} << (bits - 1 - bit);
+            }
+        }
+        container_t output(m_settings.container_chunk_size, mode);
+        if (!restored.empty()) output.append_elements(restored.data(), restored.size());
+        data = std::move(output);
     }
 
     // ============================================================================
@@ -6030,10 +6630,12 @@ private:
         else if constexpr (std::is_same_v<T, BitwiseReverse>) apply_bitwise_reverse(data);
         else if constexpr (std::is_same_v<T, BitwiseSwapNibbles>) apply_bitwise_swap_nibbles(data);
         else if constexpr (std::is_same_v<T, BitwiseGrayCode>) apply_bitwise_gray_code(data);
+        else if constexpr (is_multi_gray_code<T>::value) apply_multi_gray_code<typename T::style_list, T::use_prng>(data);
         else if constexpr (std::is_same_v<T, BitwiseXor>) apply_bitwise_xor(data);
         else if constexpr (std::is_same_v<T, BitwiseAnd>) apply_bitwise_and(data);
         else if constexpr (std::is_same_v<T, BitwiseOr>) apply_bitwise_or(data);
         else if constexpr (std::is_same_v<T, BufferBitwiseTransform>) apply_buffer_bitwise_transform(data, false);
+        else if constexpr (std::is_same_v<T, BufferBitwiseTransform128>) apply_buffer_bitwise_transform128(data, false);
         else if constexpr (std::is_same_v<T, RadixDictionaryTransform>) apply_radix_dictionary_transform(data, false);
         else if constexpr (std::is_same_v<T, ArithmeticNegate>) apply_arithmetic_negate(data);
         else if constexpr (std::is_same_v<T, ArithmeticAdd>) apply_arithmetic_add(data);
@@ -6047,7 +6649,8 @@ private:
         else if constexpr (std::is_same_v<T, WordMix>) apply_word_mix(data);
         else if constexpr (std::is_same_v<T, TransformXorShift>) apply_transform_xorshift(data);
         else if constexpr (std::is_same_v<T, TransformChaCha>) apply_transform_chacha(data);
-        else if constexpr (std::is_same_v<T, TransformAES>) apply_transform_aes(data);
+        else if constexpr (std::is_same_v<T, TransformSbox>) apply_transform_sbox(data);
+        else if constexpr (std::is_same_v<T, TransformChaCha20Poly1305>) seal_chacha_container(data);
         else if constexpr (std::is_same_v<T, TransformPQC>) seal_pqc_container(data);
         else if constexpr (std::is_same_v<T, PushMode>) apply_push_mode(data);
         else if constexpr (std::is_same_v<T, PopMode>) apply_pop_mode(data);
@@ -6060,15 +6663,15 @@ private:
         else if constexpr (std::is_same_v<T, Spiral>) apply_spiral(data);
         else if constexpr (std::is_same_v<T, Interleave>) apply_interleave(data);
         else if constexpr (std::is_same_v<T, Entangle>) apply_entangle(data);
-        else if constexpr (std::is_same_v<T, Avalanche>) apply_avalanche(data);
         else if constexpr (std::is_same_v<T, FractalPermute>) apply_fractal_permute(data);
-        else if constexpr (std::is_same_v<T, ChaosInject>) apply_chaos_inject(data);
-        else if constexpr (std::is_same_v<T, BufferMixer>) apply_buffer_mixer(data);
-        else if constexpr (std::is_same_v<T, DualBlockWeave>) apply_dual_block_weave(data);
-        else if constexpr (std::is_same_v<T, InstructionCascade>) apply_instruction_cascade(data);
-        else if constexpr (std::is_same_v<T, StateMachineMix>) apply_state_machine_mix(data);
-        else if constexpr (std::is_same_v<T, LoopFusion>) apply_loop_fusion(data);
-        else if constexpr (std::is_same_v<T, BlockResonance>) apply_block_resonance(data);
+        else if constexpr (mixer_transform_traits<T>::kind == 1) apply_buffer_mixer<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 2) apply_dual_block_weave<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 3) apply_state_machine_mix<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 4) apply_loop_fusion<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 5) apply_block_resonance<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 6) apply_avalanche<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 7) apply_chaos_inject<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 8) apply_instruction_cascade<typename mixer_transform_traits<T>::tuple>(data, false);
         else if constexpr (std::is_same_v<T, ParallelScatter>) apply_parallel_scatter(data);
         else if constexpr (std::is_same_v<T, ParallelShuffle>) apply_parallel_shuffle(data);
         else if constexpr (std::is_same_v<T, ParallelDiffuse>) apply_parallel_diffuse(data);
@@ -6113,10 +6716,12 @@ private:
         else if constexpr (std::is_same_v<T, BitwiseReverse>) apply_bitwise_reverse(data);
         else if constexpr (std::is_same_v<T, BitwiseSwapNibbles>) unapply_bitwise_swap_nibbles(data);
         else if constexpr (std::is_same_v<T, BitwiseGrayCode>) unapply_bitwise_gray_code(data);
+        else if constexpr (is_multi_gray_code<T>::value) unapply_multi_gray_code<typename T::style_list, T::use_prng>(data);
         else if constexpr (std::is_same_v<T, BitwiseXor>) apply_bitwise_xor(data);
         else if constexpr (std::is_same_v<T, BitwiseAnd>) unapply_bitwise_and(data);
         else if constexpr (std::is_same_v<T, BitwiseOr>) apply_bitwise_or(data);
         else if constexpr (std::is_same_v<T, BufferBitwiseTransform>) apply_buffer_bitwise_transform(data, true);
+        else if constexpr (std::is_same_v<T, BufferBitwiseTransform128>) apply_buffer_bitwise_transform128(data, true);
         else if constexpr (std::is_same_v<T, RadixDictionaryTransform>) apply_radix_dictionary_transform(data, true);
         else if constexpr (std::is_same_v<T, ArithmeticNegate>) apply_arithmetic_negate(data);
         else if constexpr (std::is_same_v<T, ArithmeticAdd>) apply_arithmetic_sub(data);
@@ -6130,7 +6735,8 @@ private:
         else if constexpr (std::is_same_v<T, WordMix>) unapply_word_mix(data);
         else if constexpr (std::is_same_v<T, TransformXorShift>) unapply_transform_xorshift(data);
         else if constexpr (std::is_same_v<T, TransformChaCha>) unapply_transform_chacha(data);
-        else if constexpr (std::is_same_v<T, TransformAES>) unapply_transform_aes(data);
+        else if constexpr (std::is_same_v<T, TransformSbox>) unapply_transform_sbox(data);
+        else if constexpr (std::is_same_v<T, TransformChaCha20Poly1305>) { }
         else if constexpr (std::is_same_v<T, TransformPQC>) { }
         else if constexpr (std::is_same_v<T, PushMode>) unapply_push_mode(data);
         else if constexpr (std::is_same_v<T, PopMode>) unapply_pop_mode(data);
@@ -6143,15 +6749,15 @@ private:
         else if constexpr (std::is_same_v<T, Spiral>) unapply_spiral(data);
         else if constexpr (std::is_same_v<T, Interleave>) unapply_interleave(data);
         else if constexpr (std::is_same_v<T, Entangle>) unapply_entangle(data);
-        else if constexpr (std::is_same_v<T, Avalanche>) apply_avalanche(data);
         else if constexpr (std::is_same_v<T, FractalPermute>) unapply_fractal_permute(data);
-        else if constexpr (std::is_same_v<T, ChaosInject>) apply_chaos_inject(data);
-        else if constexpr (std::is_same_v<T, BufferMixer>) unapply_buffer_mixer(data);
-        else if constexpr (std::is_same_v<T, DualBlockWeave>) unapply_dual_block_weave(data);
-        else if constexpr (std::is_same_v<T, InstructionCascade>) unapply_instruction_cascade(data);
-        else if constexpr (std::is_same_v<T, StateMachineMix>) unapply_state_machine_mix(data);
-        else if constexpr (std::is_same_v<T, LoopFusion>) unapply_loop_fusion(data);
-        else if constexpr (std::is_same_v<T, BlockResonance>) apply_block_resonance(data);
+        else if constexpr (mixer_transform_traits<T>::kind == 1) apply_buffer_mixer<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 2) apply_dual_block_weave<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 3) apply_state_machine_mix<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 4) apply_loop_fusion<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 5) apply_block_resonance<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 6) apply_avalanche<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 7) apply_chaos_inject<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 8) apply_instruction_cascade<typename mixer_transform_traits<T>::tuple>(data, true);
         else if constexpr (std::is_same_v<T, ParallelScatter>) unapply_parallel_scatter(data);
         else if constexpr (std::is_same_v<T, ParallelShuffle>) unapply_parallel_shuffle(data);
         else if constexpr (std::is_same_v<T, ParallelDiffuse>) unapply_parallel_diffuse(data);
@@ -6233,7 +6839,7 @@ private:
             // never execute inside a bulk window or mode-XOR wrapper.
             m_prng.reseed(op_token(Index));
             apply_operation<T>(data);
-        } else if constexpr (std::is_same_v<T, TransformPQC>) {
+        } else if constexpr (std::is_same_v<T, TransformPQC> || std::is_same_v<T, TransformChaCha20Poly1305>) {
             m_prng.reseed(op_token(Index));
             apply_operation<T>(data);
         } else {
@@ -6265,7 +6871,7 @@ private:
                       stealth_growth_traits<T>::pct != 0) {
             m_prng.reseed(op_token(Index));
             apply_reverse_operation<T>(data);
-        } else if constexpr (std::is_same_v<T, TransformPQC>) {
+        } else if constexpr (std::is_same_v<T, TransformPQC> || std::is_same_v<T, TransformChaCha20Poly1305>) {
             m_prng.reseed(op_token(Index));
             apply_reverse_operation<T>(data);
         } else {
@@ -6320,6 +6926,8 @@ public:
     }
     
     ~GeneticCipherT() {
+        clear_chacha20_poly1305_key();
+        clear_chacha20_poly1305_aad();
         if (m_output_stream.is_open()) {
             m_output_stream.close();
         }
@@ -6349,6 +6957,33 @@ public:
     void set_electronic_password(const std::string& electronic_password) {
         set_electronic_password({reinterpret_cast<const uint8_t*>(electronic_password.data()), 
                                  electronic_password.size()});
+    }
+
+    void set_chacha20_poly1305_key(const_byte_span key) {
+        if (key.size() != m_chacha20_poly1305_key.size())
+            throw std::invalid_argument("ChaCha20-Poly1305 requires an exact 32-byte key");
+        OPENSSL_cleanse(m_chacha20_poly1305_key.data(), m_chacha20_poly1305_key.size());
+        std::copy(key.begin(), key.end(), m_chacha20_poly1305_key.begin());
+        m_has_chacha20_poly1305_key = true;
+    }
+
+    void set_chacha20_poly1305_key(const std::array<uint8_t, 32>& key) {
+        set_chacha20_poly1305_key(const_byte_span(key.data(), key.size()));
+    }
+
+    void clear_chacha20_poly1305_key() noexcept {
+        OPENSSL_cleanse(m_chacha20_poly1305_key.data(), m_chacha20_poly1305_key.size());
+        m_has_chacha20_poly1305_key = false;
+    }
+
+    // Optional external metadata is authenticated as AEAD associated data. The
+    // exact same byte sequence must be configured on decryption.
+    void set_chacha20_poly1305_aad(const_byte_span aad) {
+        m_chacha20_poly1305_aad.assign(aad.begin(), aad.end());
+    }
+
+    void clear_chacha20_poly1305_aad() noexcept {
+        m_chacha20_poly1305_aad.clear();
     }
 
     void set_pqc_public_key(pqc::PKey public_key) {
@@ -6494,8 +7129,8 @@ public:
         if (bit_mode_to_size(wide) % MAX_SCALAR_BITS != 0)
             throw std::invalid_argument(
                 "Elements wider than 64 bits must be a multiple of 64 bits (use 128)");
-        if (pqc_transform_count != 0)
-            throw std::logic_error("TransformPQC supports scalar (<= 64-bit) modes only");
+        if (pqc_transform_count != 0 || chacha_aead_count != 0)
+            throw std::logic_error("Authenticated-encryption terminal stages support scalar (<= 64-bit) modes only");
         if (target.element_count() == 0)
             throw std::runtime_error(pad ? "No data to encrypt" : "No data to decrypt");
         if (pad) pad_to_minimum_size(target);
@@ -6515,12 +7150,18 @@ public:
         if (target.element_count() == 0) {
             throw std::runtime_error("No data to encrypt");
         }
-        if constexpr (pqc_transform_count != 0) {
+        if constexpr (pqc_transform_count != 0 || chacha_aead_count != 0) {
             if (!m_custom_transforms.empty())
-                throw std::logic_error("TransformPQC cannot be combined with custom shape transforms");
+                throw std::logic_error("Terminal AEAD stages cannot be combined with custom shape transforms");
         }
         m_mode_stack.assign(1, target.global_mode());
         m_mode_history[0] = m_mode_stack;
+
+        // Preserve the caller's logical length for the authenticated ChaCha
+        // envelope. The inverse pipeline still sees the padded count; trimming is
+        // delayed until every inverse operation has completed.
+        if constexpr (chacha_aead_count != 0)
+            m_chacha_original_element_count = target.element_count();
 
         // Pad *before* the operations run. Padding afterwards would change the
         // element count between encryption and decryption, and every length-aware
@@ -6567,10 +7208,11 @@ public:
         if (target.element_count() == 0) {
             throw std::runtime_error("No data to decrypt");
         }
-        if constexpr (pqc_transform_count != 0) {
+        if constexpr (pqc_transform_count != 0 || chacha_aead_count != 0) {
             if (!m_custom_transforms.empty())
-                throw std::logic_error("TransformPQC cannot be combined with custom shape transforms");
-            open_pqc_container(target);
+                throw std::logic_error("Terminal AEAD stages cannot be combined with custom shape transforms");
+            if constexpr (pqc_transform_count != 0) open_pqc_container(target);
+            else open_chacha_container(target);
         }
         m_mode_stack.assign(1, target.global_mode());
         m_mode_history[0] = m_mode_stack;
@@ -6582,6 +7224,16 @@ public:
         }
 
         decrypt_ops(target, std::index_sequence_for<Operations...>{});
+        if constexpr (chacha_aead_count != 0) {
+            if (m_chacha_original_element_count == 0 ||
+                m_chacha_original_element_count > target.element_count())
+                throw std::runtime_error("Invalid authenticated original element count");
+            auto values = target.to_elements();
+            values.resize(m_chacha_original_element_count);
+            container_t trimmed(m_settings.container_chunk_size, target.global_mode());
+            if (!values.empty()) trimmed.append_elements(values.data(), values.size());
+            target = std::move(trimmed);
+        }
     }
 
     void decrypt_in_place() { decrypt_container(m_data); }
@@ -6741,6 +7393,9 @@ public:
     const DirectoryManager& directory() const { return m_directory; }
     
     void clear() {
+        clear_chacha20_poly1305_key();
+        clear_chacha20_poly1305_aad();
+        m_chacha_original_element_count = 0;
         m_data.clear();
         m_custom_transforms.clear();
         m_mode_stack.clear();
