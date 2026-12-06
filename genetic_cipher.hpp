@@ -381,7 +381,7 @@ struct FileEntry {
     std::vector<std::pair<uint64_t, uint64_t>> chunk_map;
     
     std::vector<uint8_t> serialize() const;
-    static FileEntry deserialize(const_byte_span data);
+    static FileEntry deserialize(const_byte_span data, size_t* consumed = nullptr);
 };
 
 // ============================================================================
@@ -422,8 +422,15 @@ private:
 public:
     void add_file(const FileEntry& entry) {
         std::unique_lock lock(m_mutex);
-        m_files[entry.filename] = entry;
-        m_total_size += entry.original_size;
+        auto it = m_files.find(entry.filename);
+        uint64_t new_total = m_total_size;
+        if (it != m_files.end()) {
+            if (it->second.original_size > new_total) throw std::logic_error("Directory size accounting is inconsistent");
+            new_total -= it->second.original_size;
+        }
+        if (entry.original_size > std::numeric_limits<uint64_t>::max() - new_total) throw std::overflow_error("Directory total size overflow");
+        m_files.insert_or_assign(entry.filename, entry);
+        m_total_size = new_total + entry.original_size;
         m_directory_hash = compute_directory_hash();
     }
     
@@ -440,8 +447,15 @@ public:
         entry.stored_bit_mode = mode;
         entry.access_mode = access_mode;
         entry.timestamp = std::chrono::system_clock::now();
-        m_files[entry.filename] = entry;
-        m_total_size += size;
+        auto it = m_files.find(entry.filename);
+        uint64_t new_total = m_total_size;
+        if (it != m_files.end()) {
+            if (it->second.original_size > new_total) throw std::logic_error("Directory size accounting is inconsistent");
+            new_total -= it->second.original_size;
+        }
+        if (size > std::numeric_limits<uint64_t>::max() - new_total) throw std::overflow_error("Directory total size overflow");
+        m_files.insert_or_assign(entry.filename, entry);
+        m_total_size = new_total + size;
         m_directory_hash = compute_directory_hash();
     }
     
@@ -495,13 +509,15 @@ public:
         std::unique_lock lock(m_mutex);
         m_files.clear();
         m_total_size = 0;
+        m_directory_hash = 0;
         
         const uint8_t* ptr = data.data();
 
         if (data.size() < 3 * sizeof(uint64_t)) return false;
 
         uint64_t version = read_pod<uint64_t>(ptr);
-        (void)version;   // format stamp, kept for forward compatibility checks
+        const uint64_t expected_version = (static_cast<uint64_t>(VERSION_MAJOR) << 32) | (static_cast<uint64_t>(VERSION_MINOR) << 16) | static_cast<uint64_t>(VERSION_PATCH);
+        if (version != expected_version) return false
 
         uint64_t file_count = read_pod<uint64_t>(ptr);
 
@@ -600,6 +616,7 @@ public:
 // FileEntry Implementation
 // ============================================================================
 inline std::vector<uint8_t> FileEntry::serialize() const {
+    if (filename.size() > UINT32_MAX || original_path.size() > UINT32_MAX || metadata.size() > UINT32_MAX || chunk_map.size() > UINT32_MAX) throw std::length_error("FileEntry field exceeds serialization limit");
     std::vector<uint8_t> data;
     
     uint32_t name_len = static_cast<uint32_t>(filename.length());
@@ -653,7 +670,7 @@ inline std::vector<uint8_t> FileEntry::serialize() const {
     return data;
 }
 
-inline FileEntry FileEntry::deserialize(const_byte_span data) {
+inline FileEntry FileEntry::deserialize(const_byte_span data, size_t* consumed) {
     FileEntry entry;
     const uint8_t* ptr = data.data();
     const uint8_t* end = data.data() + data.size();
@@ -4054,7 +4071,7 @@ private:
             if (info.next_chunk_index < info.total_chunks && chunks.size() < MAX_CONCURRENT_CHUNKS) {
                 if (info.chunk_offsets.empty()) {
                     // Generate random chunk order using PRNG
-                    info.total_chunks = (info.file_size + m_settings.chunk_size - 1) / m_settings.chunk_size;
+                    info.total_chunks = info.file_size / m_settings.chunk_size + (info.file_size % m_settings.chunk_size != 0 ? 1 : 0);
                     info.chunk_offsets.resize(info.total_chunks);
                     for (uint64_t i = 0; i < info.total_chunks; ++i) {
                         info.chunk_offsets[i] = i * m_settings.chunk_size;
@@ -4768,13 +4785,15 @@ private:
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
         for (size_t round = m_settings.diffusion_rounds; round-- > 0;) {
-            for (size_t i = 1; i < n; ++i) {
-                const uint64_t feedback = rotl_within(data.get_element(i), 1, bits);
-                data.set_element(i - 1, (grain_inverse_value<GP>(data.get_element(i - 1), bits, i - 1) - feedback) & mask);
+            for (size_t i = 0; i + 1 < n; ++i) {
+                const uint64_t feedback = rotl_within(data.get_element(i + 1), 1, bits);
+                const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+                data.set_element(i, (value - feedback) & mask);
             }
             for (size_t i = n; i-- > 1;) {
                 const uint64_t feedback = rotl_within(data.get_element(i - 1), 1, bits);
-                data.set_element(i, (grain_inverse_value<GP>(data.get_element(i), bits, i) - feedback) & mask);
+                const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+                data.set_element(i, (value - feedback) & mask);
             }
         }
     }
@@ -7530,6 +7549,7 @@ public:
             throw std::runtime_error("File does not exist: " + filename);
         }
         
+        if (m_settings.chunk_size == 0) throw std::invalid_argument("Input chunk size cannot be zero");
         PendingFileInfo info;
         info.filename = fs::path(filename).filename().string();
         info.original_path = filename;
@@ -7637,7 +7657,7 @@ public:
             throw std::logic_error("Authenticated-encryption terminal stages support scalar (<= 64-bit) modes only");
         if (target.element_count() == 0)
             throw std::runtime_error(pad ? "No data to encrypt" : "No data to decrypt");
-        if constexpr (chacha_aead_count != 0) { if (pad) pad_to_minimum_size(target); }
+        (void)pad;
         target.reinterpret_width(BitMode::WORD64);
         struct Restore {
             container_t& t; BitMode mode;
@@ -7693,7 +7713,9 @@ public:
             needed_bytes > (std::numeric_limits<size_t>::max() - (bits_per_element - 1)) / 8) {
             throw std::length_error("Padding element count overflows size_t");
         }
-        size_t needed_elements = (needed_bytes * 8 + bits_per_element - 1) / bits_per_element;
+        if (bits_per_element == 0 || needed_bytes > std::numeric_limits<size_t>::max() / 8) throw std::length_error("Padding size overflow");
+        const size_t needed_bits = needed_bytes * 8;
+        size_t needed_elements = needed_bits / bits_per_element + (needed_bits % bits_per_element != 0 ? 1 : 0);
         if (needed_elements == 0) return;
 
         target.append_zero_elements(needed_elements);
@@ -7813,7 +7835,9 @@ public:
         file.write(reinterpret_cast<const char*>(&dir_size), sizeof(dir_size));
         file.write(reinterpret_cast<const char*>(dir_data.data()), static_cast<std::streamsize>(dir_data.size()));
         file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (!file) throw std::runtime_error("Failed writing encrypted archive");
         file.close();
+        if (!file) throw std::runtime_error("Failed closing encrypted archive");
     }
     
     void load_encrypted(const std::string& filename) {
@@ -7859,6 +7883,10 @@ public:
 
         for (const auto& filename : m_directory.list_files()) {
             auto entry = m_directory.get_file(filename);
+            const fs::path rel(filename);
+            if (filename.empty() || rel.is_absolute() || rel.has_parent_path() || filename.find('\\') != std::string::npos) throw std::runtime_error("Unsafe archive filename");
+            const uint64_t payload_size = plain.total_bytes();
+            if (entry.encrypted_offset > payload_size || entry.original_size > payload_size - entry.encrypted_offset) throw std::runtime_error("Archive file range exceeds payload");
             std::vector<uint8_t> file_data;
             file_data.reserve(static_cast<size_t>(entry.original_size));
             for (uint64_t i = 0; i < entry.original_size; ++i) {
@@ -7875,6 +7903,7 @@ public:
     
     void extract_file(const std::string& filename, const std::string& output_path) {
         auto entry = m_directory.get_file(filename);
+        if (output_path.empty()) { const fs::path rel(filename); if (filename.empty() || rel.is_absolute() || rel.has_parent_path() || filename.find('\\') != std::string::npos) throw std::runtime_error("Unsafe archive filename"); }
         container_t plain;
         plain.copy_from(m_data);
         decrypt_container(plain);
