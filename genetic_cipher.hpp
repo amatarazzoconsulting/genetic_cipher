@@ -3644,11 +3644,11 @@ struct stealth_growth_traits<StealthGrowth<P>> {
 
 enum class GrainOperationKind : uint8_t { Scatter, Shuffle, Diffuse, Mix, MixRotateXor, HashChainMixer, Permute, Rotate, Flip, Swap, BufferBitwiseTransform, BufferBitwiseTransform128, RadixDictionaryTransform, ArithmeticNegate, ArithmeticAdd, ArithmeticSub, ArithmeticMul, ArithmeticDiv, ByteSwap, ByteReverse, ByteRotate, WordSwap, WordMix, TransformXorShift, TransformChaCha, TransformSbox, TransformPQC, TransformChaCha20Poly1305, ChunkPermute, ChunkCascade, Cascade, Spiral, Interleave, Entangle, FractalPermute };
 template<typename G, GrainOperationKind K> struct GrainOperationTag { using grain_store=G; static constexpr GrainOperationKind grain_kind=K; };
-template<typename T, typename=void> struct grain_operation_traits { static constexpr bool is=false; };
+template<typename T, typename=void> struct grain_operation_traits { static constexpr bool is=false; static constexpr GrainOperationKind kind=GrainOperationKind::Scatter; using grain_store=GrainStore<>; };
 template<typename T> struct grain_operation_traits<T,std::void_t<decltype(T::grain_kind),typename T::grain_store>> { static constexpr bool is=true; static constexpr GrainOperationKind kind=T::grain_kind; using grain_store=typename T::grain_store; };
 #define GC_IS_OPERATION(T,K) (grain_operation_traits<T>::is && grain_operation_traits<T>::kind==GrainOperationKind::K)
-template<typename G, typename C> void apply_grain_stage(C& d){if constexpr(G::count){size_t b=bit_mode_to_size(d.global_mode());for(size_t i=0;i<d.element_count();++i)d.set_element(i,G::apply_at(d.get_element(i),b,i));}}
-template<typename G, typename C> void inverse_grain_stage(C& d){if constexpr(G::count){size_t b=bit_mode_to_size(d.global_mode());for(size_t i=0;i<d.element_count();++i)d.set_element(i,G::inverse_at(d.get_element(i),b,i));}}
+template<typename G, typename C> void apply_grain_stage(C& d){if constexpr(G::count){size_t b=bit_mode_to_size(d.global_mode()); if (b == 0 || b > 64) throw std::invalid_argument("GrainStore requires scalar elements of 1..64 bits"); for(size_t i=0;i<d.element_count();++i)d.set_element(i,G::apply_at(d.get_element(i),b,i));}}
+template<typename G, typename C> void inverse_grain_stage(C& d){if constexpr(G::count){size_t b=bit_mode_to_size(d.global_mode()); if (b == 0 || b > 64) throw std::invalid_argument("GrainStore requires scalar elements of 1..64 bits"); for(size_t i=0;i<d.element_count();++i)d.set_element(i,G::inverse_at(d.get_element(i),b,i));}}
 template<typename G=GrainStore<>> struct Scatter : GrainOperationTag<G, GrainOperationKind::Scatter> {};
 template<typename G=GrainStore<>> struct Shuffle : GrainOperationTag<G, GrainOperationKind::Shuffle> {};
 template<typename G=GrainStore<>> struct Diffuse : GrainOperationTag<G, GrainOperationKind::Diffuse> {};
@@ -4785,6 +4785,15 @@ private:
         }
     }
 
+    template<typename GP = GrainStore<>>
+    void unapply_mix(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+            data.set_element(i, (value ^ m_prng.generate_u64()) & element_mask(bits));
+        }
+    }
+
     // Mixer example from mixer_extensions/README.md. Draw order is fixed per
     // element: rotation amount, then width-limited XOR mask.
     void apply_mix_rotate_xor(container_t& data, bool forward) {
@@ -5451,6 +5460,38 @@ private:
     // ============================================================================
 
     template<typename GP = GrainStore<>>
+    void unapply_arithmetic_negate(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+            data.set_element(i, (uint64_t(0) - value) & mask);
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void unapply_arithmetic_add(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t k = random_element_value(m_prng, bits, true);
+            const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+            data.set_element(i, (value - k) & mask);
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void unapply_arithmetic_sub(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t k = random_element_value(m_prng, bits, true);
+            const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+            data.set_element(i, (value + k) & mask);
+        }
+    }
+
+    template<typename GP = GrainStore<>>
     void apply_arithmetic_negate(container_t& data) {
         for (size_t i = 0; i < data.element_count(); ++i) {
             data.set_element(i, grain_apply_value<GP>(static_cast<uint64_t>(0) - data.get_element(i), bit_mode_to_size(data.global_mode()), i));
@@ -5521,8 +5562,8 @@ private:
                 random_odd_element_value(m_prng, bits);
     
             data.set_element(
-                i, (data.get_element(i) *
-                    mod_inverse_odd(k)) & mask);
+                i, grain_apply_value<GP>((data.get_element(i) *
+                    mod_inverse_odd(k)) & mask, bits, i));
         }
     }
     
@@ -7165,7 +7206,7 @@ private:
         else if constexpr (GC_IS_OPERATION(T, Scatter)) unapply_scatter(data);
         else if constexpr (GC_IS_OPERATION(T, Shuffle)) unapply_shuffle(data);
         else if constexpr (GC_IS_OPERATION(T, Diffuse)) unapply_diffuse<typename grain_operation_traits<T>::grain_store>(data);
-        else if constexpr (GC_IS_OPERATION(T, Mix)) apply_mix<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, Mix)) unapply_mix<typename grain_operation_traits<T>::grain_store>(data);
         else if constexpr (GC_IS_OPERATION(T, MixRotateXor)) apply_mix_rotate_xor(data, false);
         else if constexpr (GC_IS_OPERATION(T, HashChainMixer)) apply_hash_chain_mixer(data, false);
         else if constexpr (GC_IS_OPERATION(T, Permute)) unapply_permute(data);
@@ -7185,9 +7226,9 @@ private:
         else if constexpr (GC_IS_OPERATION(T, BufferBitwiseTransform)) apply_buffer_bitwise_transform(data, true);
         else if constexpr (GC_IS_OPERATION(T, BufferBitwiseTransform128)) apply_buffer_bitwise_transform128(data, true);
         else if constexpr (GC_IS_OPERATION(T, RadixDictionaryTransform)) apply_radix_dictionary_transform(data, true);
-        else if constexpr (GC_IS_OPERATION(T, ArithmeticNegate)) apply_arithmetic_negate<typename grain_operation_traits<T>::grain_store>(data);
-        else if constexpr (GC_IS_OPERATION(T, ArithmeticAdd)) apply_arithmetic_sub<typename grain_operation_traits<T>::grain_store>(data);
-        else if constexpr (GC_IS_OPERATION(T, ArithmeticSub)) apply_arithmetic_add<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticNegate)) unapply_arithmetic_negate<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticAdd)) unapply_arithmetic_add<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticSub)) unapply_arithmetic_sub<typename grain_operation_traits<T>::grain_store>(data);
         else if constexpr (GC_IS_OPERATION(T, ArithmeticMul)) unapply_arithmetic_mul<typename grain_operation_traits<T>::grain_store>(data);
         else if constexpr (GC_IS_OPERATION(T, ArithmeticDiv)) unapply_arithmetic_div<typename grain_operation_traits<T>::grain_store>(data);
         else if constexpr (GC_IS_OPERATION(T, ByteSwap)) apply_byte_swap(data);
