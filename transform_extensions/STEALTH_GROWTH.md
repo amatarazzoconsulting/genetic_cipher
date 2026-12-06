@@ -1,5 +1,5 @@
 # StealthGrowth<> Noise growth and Mixing
-## ByAnthony Matarazzo (c) 2026
+## By Anthony Matarazzo (c) 2026
 
 
 To implement this transform extension, we will create a templated operation `StealthGrowth<Percentage>`. 
