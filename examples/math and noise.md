@@ -1,10 +1,3 @@
-#Math and Noise 
-
-
-Here is an introduction and technical breakdown for the example program. This text is ideal for a `README.md` file, a technical whitepaper, or the header comments of the source file itself.
-
-***
-
 # Advanced Genetic Cipher: Polymorphic Pipelines & Number-Theoretic Transforms
 
 ## Overview
