@@ -3342,6 +3342,10 @@ struct Scatter {};
 struct Shuffle {};
 struct Diffuse {};
 struct Mix {};
+struct MixRotateXor {};
+// Sequential reversible value mixer. Its state is reproduced from the
+// operation-index-reseeded PRNG, so no process-local transform object is needed.
+struct HashChainMixer {};
 struct Permute {};
 struct Rotate {};
 struct Flip {};
@@ -4215,6 +4219,117 @@ private:
     void apply_mix(container_t& data) {
         for (size_t i = 0; i < data.element_count(); ++i) {
             data.set_element(i, data.get_element(i) ^ m_prng.generate_u64());
+        }
+    }
+
+    // Mixer example from mixer_extensions/README.md. Draw order is fixed per
+    // element: rotation amount, then width-limited XOR mask.
+    void apply_mix_rotate_xor(container_t& data, bool forward) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::logic_error("MixRotateXor supports element widths of 1..64 bits");
+        if (bits < 2) return;
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const unsigned amount = static_cast<unsigned>(
+                m_prng.generate_range_u64(1, bits - 1));
+            const uint64_t xor_mask = m_prng.generate_u64() & mask;
+            const uint64_t value = data.get_element(i) & mask;
+            if (forward) {
+                data.set_element(i,
+                    (rotl_within(value, amount, bits) ^ xor_mask) & mask);
+            } else {
+                data.set_element(i,
+                    rotr_within((value ^ xor_mask) & mask, amount, bits));
+            }
+        }
+    }
+
+    // HashChainMixer: a reversible sequential mixer. Each output element is a
+    // width-bounded permutation of the input element and the previous output.
+    // All per-operation state is drawn in a fixed order from m_prng, which is
+    // reseeded by run_forward/run_inverse using the operation's compile-time index.
+    // Unlike the standalone extension manual's proposed StealthStorage payload,
+    // this implementation does not depend on process-local scatter metadata.
+    static uint64_t hash_chain_next(uint64_t& state) noexcept {
+        state += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+
+    static void build_hash_chain_sbox(
+            std::array<uint8_t, 256>& sbox,
+            std::array<uint8_t, 256>& inverse,
+            size_t bits, uint64_t seed, uint64_t key) {
+        const size_t count = bits < 8 ? (size_t{1} << bits) : size_t{256};
+        for (size_t i = 0; i < count; ++i) sbox[i] = static_cast<uint8_t>(i);
+        uint64_t state = seed ^ std::rotl(key, 23) ^ 0xD1B54A32D192ED03ULL;
+        for (size_t i = count; i > 1; --i) {
+            const size_t j = static_cast<size_t>(hash_chain_next(state) % i);
+            std::swap(sbox[i - 1], sbox[j]);
+        }
+        for (size_t i = 0; i < count; ++i) inverse[sbox[i]] = static_cast<uint8_t>(i);
+    }
+
+    void apply_hash_chain_mixer(container_t& data, bool forward) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::logic_error("HashChainMixer supports element widths of 1..64 bits");
+
+        const uint64_t mask = element_mask(bits);
+        // Keep this draw order identical in both directions.
+        const uint64_t scatter_seed = m_prng.generate_u64();
+        const uint64_t key = m_prng.generate_u64();
+        uint64_t chain = m_prng.generate_u64() & mask;
+
+        std::array<uint8_t, 256> sbox{};
+        std::array<uint8_t, 256> inverse_sbox{};
+        build_hash_chain_sbox(sbox, inverse_sbox, bits, scatter_seed, key);
+
+        const size_t count = data.element_count();
+        for (size_t i = 0; i < count; ++i) {
+            const unsigned raw = static_cast<unsigned>(
+                (key >> ((i % 8) * 8)) & 0xFFu);
+            unsigned rotation = bits > 1 ? raw % static_cast<unsigned>(bits) : 0u;
+            if (bits > 1 && rotation == 0) rotation = 1;
+            const uint64_t odd = (key ^
+                (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL)) | 1ULL;
+            const uint64_t odd_width = odd & mask;
+            const uint64_t multiplier = odd_width | uint64_t{1};
+            const uint64_t chain_feedback = rotl_within(chain, rotation, bits);
+
+            if (forward) {
+                const uint64_t input = data.get_element(i) & mask;
+                const uint64_t injected = (input ^ chain_feedback) & mask;
+                const uint64_t product = (injected * multiplier) & mask;
+                uint64_t mixed = rotl_within(product, rotation, bits);
+                if (bits < 8) {
+                    mixed = sbox[static_cast<size_t>(mixed)];
+                } else {
+                    mixed = (mixed & ~uint64_t{0xFF}) |
+                            static_cast<uint64_t>(sbox[mixed & 0xFF]);
+                }
+                chain = mixed & mask;
+                data.set_element(i, chain);
+            } else {
+                const uint64_t output = data.get_element(i) & mask;
+                uint64_t unsboxed = output;
+                if (bits < 8) {
+                    unsboxed = inverse_sbox[static_cast<size_t>(output)];
+                } else {
+                    unsboxed = (output & ~uint64_t{0xFF}) |
+                               static_cast<uint64_t>(inverse_sbox[output & 0xFF]);
+                }
+                const uint64_t unrotated = rotr_within(unsboxed, rotation, bits);
+                const uint64_t inverse_multiplier = mod_inverse_odd(multiplier) & mask;
+                const uint64_t unmultiplied = (unrotated * inverse_multiplier) & mask;
+                const uint64_t original = (unmultiplied ^ chain_feedback) & mask;
+                data.set_element(i, original);
+                // The next element was chained from this ciphertext element.
+                chain = output;
+            }
         }
     }
 
@@ -5903,6 +6018,8 @@ private:
         else if constexpr (std::is_same_v<T, Shuffle>) apply_shuffle(data);
         else if constexpr (std::is_same_v<T, Diffuse>) apply_diffuse(data);
         else if constexpr (std::is_same_v<T, Mix>) apply_mix(data);
+        else if constexpr (std::is_same_v<T, MixRotateXor>) apply_mix_rotate_xor(data, true);
+        else if constexpr (std::is_same_v<T, HashChainMixer>) apply_hash_chain_mixer(data, true);
         else if constexpr (std::is_same_v<T, Permute>) apply_permute(data);
         else if constexpr (std::is_same_v<T, Rotate>) apply_rotate(data);
         else if constexpr (std::is_same_v<T, Flip>) apply_flip(data);
@@ -5984,6 +6101,8 @@ private:
         else if constexpr (std::is_same_v<T, Shuffle>) unapply_shuffle(data);
         else if constexpr (std::is_same_v<T, Diffuse>) unapply_diffuse(data);
         else if constexpr (std::is_same_v<T, Mix>) apply_mix(data);
+        else if constexpr (std::is_same_v<T, MixRotateXor>) apply_mix_rotate_xor(data, false);
+        else if constexpr (std::is_same_v<T, HashChainMixer>) apply_hash_chain_mixer(data, false);
         else if constexpr (std::is_same_v<T, Permute>) unapply_permute(data);
         else if constexpr (std::is_same_v<T, Rotate>) unapply_rotate(data);
         else if constexpr (std::is_same_v<T, Flip>) apply_flip(data);
