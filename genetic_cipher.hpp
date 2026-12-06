@@ -476,7 +476,13 @@ public:
         data.insert(data.end(), reinterpret_cast<const uint8_t*>(&dir_hash),
                    reinterpret_cast<const uint8_t*>(&dir_hash) + sizeof(dir_hash));
         
-        for (const auto& [name, entry] : m_files) {
+        // Serialize in a deterministic order.
+        std::vector<std::string> names;
+        names.reserve(m_files.size());
+        for (const auto& [name, entry] : m_files) names.push_back(name);
+        std::sort(names.begin(), names.end());
+        for (const auto& name : names) {
+            const auto& entry = m_files.at(name);
             auto entry_data = entry.serialize();
             data.insert(data.end(), entry_data.begin(), entry_data.end());
         }
@@ -710,6 +716,7 @@ inline FileEntry FileEntry::deserialize(const_byte_span data) {
     uint32_t meta_len = read_pod<uint32_t>(ptr);
     need(meta_len);
     entry.metadata.assign(ptr, ptr + meta_len);
+    ptr += meta_len;
     
     return entry;
 }
@@ -5528,7 +5535,7 @@ private:
             const uint64_t k =
                 random_odd_element_value(m_prng, bits);
     
-            data.set_element(i, grain_inverse_value<GP>(data.get_element(i), bits, i) * k) & mask, bits, i));
+            data.set_element(i, (grain_inverse_value<GP>(data.get_element(i), bits, i) * k) & mask);
         }
     }
 
@@ -5680,9 +5687,9 @@ private:
         uint64_t mask = element_mask(bits);
         for (size_t i = 0; i < data.element_count(); ++i) {
             uint64_t val = data.get_element(i) & mask;
-            val = undo_xorshift_left(val, 17) & mask;
-            val = undo_xorshift_right(val, 7) & mask;
-            val = undo_xorshift_left(val, 13) & mask;
+            val = undo_xorshift_left_width(val, 17, bits);
+            val = undo_xorshift_right_width(val, 7, bits);
+            val = undo_xorshift_left_width(val, 13, bits);
             data.set_element(i, val);
         }
     }
@@ -5971,6 +5978,7 @@ private:
             data.set_element(i * 2, values[i]);
             data.set_element(i * 2 + 1, values[half + i]);
         }
+        if (n & 1U) data.set_element(n - 1, values[n - 1]);
     }
 
     void unapply_interleave(container_t& data) {
@@ -5983,6 +5991,7 @@ private:
             data.set_element(i, values[i * 2]);
             data.set_element(half + i, values[i * 2 + 1]);
         }
+        if (n & 1U) data.set_element(n - 1, values[n - 1]);
     }
 
     // Pairs are always applied to the higher index, so the lower value a step reads
