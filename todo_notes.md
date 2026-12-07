@@ -108,7 +108,6 @@ This is possible with the correct architecture and syntax instantiation using th
 
 ### `genetic_pool` — Pre/Post Operations Set Through the Pool API
 
-# `genetic_pool` — Member Ciphers with Transform Template Classes
 
 The member ciphers are now complete `GeneticCipherT` specializations that name their transforms as template classes, the same way the header's `BitModeList` names widths. Each spec carries both the `BitModeList` and the transform sequence. The pool owns one shared `container_t`; each member cipher is constructed over it and runs its transforms on it. The pre/post operations are still set through `set_pre_op`/`set_post_op` with lambdas.
 
