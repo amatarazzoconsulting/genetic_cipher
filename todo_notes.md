@@ -41,12 +41,30 @@ tailoring of the object encryption unit container_t  as a directory entity show 
          gives thread priority if has attributes set for os scheduler.
 
         
-  container_t need an inspection for performance. at many tasks, referncing through permutation and bitwise into direct storage can be faster.
+  container_t needs an inspection for performance. at many tasks, referncing through permutation and bitwise into direct storage can be faster.
      yet the archture of nodes and a linked list allows multithread insertion into a container.
+
+     working with nodes and multithreading can be system behavior oriented where a processing request is made
+
+     using memory more effectively such as leaf folding and also the deprived union struct as a 64bit storage unit
+
+     
 
   the aspect of the encryption api accepting multiple containers through a polymorphic, encrypt method that is async, decrypt also
 
-  
+  increse the aspects of the of the running platform capabilities for severl program implementation environments ther are many
+      single threaded, solid core.
+      multi threaded with wait state processing
+      very large data input mechanism for memory and also file system chunks should be tested.
+      after there are multipel files, the end concatination can be fast on file system apis that support the functionality. 
+      the files are batched and symlinked together is optimum. other processing retrictions can negoiate 
+      a farming environment with payload files that are chunked for the model of processing capabilities
+      dual computers through null cabel network, 
 
-        
+     the environment can be configured for usage usage processing traists and also a fuzzy on top for cpu throtelling
+         tests for memory
+     
   yet it need to be expanded for 
+
+   creating a polymorphic paramter setting data object for use in both global default, and optionally per
+   transform operation as a ... 
