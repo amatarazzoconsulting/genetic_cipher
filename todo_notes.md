@@ -38,6 +38,7 @@ The eighteen sections that follow are a working discussion, not a finished speci
 **Kirk:** File it under 'honest.' That's what the notes are too. Ambitious, unfinished, and honest about which is which.
 ---
 
+
 ## 1. Container as a Directory Entity
 
 The `container_t` object encryption unit should be usable as a directory entity, available in both memory and file form through the same interface. Polymorphism should live inside the container; only part of the internal API needs to change, and the exposed file API should remain untouched. This design should be reevaluated for very large payloads that are tailored for processing across multiple contexts.
