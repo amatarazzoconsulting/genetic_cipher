@@ -5,32 +5,35 @@
 The eighteen sections that follow are a working discussion, not a finished specification. They collect improvements, half-formed ideas, and new ways of thinking about encryption that have accumulated around the `genetic_cipher` library — a bit-level container and transform engine whose current header is small compared to the scope of what these notes describe. Some sections extend mechanisms that already exist. Some propose structures that do not exist yet. A few are speculative enough that they belong in the same conversation as the time-travel jokes, and the notes say so where that is true. The numbering is not a priority order; it is a reading order, moving from the container outward to the pipeline, the parameters, the packaging, the random-number generators, and finally the physics-simulated routing engine that ties motion to cryptographic choice. Readers looking for what is implemented should treat the version stamp as the boundary and read the "current state" remarks in each section as the honest floor. Readers looking for where the design is going should read the sections as a proposal under discussion, open to disagreement, revision, and replacement.
 
 ## Opening Abstract Texts 
+# Utterance 226 — Pyramid Texts (Mercer Translation)
+
+## Text
+
 225a. To say: One serpent is encircled by another serpent,
 225b. when a toothless (?) calf born on pasture-land is encircled.
 225c. Earth, devour that which has come forth from thee. Monster (beast), lie down, glide away.
 226a. A servant (holy person) who belongs to the Ennead (pelican) is fallen in water.
 226b. Serpent, turn over that Rē may see thee.
 
-Text Citation (Mercer's Translation):
-Mercer, Samuel A. B. The Pyramid Texts: In Translation and Commentary. New York: Longmans, Green & Co., 1952. Chapter 6, "Mostly Serpent Charms, Utterances 226-243." 
+## Citation
 
-The specific utterance (Utterance 226, §§225a–226b) is inscribed in the sarcophagus chamber, west gable of the Pyramid of Unas, corresponding to Sethe's columns W 300–306 .
+Mercer, Samuel A. B. The Pyramid Texts: In Translation and Commentary. New York: Longmans, Green & Co., 1952. Chapter 6, "Mostly Serpent Charms, Utterances 226–243."
 
-Geographic Locator:
-The Pyramid of Unas is located in the Saqqara necropolis, Giza Governorate, Egypt .
+Inscription locus: Utterance 226, §§225a–226b — sarcophagus chamber, west gable, Pyramid of Unas. Corresponds to Sethe's columns W 300–306.
 
-Corrected GPS Coordinates (Pyramid of Unas):
+## Geographic Locator
 
-Decimal: 29.8682, 31.2150 
+Pyramid of Unas, Saqqara necropolis, Giza Governorate, Egypt.
 
-DMS: 29°52′04″N, 31°12′50″E 
+### GPS Coordinates
 
-Pleiades (representative point): 29.8681961251, 31.2149708867 
+Format: Value
+Decimal: 29.8682, 31.2150
+DMS: 29°52′04″N, 31°12′50″E
+Pleiades: 29.8681961251, 31.2149708867
+Alternative: 29.868444, 31.215222
 
-Alternative source: 29.868444, 31.215222
-
-The Pleiades coordinate for the Pyramid of Teti (29.875457, 31.221988) should be discarded for this purpose, as Teti's pyramid is a separate structure roughly 800 meters to the north of Unas's pyramid.
-
+Note: The Pleiades coordinate for the Pyramid of Teti (29.875457, 31.221988) should be discarded for this purpose. Teti's pyramid is a separate structure roughly 800 m north of Unas's pyramid.
 ---
 
 ## 1. Container as a Directory Entity
