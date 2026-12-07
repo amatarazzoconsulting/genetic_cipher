@@ -1,7 +1,7 @@
 # Personal Notes
 
 
-tailoring of the object nme as a directory entity show be provided for both memory abd files using a like interface, however poly morphic
+tailoring of the object encryption unit container_t  as a directory entity show be provided for both memory abd files using a like interface, however poly morphic
   only some of the internal API will be affected, and not the exposed file api. perhaps reevaluate for payloads that are hugh and taylored for 
   processing in multiple contexts. For some provisions where a type of network computer is deticated for this type of processing will deliver it
   to known locations of internal LAN, computer ten feet away. This provides that older hardware can be used with extreme encryption. The machines internal
@@ -41,7 +41,12 @@ tailoring of the object nme as a directory entity show be provided for both memo
          gives thread priority if has attributes set for os scheduler.
 
         
-      
+  container_t need an inspection for performance. at many tasks, referncing through permutation and bitwise into direct storage can be faster.
+     yet the archture of nodes and a linked list allows multithread insertion into a container.
+
+  the aspect of the encryption api accepting multiple containers through a polymorphic, encrypt method that is async, decrypt also
+
+  
 
         
   yet it need to be expanded for 
