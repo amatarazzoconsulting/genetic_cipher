@@ -86,6 +86,11 @@ tailoring of the object encryption unit container_t  as a directory entity show 
 
    mixers
       mixers relocate bits from other sources in the container, can be tailored for multiple methods of work and also integrated storage
+      mixers that lock multiple units u64 b128 can work, yet proving an adaptorive approach can be tailored into contina api as a stride of data.
+      the naming of an into container or factory list vector (provide visitor based iterator ptocess maps for easy usage of factory list by 
+      implenetor). then the effectiveness of individual bit, or low bit mixing is more stablized for refinement. 
+
+  
 
 
   the workings of the stealth signature and also stenegropic purpose of storing in data as a reversible operation is a process where integrity and work count on the 
@@ -94,4 +99,11 @@ tailoring of the object encryption unit container_t  as a directory entity show 
 
   with the sytem designed for object packageing, providing management of these as package traits and encrypted data object numerical grouping compressder by mean 
      lagg bit reducer, can reduce final data as a package chunk compress and use stealth based headers for object type system, proving the use of parrell here
-     
+
+  a very impactful feature is reocurrance code recursion dependicy, meaning that internal routines should also used the encryption library functional operators,
+    means forward refernceing functions structs and also templated objeccts,classes, and also methods, data. Multipel code lines change, arhitecutre readmittance
+
+    
+
+  
+  update all documentation
