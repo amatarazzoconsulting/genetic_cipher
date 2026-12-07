@@ -23,6 +23,30 @@
 #ifndef GENETIC_CIPHER_HPP
 #define GENETIC_CIPHER_HPP
 
+/*
+Abstract Reading:  I think the implication of philosphy enable far research searching on metaphorical relationships,
+in he Pyramid texts, power is taken away from the listener or person in tthe chanting chamber, When, after a while,
+days, time, the verses below are make audible, through realms, it is a stance of power negate. The proud bearing
+justified work. I like restin in this power and also how proud I am of the work and planning. This creates the satisfying
+relationship, and also a type of informational lie related to internalized structing of emotional and realism humans have.
+To evaluate and create a falsified stance, built in rudimentary emotions. And these traits, the plucking lint, remembering
+the relationships of mouth, snake and pasture land to establish, finally the terse use of the hangmans tool. The use of the 
+linx and its ears, calls provides a distant fun guide. Here, the black bull. This can be emotions of strength, permutated 
+to be neutral for moroe balanced interpretation of continued spell enchantment. These words echoed the chambers of the
+walls, they were celebrated as a living quarter of society and good works and accurate measure. Notice magic and backbone,
+the fingernail upon the snake? But here is a good encryption algorithm, and also first a good philosphy excert dating back to 
+the first writing systems in the world, heiroglyphs. These compound thoughts eround the modern facade of seditary 
+disillusionment. These were the free times, Horus, Re
+
+227a. To say: The head of the great black bull was cut off.
+227b. Hpn.w-serpent, this is said to thee. Ḫśr?-ntr-scorpion, this is said to thee:
+227c. Turn over, glide into the ground. I have said this to thee.
+
+Mercer, Samuel A. B. The Pyramid Texts: In Translation and Commentary. New York: Longmans, Green & Co., 1952. Chapter 6, "Mostly Serpent Charms, Utterances 226–243."
+
+Inscription locus: Utterance 226, §§225a–226b — sarcophagus chamber, west gable, Pyramid of Unas. Corresponds to Sethe's columns W 300–306.
+*/
+
 #include "pqc_crypto.hpp"
 
 #include <algorithm>
