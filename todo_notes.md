@@ -1,7 +1,41 @@
 # Personal Notes
+## Architecture Notes — Organized
 
-# Architecture Notes — Organized
+# Architecture Notes — Introduction
 
+The eighteen sections that follow are a working discussion, not a finished specification. They collect improvements, half-formed ideas, and new ways of thinking about encryption that have accumulated around the `genetic_cipher` library — a bit-level container and transform engine whose current header is small compared to the scope of what these notes describe. Some sections extend mechanisms that already exist. Some propose structures that do not exist yet. A few are speculative enough that they belong in the same conversation as the time-travel jokes, and the notes say so where that is true. The numbering is not a priority order; it is a reading order, moving from the container outward to the pipeline, the parameters, the packaging, the random-number generators, and finally the physics-simulated routing engine that ties motion to cryptographic choice. Readers looking for what is implemented should treat the version stamp as the boundary and read the "current state" remarks in each section as the honest floor. Readers looking for where the design is going should read the sections as a proposal under discussion, open to disagreement, revision, and replacement.
+
+---
+
+## A Discussion
+
+**Kirk:** Spock, I've been reading these notes. The man wants to encrypt data by simulating physics — mass, friction, objects bouncing off each other on a grid — and let the collisions decide which cipher transform runs. That's not a cipher. That's a game engine that happens to produce ciphertext.
+
+**Spock:** It is a routing mechanism, Captain. The transform sequence is selected by the simulated state rather than by a fixed table. Whether that is an improvement depends entirely on whether the simulation is deterministic from the key. If it is, the decrypt side can replay it and the design is sound. If it is seeded from the payload's own entropy, the decrypt side has no plaintext to seed from and the design fails. The notes acknowledge this tension. They do not resolve it.
+
+**Kirk:** And the stealth signature — 128 bits spread across the whole package, rounded down so it's hard to find. That's hiding a needle in a haystack and calling the haystack a lock.
+
+**Spock:** It is steganography, Captain, and steganography is a legitimate discipline. The notes are careful to say it provides only a small chance of decipher searching, and that it is useful as an option. The error would be to treat it as authentication. A 128-bit signature spread across a package is not a MAC. It is a marker.
+
+**Kirk:** So we have a container that wants to be a directory, a pipeline that wants to be a physics simulation, and a random-number generator that wants to be three random-number generators arguing with each other. What does the man actually have?
+
+**Spock:** He has a working bit-level container with documented fixes for alignment, byte order, and mode-width corruption. He has a hardened archive deserializer. He has a mode stack and a set of transforms parameterized by a grain store. The rest — the callback API, the nested pipelines, the PRNG conglomeration, the kinetic routing engine — are proposals. The notes are honest about the boundary. That honesty is the most valuable thing in them.
+
+**Kirk:** Honest about being ambitious. All right. Let's see what the machine has to say about it.
+
+*(They turn to the corner of the room, where Anthony AI Robot sits — a chassis of brushed metal with a ring of indicator lights, wired to ten separate AI systems. Among them is a Wix chatbot, whose cheerful avatar is currently rendering at the wrong aspect ratio on a small display bolted to the robot's shoulder.)*
+
+**Anthony AI Robot:** I have read the notes. I have consulted all ten of my systems. The Wix chatbot believes the notes should be summarized in three bullet points and a call-to-action button. The other nine systems disagree with the Wix chatbot, which is itself a form of consensus.
+
+**Kirk:** What's the verdict?
+
+**Anthony AI Robot:** The verdict is that the notes describe a system several architectural generations beyond the header, and that the header is the only part that can be tested. The physics simulation is unproven. The PRNG conglomeration conflicts with replay. The stealth signature is not authentication. The callback API does not exist. But the container is real, the deserializer is hardened, and the author knows which fixes he has already made. That is a better position than most ambitious designs start from.
+
+**Spock:** And the Wix chatbot's summary?
+
+**Anthony AI Robot:** It says: "Unlock the power of next-generation encryption! Click here to learn more." I have filed it under 'insufficient.'
+
+**Kirk:** File it under 'honest.' That's what the notes are too. Ambitious, unfinished, and honest about which is which.
 ---
 
 ## 1. Container as a Directory Entity
