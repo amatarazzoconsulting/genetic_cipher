@@ -76,3 +76,22 @@ tailoring of the object encryption unit container_t  as a directory entity show 
       occurs, -- or -- below where it is not within the randomization of cipher selection list cipher_pipeline_list.
       this essentially makes the system to provide a constantly changing or signal based changing occurance of a individual cipher pipeline - nested.
          ** this is possible with the correct archtecture and syntax instaniation using the standards cpp 20 reference guide
+
+   analyze the front API for naming ease to a tailored provided (information archtecutre grouping analysis -- ) 
+   create a form where the transforms, and mixers can be easuky added through syntax, as registered or ease of adaptor extension
+
+   transforms
+
+
+
+   mixers
+      mixers relocate bits from other sources in the container, can be tailored for multiple methods of work and also integrated storage
+
+
+  the workings of the stealth signature and also stenegropic purpose of storing in data as a reversible operation is a process where integrity and work count on the 
+      payload size. typically the stealth data is assumed to be smaller, and the data can be added directly to the bits through bitwise and or mask, restore. this 
+      information shoykd be gathed silently by the cipher first. the system should have a stealth cipher stack that is tailored for per encryption, per container, and also for file       image only access of stealth ending payload of a complete composite enyption object package.
+
+  with the sytem designed for object packageing, providing management of these as package traits and encrypted data object numerical grouping compressder by mean 
+     lagg bit reducer, can reduce final data as a package chunk compress and use stealth based headers for object type system, proving the use of parrell here
+     
