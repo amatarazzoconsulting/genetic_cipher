@@ -1,5 +1,4 @@
-# Personal Notes
-## Architecture Notes — Organized
+# Architecture Notes — Organized
 
 # Introduction
 
