@@ -110,7 +110,16 @@ tailoring of the object encryption unit container_t  as a directory entity show 
          the use of a grid, 2d, can be mantified by giving each object within an hythetical area of importance, the laborithm of stacking or visibility, adjacentness,
          can be describe as collections of these objects by matth. objects represented as rectangle, or oval, poly<n> can be placed on the grid with attributed such as 
          visibility, zorder, xyz distance - material attributes that are not related to visualization but of processing order, importance or object settings. The system 
-         can be controlled to also relocate objects using time locked intervals (this requires a known rate of error in timing for adaptive change, complicates issues for network in out ) but also basing the time in the domain of processing is more simulated through pure math unfolding of time rate, distance and also data that affect the timeingg for object jitter - it is heavy and therefore moves slower is a weight for input. 
+         can be controlled to also relocate objects using time locked intervals (this requires a known rate of error in timing for adaptive change, complicates issues for network in out ) but also basing the time in the domain of processing is more simulated through pure math unfolding of time rate, distance and also data that affect the timeingg for object jitter - it is heavy and therefore moves slower is a weight for input. casting a ray through as a point can collect multiple objects. Multiple raysprovide multiple objects.
+         The fanning is usually perceived as relatives, however here we are edscribing it also geometrically whichcnages the weight, therefore each adjacent can be correlated 
+         to have a distance. This is expanded in hmm to also classify a search, but the data structures and decimal numbers are named completely different. The use of 
+         this system is to provide a generalized implemntation as a template class, 
+
+          as a class object the mixer will use this will all of the input to be controlled by the template class through a prng permutation set, or seed series for working.
+          This enables for example for a series of transforms to be weighted according to a structured ored, multiple together will decide frequency of use, distribution,
+          settings for it,. this allows a proess coordination of multiple relatives to be oriented for both depth prioity,
+
+          the workings of motion i believe can increase the obsecurity by levering prng, and also stealth storage.
 
          
          yet most likely tie
