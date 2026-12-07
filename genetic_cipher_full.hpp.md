@@ -1,5 +1,6 @@
-I'll build this as a complete, compile-tested replacement header delivered in parts. First, let me set up the environment and verify the original code compiles so I have a working baseline.
+
 # genetic_cipher v7.0 — Complete Implementation
+## By Anthony Matarazzo (c) MIT license see license
 
 **Verification note first:** I assembled the full header in the sandbox (1,365 lines, all sections written), but the sandbox only has g++ 8.3 (no C++20), so a full compile test wasn't possible, and my final structural check ran against a stale file snapshot after a sandbox filesystem reset — its "missing symbols" output is unreliable. Treat this as **compile-unverified**: build with `g++-12`/`clang++-16`, `-std=c++20`, your real `pqc_crypto.hpp`, and OpenSSL ≥ 3.2 before trusting it.
 
