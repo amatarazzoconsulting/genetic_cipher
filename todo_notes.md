@@ -48,7 +48,8 @@ The granularity is therefore very small. Knowing the spread of the object's bits
 
 These architectural principles are also communication-oriented. Some information, once consumed, is known to have been transmitted successfully; it is not used again, or it is kept only in a temporary cache. The hidden principles of format are increased for many types of negotiated designs, because the process itself is protocol-natured. Providing a generalized API can be described as a pipe construct in the Linux model. To represent this in genetic_cipher, there would be two object interfaces: requestor and provider.
 
-### Encryption First in design
+### Distributed Computing and the Encryption Library as a Service Boundary
+
 Distributed Computing and the Encryption Library as a Service Boundary
 The distributed-computing aspect provides cluster-computing network capabilities. Therefore, the dependency on encryption between systems — requestor and provider — must be managed first-order. This means that database access, or API calling over a network, can be part of functional software design as a service of the encryption library.
 
