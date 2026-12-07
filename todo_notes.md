@@ -1,142 +1,187 @@
 # Personal Notes
 
+# Architecture Notes — Organized
 
-tailoring of the object encryption unit container_t  as a directory entity show be provided for both memory abd files using a like interface, however poly morphic
-  only some of the internal API will be affected, and not the exposed file api. perhaps reevaluate for payloads that are hugh and taylored for 
-  processing in multiple contexts. For some provisions where a type of network computer is deticated for this type of processing will deliver it
-  to known locations of internal LAN, computer ten feet away. This provides that older hardware can be used with extreme encryption. The machines internal
-  make one deticated for tasks and encumbered by specific form factor build provides a mechanism for saving cash by using existing hardware networked
-  through private means.
+---
 
-  the memory insert api is basic. it uses a node list of internalized parts.working with these parts naturally in specific realms can bring new functionality and also sophisticated 
-  back end processing that will provide flexible options in package bulding using multiple threads. The packsm an object defined in multiple layers,
-  by the developer implenting the packing process it will be a known format. so that ability for comforn to types of serialization and also typeid holding 
-  is a type of signature when usually instaniated by a developer as a format. The bring both formatm, layered object system, select 
-  intriduction of api and architre points for usage will be effective using the work below. 
-  
-      api needs a stream input for brevity in source implementation when writing structured data type type, thus a serialization. 
-      optionally obsecure textual data using a compressor such as mean xor or nibble
-      by identifyinfy type as a process, the mechanics of format recognition for payload is dedced through implementation.
-        therfore signifying a symbol token input, or automatically capturing through type identification, and grouping data
-        internally as a unit for the complete memory object. 
-      The encrytion process at this point can be tailored as a backround thread and also multithreaded opering independtly to the api invokator
-        the stream system must provide a flat storage and tollerace. the mechanics of this are in the file system, yet the memory
-        processing as this form, or even memory to memory should be a pipeline and template configuration option.
+## 1. Container as a Directory Entity
 
-      The filesystem and others if completely a template, will produce more concise class binry definitions for the instaniation.
-        this is a good feature, and solid building of each member function as a templated polymorphic and also varidic in many cases,
-        provides a future scale while providing smallest binary, can make processing faster on machines with cpu l1 l2 l3 or program jump
-        decisions based upon code. this is a hinting mechanism in compiler technology, and thus the mechanics of the object
-        depend on compilation flags identifying target cpu(s). 
+The `container_t` object encryption unit should be usable as a directory entity, available in both memory and file form through the same interface. Polymorphism should live inside the container; only part of the internal API needs to change, and the exposed file API should remain untouched. This design should be reevaluated for very large payloads that are tailored for processing across multiple contexts.
 
-     a flush or end of package. Therfore both starting and stopping a package can have impactful api and also polymorphicabilities with 
-        internalized signature information allowing the object to intellidenly decide its usage context. streaming, or 
-        induced through api usage. 
+One deployment shape is a dedicated network computer that handles this kind of processing and delivers results to known locations on an internal LAN — a machine ten feet away, for example. This lets older hardware be used with extreme encryption. A machine dedicated to one task, constrained to a specific form factor, saves money by putting existing hardware on a private network.
 
-      the effectiveness of a system when it has multiple types of behavour becomes cumbersome to understand/bug invention through syntax clarity.
-         that is, the aspect of the system running as an method single thread invocation api. to provide a yeilding intelalized 
-         smaller architectuer that allows ease of maintaince amd also extenability can be provided by making the API encrypt
-         and decrypt methods have a signaled callback mechanism. The api is extended to have a wait method and perhaps a status
-         or being in a status loop such as while(cipher.processing() { do_something(): cipher.continue(1000);  //waits in thread sleep for 1000, 
-         gives thread priority if has attributes set for os scheduler.
+The open question is how the unified entity relates to today's `container_t` and `DirectoryManager`, which are separate. The container is already a large class; adding a file dimension will make it larger. Whether the file side should wrap the memory side, or whether a polymorphic internal layer should sit between them, is not yet decided.
 
+---
+
+## 2. The Memory Insert API and Layered Packaging
+
+The memory insert API is basic: it uses a node list of internalized parts. Working with these parts naturally within specific realms can bring new functionality and sophisticated backend processing, which in turn gives flexible options for package building with multiple threads. The system packs an object defined across multiple layers.
+
+Because the developer implements the packing process, the format becomes known. The ability to conform to different serialization schemes, and to hold `typeid` information, acts as a kind of signature when a developer instantiates a format. This layered object system, together with selected API and architecture points for usage, is the direction the rest of the notes build on.
+
+The unresolved point is what "signature" means here — whether it is a format identifier, an integrity claim, or both. A format identifier is cheap; an integrity claim requires keyed material. The notes use the word in both senses, and the design should pick one before the API is fixed.
+
+---
+
+## 3. Stream Input and Serialization
+
+The API needs a stream input so that source code stays brief when writing structured data types; this is serialization. Textual data can optionally be obscured with a compressor such as mean-XOR or a nibble compressor. By identifying the type as a process, the mechanics of format recognition for the payload are deduced through the implementation.
+
+This means a symbol token can be supplied, or the type can be captured automatically through type identification, and the data grouped internally as a unit for the complete memory object. The encryption process at this point can be tailored as a background thread, operating multithreaded and independently of the API invoker.
+
+The stream system must provide flat storage and tolerance. The mechanics of this live in the file system, but memory processing in this form — or even memory-to-memory — should be available as a pipeline and template configuration option. The open question is whether the type identification is `typeid`-based, a registered token table, or a variant of known types; each has different cost at the API boundary.
+
+---
+
+## 4. Template-First Architecture and Binary Economy
+
+If the file system and other components are implemented completely as templates, they will produce more concise class binary definitions for the instantiation. This is a good feature. Building each member function as a templated, polymorphic, and in many cases variadic construct provides future scale while keeping the binary as small as possible.
+
+Smaller binary can make processing faster on machines with L1, L2, and L3 caches, and it improves program-jump decisions based on code. This is a hinting mechanism in compiler technology: the mechanics of the object depend on compilation flags that identify the target CPU or CPUs.
+
+The trade-off is compile time and build complexity. A library this size, fully templated, will compile slowly and produce one binary per target unless a fat-binary dispatch layer is added. The notes do not say which is intended, and the choice affects how the transforms are written.
+
+---
+
+## 5. Package Boundaries, Flush, and Callback API
+
+A flush or end-of-package mechanism is essential. Starting and stopping a package both have a significant impact on the API, and both can carry polymorphic abilities with internalized signature information, allowing the object to decide its own usage context — whether it is streaming or induced through API usage.
+
+When a system has multiple types of behavior, it becomes cumbersome to understand and prone to bug invention through syntax clarity. The single-thread invocation API can be improved by giving the `encrypt` and `decrypt` methods a signaled callback mechanism.
+
+The API is extended with a wait method and a status loop, for example `while (cipher.processing()) { do_something(); cipher.continue(1000); }`, which waits in a thread sleep for 1000 milliseconds and yields thread priority if OS scheduler attributes are set. The open question is whether `continue` only yields or also advances the pipeline, and whether the cipher owns a thread or the caller does.
+
+---
+
+## 6. Container Performance, Nodes, and Memory Layout
+
+The `container_t` needs an inspection for performance. In many tasks, referencing through permutation and bitwise operations into direct storage is faster. Yet the architecture of nodes and a linked list allows multithreaded insertion into a container.
+
+Working with nodes and multithreading can be system-behavior oriented, where a processing request is made dynamically. Memory can be used more effectively through leaf folding and through a packed union struct as a 64-bit storage unit.
+
+A confirmed defect in the current header is that the bulk access window uses an atomic flag but a plain `std::vector`, so two threads entering the window concurrently race on the vector. The notes' own correction — `thread_local` storage, or a lock covering the whole window — is the right direction. Leaf folding and packed-union storage are separate optimizations that change the node layout and need their own analysis.
+
+---
+
+## 7. Multiple Containers and Asynchronous Encryption
+
+The encryption API should accept multiple containers through a polymorphic `encrypt` method that is asynchronous, with `decrypt` mirroring it. This is the natural extension of the background-thread and callback ideas in sections 3 and 5.
+
+The API must also increase its adaptation to the running platform's capabilities across several program implementation environments. These include single-threaded solid-core execution; multithreaded execution with wait-state processing; and very large data input for both memory and file-system chunks, which should be tested.
+
+The unresolved design point is how the async API composes with the callback API. A polymorphic async `encrypt` taking several containers needs a job handle, and the callback needs a status object. Whether these are the same object is not yet settled.
+
+---
+
+## 8. File Batching, Symlinking, and Farming
+
+After there are multiple files, the end concatenation can be fast on file-system APIs that support the functionality. Files that are batched and symlinked together is optimum.
+
+Other processing restrictions can negotiate a farming environment, with payload files chunked for the model of processing capabilities — dual computers through a null-modem cable network, for example.
+
+The environment can be configured for usage processing traits, and a fuzzy layer on top for CPU throttling, with tests for memory. The open question is whether the null-modem link is for control-plane traffic only or also for payload, since its bandwidth is far below that of the other environments the notes describe.
+
+---
+
+## 9. Polymorphic Parameter Settings
+
+A polymorphic parameter-setting data object should be created for use both as a global default and, optionally, per transform operation. The intent is to let the same cipher be configured once for a deployment and then adjusted at individual transform call sites.
+
+This object should also tailor the PRNG for plugin usage, and tailor the implementation for different security cipher requirements: password, electronic password, mini-byte program, or pipelines for adaptors and signal callbacks.
+
+The design tension is that per-transform overrides require a lookup at call time, which works against the compile-time unrolling described in section 4. Whether the parameter object is a variant, a type-erased settings struct, or a layered map determines how much of the override mechanism survives compilation.
+
+---
+
+## 10. Nested Cipher Pipelines
+
+The system should provide mechanics for multiple cipher pipelines to be described, while others stay out of the tree — either above in the pipeline, where states are saved and processing occurs, or below, where they are not within the randomization of the cipher selection list `cipher_pipeline_list`.
+
+This essentially makes the system provide a constantly changing, or signal-based changing, occurrence of an individual nested cipher pipeline.
+
+This is possible with the correct architecture and syntax instantiation using the C++20 standard reference guide. The unresolved question is whether "above" and "below" are lexical (template nesting) or dynamic (runtime stack), because the static form can be expressed with concepts and variadic templates while the signal-based form needs a runtime component.
+
+---
+
+## 11. Transforms, Mixers, and Front API Naming
+
+The front API should be analyzed for naming ease, with a tailored information-architecture grouping. A form should be created where transforms and mixers can be added easily through syntax, either as registered entities or through adaptor extension.
+
+Mixers relocate bits from other sources in the container. They can be tailored for multiple methods of work and integrated storage. Mixers that lock multiple units — `u64`, `b128` — can work, and an adaptive approach can be tailored into the container API as a stride of data.
+
+The naming of an into-container or factory-list vector should provide visitor-based iterator process maps, so the implementer can use the factory list easily. This stabilizes the effectiveness of individual-bit or low-bit mixing for further refinement. The open question is whether registration (runtime lookup) or adaptor extension (compile-time) is primary, because they have different costs.
+
+---
+
+## 12. Stealth Signatures and Steganographic Storage
+
+The stealth signature and the steganographic purpose of storing data as a reversible operation is a process where integrity and work count depend on the payload size. Typically the stealth data is assumed to be smaller, and it can be added directly to the bits through bitwise AND, mask, and restore.
+
+This information should be gathered silently by the cipher first. The system should have a stealth cipher stack tailored per encryption, per container, and for file-image-only access to the stealth-ending payload of a complete composite encryption object package.
+
+The unresolved distinction is between "reversible storage" and "signature." A reversible storage scheme hides data and restores it; a signature makes an integrity claim. The notes use the same word for both, and the package-level design should separate them, because file-image-only access implies a separate access path from the normal container API.
+
+---
+
+## 13. Object Packaging and Parallel Compression
+
+With the system designed for object packaging, management of these as package traits and encrypted-data-object numerical grouping — compressed by a mean lag bit reducer — can reduce the final data as a package chunk. Stealth-based headers for the object type system prove the utility of parallel processing here.
+
+A very impactful feature is recurrence code recursion dependency: internal routines should also use the encryption library's functional operators. This means forward-referencing functions, structs, templated objects, classes, methods, and data. Multiple code lines change, and the architecture is readmitted.
+
+The recursion idea is elegant but dangerous. A cipher that encrypts its own state must not depend on that state for its own correctness, or the system becomes self-referential in a way that is hard to test and harder to reason about. The mean lag bit reducer is named but not specified; it is not yet clear whether it is a compressor, a diffuser, or both.
+
+---
+
+## 14. PRNG Conglomerations
+
+PRNGs should be created as conglomerations, tailored through types of period noise in a base driver that affects the outcomes for variant speed-up, such as `star128`, or providing specialized processing for low-end boolean configurations. Usually the number of objects is significant, which creates a good distribution of small types of answers.
+
+These adaptors are runtime polymorphic through metric information. The HHM is likened, but here the mechanisms are simplified for a simplified behavior.
+
+The security argument for a conglomeration is that a single PRNG is a single point of failure. Combining a CSPRNG, hardware entropy, and a fast mixer non-linearly ensures that breaking the fast generator alone does not make the pipeline predictable. The tension with this library is replay: the decrypt side must reproduce the same parameter sequence, so a non-deterministic conglomeration breaks decryption. A deterministic conglomeration — CSPRNG seeded from the key, fast mixer seeded from the CSPRNG output — preserves replay while adding a layer to break.
+
+---
+
+## 15. Grid-Based Object Processing and Motion
+
+The use of a 2D grid can be manifested by giving each object within a hypothetical area of importance an algorithm of stacking, visibility, and adjacency. Objects represented as rectangles, ovals, or polygons can be placed on the grid with attributes such as visibility, z-order, xyz distance, and material attributes that are not related to visualization but to processing order, importance, or object settings.
+
+The system can relocate objects using time-locked intervals, which requires a known rate of error in timing for adaptive change and complicates network in/out. Basing time in the domain of processing is more reliably simulated through the pure math unfolding of time rate, distance, and data that affect timing jitter: it is heavy and therefore moves slower, which becomes a weight for input. Casting a ray through a point can collect multiple objects, and multiple rays provide multiple objects.
+
+Fanning is usually perceived as relative, but here it is described geometrically, which changes the weight, so each adjacency can be correlated to a distance. This is expanded in HMM to classify a search, but the data structures and decimal numbers are named completely differently. The use of this system is to provide a generalized implementation as a template class.
+
+---
+
+## 16. Mixer Input Control and Physics Simulation
+
+As a class object, the mixer will use all of this input, controlled by the template class through a PRNG permutation set or seed series. This enables a series of transforms to be weighted according to a structured order; multiple together decide frequency of use, distribution, and settings. This allows process coordination of multiple relatives to be oriented for both depth and priority.
+
+The workings of motion can increase obscurity by leveraging the PRNG and stealth storage for state input. A miniature physics simulation can be controlled by PRNG parameter input — friction, mass, and weight — giving simulated objects that bounce or pass through at an angle, on a radian trajectory.
+
+Tying this to payload data of the cipher stream running a 4K electronic hash window can tailor some aspects of usage for communications and point-to-point channels. However, for the encrypted package to be stored, the hash cannot be recalculated backwards. As a stealth unlocking attribute for a transform round, it acts as a signature, but rounded to a smaller one when in stealth, such as 128 bits spread across the entire package.
+
+---
+
+## 17. Stealth Search and Time-Directional State
+
+The rounded signature does provide for a small chance of decipher searching, and it is useful to have as an option. In this form, data state time can move forward (encryption) or backwards (decryption).
+
+This is the point in the notes where the H. G. Wells joke appears: having to travel back in time to the computer terminal where the USB key was left lying, with the wrong USB version for that year, and the grandfather paradox of a USB key drive whose data is partly chaotic.
+
+The serious content behind the joke is that forward-only and backward-only state transformations are different cryptographic operations, and a system that supports both needs to record which direction was used. The stealth signature, if it is to be checked, must be checkable in the direction it was written.
+
+---
+
+## 18. Documentation
+
+All documentation must be updated to reflect these architectural refinements and the concepts above. The documentation should clearly outline the polymorphic nature of `container_t`, the callback and wait mechanisms, and the configuration options for multithreaded and distributed processing environments.
+
+Detailed examples must be provided for implementing custom transforms, mixers, and stealth cipher stacks, so developers can extend the system using C++20. The documentation should explicitly cover the performance implications of leaf folding and packed-union structs, the configuration of PRNG conglomerations, and grid-based object processing.
+
+Ensuring that all syntax, parameter settings, and recursion dependencies are thoroughly documented will guarantee ease of maintenance, extensibility, and correct implementation across all target environments. The most useful addition is a clear line between what is in the header today and what is a design target, so the notes serve as a specification rather than a wish list.         
         
-  container_t needs an inspection for performance. at many tasks, referncing through permutation and bitwise into direct storage can be faster.
-     yet the archture of nodes and a linked list allows multithread insertion into a container.
-
-     working with nodes and multithreading can be system behavior oriented where a processing request is made
-
-     using memory more effectively such as leaf folding and also the deprived union struct as a 64bit storage unit
-
-     
-
-  the aspect of the encryption api accepting multiple containers through a polymorphic, encrypt method that is async, decrypt also
-
-  increse the aspects of the of the running platform capabilities for severl program implementation environments ther are many
-      single threaded, solid core.
-      multi threaded with wait state processing
-      very large data input mechanism for memory and also file system chunks should be tested.
-      after there are multipel files, the end concatination can be fast on file system apis that support the functionality. 
-      the files are batched and symlinked together is optimum. other processing retrictions can negoiate 
-      a farming environment with payload files that are chunked for the model of processing capabilities
-      dual computers through null cabel network, 
-
-     the environment can be configured for usage usage processing traists and also a fuzzy on top for cpu throtelling
-         tests for memory
-     
-  yet it need to be expanded for 
-
-   creating a polymorphic paramter setting data object for use in both global default, and optionally per
-   transform operation as a ... 
-
-   tailoring prrng for plugin usage.
-   tailoring implementation for differnt security cipher requirements of password, electronic password, minibyte program or pipeline for adaptors and signal callback
-
-   providing mechanics for multiple cipher pipelines to be described, while others are out of the tree as either above in pipeline where states are saved or processing
-      occurs, -- or -- below where it is not within the randomization of cipher selection list cipher_pipeline_list.
-      this essentially makes the system to provide a constantly changing or signal based changing occurance of a individual cipher pipeline - nested.
-         ** this is possible with the correct archtecture and syntax instaniation using the standards cpp 20 reference guide
-
-   analyze the front API for naming ease to a tailored provided (information archtecutre grouping analysis -- ) 
-   create a form where the transforms, and mixers can be easuky added through syntax, as registered or ease of adaptor extension
-
-   transforms
-
-
-
-   mixers
-      mixers relocate bits from other sources in the container, can be tailored for multiple methods of work and also integrated storage
-      mixers that lock multiple units u64 b128 can work, yet proving an adaptorive approach can be tailored into contina api as a stride of data.
-      the naming of an into container or factory list vector (provide visitor based iterator ptocess maps for easy usage of factory list by 
-      implenetor). then the effectiveness of individual bit, or low bit mixing is more stablized for refinement. 
-
-  
-
-
-  the workings of the stealth signature and also stenegropic purpose of storing in data as a reversible operation is a process where integrity and work count on the 
-      payload size. typically the stealth data is assumed to be smaller, and the data can be added directly to the bits through bitwise and or mask, restore. this 
-      information shoykd be gathed silently by the cipher first. the system should have a stealth cipher stack that is tailored for per encryption, per container, and also for file       image only access of stealth ending payload of a complete composite enyption object package.
-
-  with the sytem designed for object packageing, providing management of these as package traits and encrypted data object numerical grouping compressder by mean 
-     lagg bit reducer, can reduce final data as a package chunk compress and use stealth based headers for object type system, proving the use of parrell here
-
-  a very impactful feature is reocurrance code recursion dependicy, meaning that internal routines should also used the encryption library functional operators,
-    means forward refernceing functions structs and also templated objeccts,classes, and also methods, data. Multipel code lines change, arhitecutre readmittance
-
-    create prngs that are comglomirations. tailored through types of period noise in base driver that affect the outcomes for the variant speed up like star128 
-      or providing specialized processing for low end booleanin with configuration by implementation. Usually the number of objects is signifigant, to create a 
-      good distribution of small types of answers
-      these types of adaptors re runtime polymorphic through metric information. The HHM is likened, but here the mechanis are simplied for just a simplified behaveior.
-         the use of a grid, 2d, can be mantified by giving each object within an hythetical area of importance, the laborithm of stacking or visibility, adjacentness,
-         can be describe as collections of these objects by matth. objects represented as rectangle, or oval, poly<n> can be placed on the grid with attributed such as 
-         visibility, zorder, xyz distance - material attributes that are not related to visualization but of processing order, importance or object settings. The system 
-         can be controlled to also relocate objects using time locked intervals (this requires a known rate of error in timing for adaptive change, complicates issues for network in out ) but also basing the time in the domain of processing is more simulated through pure math unfolding of time rate, distance and also data that affect the timeingg for object jitter - it is heavy and therefore moves slower is a weight for input. casting a ray through as a point can collect multiple objects. Multiple raysprovide multiple objects.
-         The fanning is usually perceived as relatives, however here we are edscribing it also geometrically whichcnages the weight, therefore each adjacent can be correlated 
-         to have a distance. This is expanded in hmm to also classify a search, but the data structures and decimal numbers are named completely different. The use of 
-         this system is to provide a generalized implemntation as a template class, 
-
-          as a class object the mixer will use this will all of the input to be controlled by the template class through a prng permutation set, or seed series for working.
-          This enables for example for a series of transforms to be weighted according to a structured ored, multiple together will decide frequency of use, distribution,
-          settings for it,. this allows a proess coordination of multiple relatives to be oriented for both depth prioity,
-
-          the workings of motion i believe can increase the obsecurity by levering prng, and also stealth storage for state input.
-          adding physics miniture simulation to be controlled by factors of prng parameter input, etc friction.
-          providing mass and weight to simulated objects that bounce or pass through as angle rad trajectory.
-          tieing this to payload data of the cipher stream running 4k electronic hash window, can tailor some aspects
-          of usage for communications and point to point channels. However for the encrypted package to be stored, the 
-          hash cannot be recalculated backwards. as a stealth unlocking attribute, for a transform round. It is a signature, but rounded to a 
-          smaller one when in stealth such as 128 bits spread acress entire package. it does provide for the small chance of decipher searching. 
-          It is useful to have as an option. In this form, data state time can be moving forward (encryption) or backwards (decryption) . hg wells joke here, 
-          had to travel back in time to the computer terminal i left the usb key pass lying on. wrong version in that year, use usb c - the usb key drive 
-          grandfather paradox, where data is partly chaotic.
-          
-
-         
-         yet most likely tie
-
-  
-  update all documentation
-
 
   ## Part 1: Architectural Refinements and Container Optimization
 
