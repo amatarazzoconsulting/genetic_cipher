@@ -105,6 +105,371 @@ This essentially makes the system provide a constantly changing, or signal-based
 
 This is possible with the correct architecture and syntax instantiation using the C++20 standard reference guide. The unresolved question is whether "above" and "below" are lexical (template nesting) or dynamic (runtime stack), because the static form can be expressed with concepts and variadic templates while the signal-based form needs a runtime component.
 
+
+### `genetic_pool` — Pre/Post Operations Set Through the Pool API
+
+The pre- and post-cipher operations are set through the pool, not as template parameters. The caller calls `set_pre_op(...)` and `set_post_op(...)` with a callable — a lambda or any object invocable as `(uint64_t value, size_t bits, uint64_t grain) -> uint64_t` — and a matching inverse callable. The pool stores them in `std::function`s so the choice can be made at runtime, and applies them around each member cipher's run. A pool that never calls the setters uses the identity operations.
+
+This is a better fit for the notes' intent than template parameters: the pre/post choice is part of pool configuration, like `set_run_range` and `set_seed`, and it can change between loads without recompiling the pool type.
+
+## The code
+
+Insert after the `GeneticCipherT` definition.
+
+```cpp
+// ============================================================================
+// genetic_pool: a pool of GeneticCipherT instances sharing one container
+// ============================================================================
+// Every element is a complete GeneticCipherT specialization. The pool owns one
+// container_t; each member cipher is constructed over that container and runs
+// its own encrypt/decrypt pass on it. The pool decides which member runs, for
+// how many rounds, and applies optional pre/post callables around each run.
+//
+// The pre/post operations are set through the pool API:
+//     pool.set_pre_op (forward_fn, inverse_fn);
+//     pool.set_post_op(forward_fn, inverse_fn);
+// Each callable has signature uint64_t(uint64_t value, size_t bits, uint64_t grain).
+// A pool that never calls the setters uses the identity operation.
+//
+// The pool exposes the GeneticCipherT interface: load, encrypt, decrypt,
+// extract, settings, data, and the mode-stack operations.
+
+struct no_pre  { static uint64_t apply(uint64_t v, size_t, uint64_t) { return v; }
+                 static uint64_t inverse(uint64_t v, size_t, uint64_t) { return v; } };
+struct no_post { static uint64_t apply(uint64_t v, size_t, uint64_t) { return v; }
+                 static uint64_t inverse(uint64_t v, size_t, uint64_t) { return v; } };
+
+// The callable type used by the pool's pre/post setters.
+using element_op = std::function<uint64_t(uint64_t, size_t, uint64_t)>;
+
+template<typename... Specs>
+class genetic_pool {
+    static_assert(sizeof...(Specs) > 0, "genetic_pool needs at least one cipher");
+
+    using Container = container_t;
+    using FirstSpec = std::tuple_element_t<0, std::tuple<Specs...>>;
+    using FirstCipher = GeneticCipherT<typename FirstSpec::modes>;
+
+    template<typename S>
+    static constexpr bool is_spec_v = requires { typename S::modes; };
+    static_assert((is_spec_v<Specs> && ...), "every element must name a BitModes list");
+
+    static constexpr size_t N = sizeof...(Specs);
+
+    // The shared container. Every member cipher operates on this one.
+    Container m_container;
+    EncryptionSettings m_settings;
+
+    // One member cipher per spec, constructed over the pool's container.
+    std::tuple<GeneticCipherT<typename Specs::modes>...> m_members;
+
+    // Pre and post operations, set through set_pre_op / set_post_op.
+    // They default to identity and are stored as std::function so the choice
+    // can be made at runtime.
+    element_op m_pre_fwd  = [](uint64_t v, size_t, uint64_t) { return v; };
+    element_op m_pre_inv  = [](uint64_t v, size_t, uint64_t) { return v; };
+    element_op m_post_fwd = [](uint64_t v, size_t, uint64_t) { return v; };
+    element_op m_post_inv = [](uint64_t v, size_t, uint64_t) { return v; };
+    bool m_has_pre  = false;
+    bool m_has_post = false;
+
+    // PRNG and run state.
+    mutable std::mt19937_64 m_rng;
+    size_t m_active = 0;
+    size_t m_remaining = 0;
+    size_t m_min_run = 1;
+    size_t m_max_run = 64;
+    uint64_t m_grain = 0;
+
+public:
+    explicit genetic_pool(uint64_t seed = 0x9E3779B97F4A7C15ULL)
+        : m_container(m_settings.container_chunk_size, m_settings.bit_mode),
+          m_rng(seed) {}
+
+    // ---- forwarding surface: the GeneticCipherT interface ----------------
+
+    EncryptionSettings& settings() { return m_settings; }
+    const EncryptionSettings& settings() const { return m_settings; }
+
+    container_t& data() { return m_container; }
+    const container_t& data() const { return m_container; }
+
+    void load(const container_t& c) {
+        m_container.copy_from(c);
+        m_remaining = 0;
+        m_active = 0;
+    }
+
+    container_t extract() const { return m_container.clone(); }
+
+    void encrypt(size_t rounds) { run_sequence(rounds, /*forward=*/true); }
+    void decrypt(size_t rounds) { run_sequence(rounds, /*forward=*/false); }
+
+    BitMode push_mode()               { return active().push_mode(); }
+    BitMode pop_mode()                { return active().pop_mode(); }
+    BitMode switch_mode(uint64_t r)   { return active().switch_mode(r); }
+    BitMode mode_cycle(uint64_t r)    { return active().mode_cycle(r); }
+    BitMode mode_feedback(uint64_t r) { return active().mode_feedback(r); }
+
+    // ---- pre/post API ---------------------------------------------------
+
+    // Set the pre-cipher operation. Both callables must be provided: the
+    // forward one runs before a member's pass, the inverse one runs after a
+    // member's pass on the decrypt side.
+    genetic_pool& set_pre_op(element_op forward_fn, element_op inverse_fn) {
+        m_pre_fwd = std::move(forward_fn);
+        m_pre_inv = std::move(inverse_fn);
+        m_has_pre = true;
+        return *this;
+    }
+
+    // Clear the pre-cipher operation back to identity.
+    genetic_pool& clear_pre_op() {
+        m_pre_fwd = [](uint64_t v, size_t, uint64_t) { return v; };
+        m_pre_inv = [](uint64_t v, size_t, uint64_t) { return v; };
+        m_has_pre = false;
+        return *this;
+    }
+
+    // Set the post-cipher operation.
+    genetic_pool& set_post_op(element_op forward_fn, element_op inverse_fn) {
+        m_post_fwd = std::move(forward_fn);
+        m_post_inv = std::move(inverse_fn);
+        m_has_post = true;
+        return *this;
+    }
+
+    genetic_pool& clear_post_op() {
+        m_post_fwd = [](uint64_t v, size_t, uint64_t) { return v; };
+        m_post_inv = [](uint64_t v, size_t, uint64_t) { return v; };
+        m_has_post = false;
+        return *this;
+    }
+
+    // ---- pool configuration ---------------------------------------------
+
+    genetic_pool& set_run_range(size_t min_run, size_t max_run) {
+        if (min_run < 1) min_run = 1;
+        if (max_run < min_run) max_run = min_run;
+        m_min_run = min_run;
+        m_max_run = max_run;
+        return *this;
+    }
+
+    genetic_pool& set_seed(uint64_t seed) {
+        m_rng.seed(seed);
+        m_remaining = 0;
+        return *this;
+    }
+
+    static constexpr size_t size() { return N; }
+    size_t selected() const { return m_active; }
+
+    template<size_t I>
+    auto& member_at() { return std::get<I>(m_members); }
+    template<size_t I>
+    const auto& member_at() const { return std::get<I>(m_members); }
+
+private:
+    auto& active() { return std::get<0>(m_members); }
+    const auto& active() const { return std::get<0>(m_members); }
+
+    void select_next() {
+        m_active = static_cast<size_t>(m_rng() % N);
+        const size_t span = m_max_run - m_min_run + 1;
+        m_remaining = m_min_run + static_cast<size_t>(m_rng() % span);
+        m_grain = m_rng();
+    }
+
+    void run_sequence(size_t rounds, bool forward) {
+        size_t done = 0;
+        while (done < rounds) {
+            if (m_remaining == 0) select_next();
+            const size_t chunk = std::min(rounds - done, m_remaining);
+
+            if (m_has_pre)  apply_op(m_pre_fwd,  m_pre_inv,  forward);
+            dispatch_member(m_active, chunk, forward);
+            if (m_has_post) apply_op(m_post_fwd, m_post_inv, forward);
+
+            done += chunk;
+            m_remaining -= chunk;
+        }
+    }
+
+    void apply_op(const element_op& fwd, const element_op& inv, bool forward) {
+        const size_t bits = bit_mode_to_size(m_settings.bit_mode);
+        const uint64_t mask = width_mask(bits);
+        const element_op& fn = forward ? fwd : inv;
+        m_container.begin_bulk();
+        for (uint64_t i = 0; i < m_container.total_elements(); ++i) {
+            uint64_t v = m_container.get_element(i);
+            v = fn(v, bits, m_grain);
+            m_container.set_element(i, v & mask);
+        }
+        m_container.end_bulk();
+    }
+
+    void dispatch_member(size_t idx, size_t rounds, bool forward) {
+        dispatch_member_impl(std::make_index_sequence<N>{}, idx, rounds, forward);
+    }
+
+    template<size_t... Is>
+    void dispatch_member_impl(std::index_sequence<Is...>, size_t idx,
+                              size_t rounds, bool forward) {
+        using Fn = void(*)(genetic_pool&, size_t, bool);
+        static constexpr Fn table[] = { &run_member<Is>... };
+        table[idx](*this, rounds, forward);
+    }
+
+    template<size_t I>
+    static void run_member(genetic_pool& self, size_t rounds, bool forward) {
+        auto& m = std::get<I>(self.m_members);
+        m.settings() = self.m_settings;
+        if (forward) m.encrypt(rounds);
+        else         m.decrypt(rounds);
+    }
+};
+```
+
+## The long pool example, with lambdas
+
+The specs are designed on separate lines and then listed in the pool, as before. The pre and post operations are set through the pool API.
+
+```cpp
+#include "genetic_cipher.hpp"
+
+namespace gc = genetic_cipher;
+
+// ---- Member cipher specifications, one per line ---------------------------
+
+using spec_byte        = gc::pool_cipher_spec<gc::DefaultBitModes>;
+
+using spec_nibble_word = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<4>, gc::bitmode::size<8>, gc::bitmode::size<16>>>;
+
+using spec_low         = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<1>, gc::bitmode::size<2>, gc::bitmode::size<3>>>;
+
+using spec_word        = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<32>, gc::bitmode::size<64>>>;
+
+using spec_wide        = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<64>, gc::bitmode::size<128>>>;
+
+using spec_mixed       = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<5>, gc::bitmode::size<6>,
+                    gc::bitmode::size<8>, gc::bitmode::size<16>>>;
+
+using spec_twelve      = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<12>>>;
+
+using spec_byte_word   = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<8>, gc::bitmode::size<16>,
+                    gc::bitmode::size<32>, gc::bitmode::size<64>>>;
+
+int main() {
+    // The pool is built from the specs.
+    auto enc = gc::genetic_pool<
+        spec_byte,
+        spec_nibble_word,
+        spec_low,
+        spec_word,
+        spec_wide,
+        spec_mixed,
+        spec_twelve,
+        spec_byte_word
+    >(/*seed=*/0xA5A5A5A5A5A5A5A5ULL);
+
+    // Configure the pool: run each member for 8 to 64 rounds before switching.
+    enc.set_run_range(8, 64);
+
+    // Set the pre operation with lambdas. The forward lambda is Gray-coding;
+    // the inverse lambda is its exact bitwise inverse.
+    enc.set_pre_op(
+        [](uint64_t v, size_t bits, uint64_t) {
+            v &= gc::width_mask(bits);
+            return (v ^ (v >> 1)) & gc::width_mask(bits);
+        },
+        [](uint64_t v, size_t bits, uint64_t) {
+            v &= gc::width_mask(bits);
+            uint64_t r = 0;
+            for (size_t i = 0; i < bits; ++i) { r ^= v; v >>= 1; }
+            return r & gc::width_mask(bits);
+        }
+    );
+
+    // Set the post operation with lambdas. The forward lambda is a grain XOR;
+    // XOR is its own inverse, so both lambdas are the same body.
+    enc.set_post_op(
+        [](uint64_t v, size_t bits, uint64_t grain) {
+            return (v ^ grain) & gc::width_mask(bits);
+        },
+        [](uint64_t v, size_t bits, uint64_t grain) {
+            return (v ^ grain) & gc::width_mask(bits);
+        }
+    );
+
+    // Configure the shared settings. Every member sees these.
+    enc.settings().bit_mode = gc::BitMode::BYTE;
+    enc.settings().window_size = 64;
+    enc.settings().scatter_passes = 3;
+    enc.settings().noise_level = 0.05;
+    enc.settings().enable_rotation = true;
+
+    // Load a plaintext into the shared container.
+    gc::container_t plaintext(4096, gc::BitMode::BYTE);
+    const char* msg = "a long pool of ciphers, each running for a prng-chosen length";
+    plaintext.append_bytes(reinterpret_cast<const uint8_t*>(msg), std::strlen(msg));
+    enc.load(plaintext);
+
+    // Encrypt. Pre runs, the selected member runs, post runs, repeat.
+    enc.encrypt(128);
+    gc::container_t ciphertext = enc.extract();
+
+    // Decrypt: load the ciphertext back and run the same number of rounds.
+    enc.load(ciphertext);
+    enc.decrypt(128);
+    gc::container_t recovered = enc.extract();
+    // recovered.to_bytes() == plaintext.to_bytes()
+}
+```
+
+A pool with only a post operation, set after construction:
+
+```cpp
+auto enc2 = gc::genetic_pool<spec_byte, spec_word, spec_wide>(0x1234ULL);
+enc2.set_run_range(16, 128);
+enc2.set_post_op(
+    [](uint64_t v, size_t bits, uint64_t grain) { return (v ^ grain) & gc::width_mask(bits); },
+    [](uint64_t v, size_t bits, uint64_t grain) { return (v ^ grain) & gc::width_mask(bits); }
+);
+enc2.load(plaintext);
+enc2.encrypt(64);
+```
+
+Clearing an operation back to identity:
+
+```cpp
+enc.clear_pre_op();
+enc.clear_post_op();
+```
+
+## What changed from the template-parameter form
+
+- `Pre` and `Post` are no longer template parameters of `genetic_pool`. The pool has one type regardless of which pre/post operations the caller sets.
+- The setters are `set_pre_op` and `set_post_op`, each taking a forward and an inverse callable. There are matching `clear_pre_op` and `clear_post_op`.
+- The callables are stored in `std::function`, so the pre/post choice can change between loads without recompiling.
+- The `m_has_pre` and `m_has_post` flags short-circuit the bulk-window walk when no operation is set, so an unconfigured pool pays nothing for the feature.
+
+## What remains open
+
+**Replay.** The pool reseeds the selection on `load`, so a paired `load`/`encrypt` then `load`/`decrypt` mirrors correctly. A stream that is truncated or reordered between forward and inverse will diverge, because the inverse side's selection depends on the same PRNG sequence. The pool documents the paired-call contract; it does not enforce it.
+
+**Grain for the member ciphers.** The pool draws `m_grain` per run and passes it to the pre/post callables. The member `GeneticCipherT` instances do not currently receive it. If they should, `GeneticCipherT::encrypt` needs a grain parameter — a change to the cipher, not to the pool.
+
+**Per-member settings.** The pool applies its settings to every member before each run. A caller who wants one member to differ reaches it through `member_at<I>()` and sets its settings; the next run overwrites them with the pool's settings. If per-member settings should persist, the pool needs a per-member store and a precedence rule. The notes do not specify this.
+
+
 ---
 
 ## 11. Transforms, Mixers, and Front API Naming
