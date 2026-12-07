@@ -34,6 +34,8 @@ Pleiades: 29.8681961251, 31.2149708867
 Alternative: 29.868444, 31.215222
 
 Note: The Pleiades coordinate for the Pyramid of Teti (29.875457, 31.221988) should be discarded for this purpose. Teti's pyramid is a separate structure roughly 800 m north of Unas's pyramid.
+
+
 ---
 
 ## 1. Container as a Directory Entity
