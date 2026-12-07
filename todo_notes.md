@@ -119,7 +119,17 @@ tailoring of the object encryption unit container_t  as a directory entity show 
           This enables for example for a series of transforms to be weighted according to a structured ored, multiple together will decide frequency of use, distribution,
           settings for it,. this allows a proess coordination of multiple relatives to be oriented for both depth prioity,
 
-          the workings of motion i believe can increase the obsecurity by levering prng, and also stealth storage.
+          the workings of motion i believe can increase the obsecurity by levering prng, and also stealth storage for state input.
+          adding physics miniture simulation to be controlled by factors of prng parameter input, etc friction.
+          providing mass and weight to simulated objects that bounce or pass through as angle rad trajectory.
+          tieing this to payload data of the cipher stream running 4k electronic hash window, can tailor some aspects
+          of usage for communications and point to point channels. However for the encrypted package to be stored, the 
+          hash cannot be recalculated backwards. as a stealth unlocking attribute, for a transform round. It is a signature, but rounded to a 
+          smaller one when in stealth such as 128 bits spread acress entire package. it does provide for the small chance of decipher searching. 
+          It is useful to have as an option. In this form, data state time can be moving forward (encryption) or backwards (decryption) . hg wells joke here, 
+          had to travel back in time to the computer terminal i left the usb key pass lying on. wrong version in that year, use usb c - the usb key drive 
+          grandfather paradox, where data is partly chaotic.
+          
 
          
          yet most likely tie
