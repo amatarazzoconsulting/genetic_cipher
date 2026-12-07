@@ -36,7 +36,6 @@ The eighteen sections that follow are a working discussion, not a finished speci
 **Anthony AI Robot:** It says: "Unlock the power of next-generation encryption! Click here to learn more." I have filed it under 'insufficient.'
 
 **Kirk:** File it under 'honest.' That's what the notes are too. Ambitious, unfinished, and honest about which is which.
----
 
 
 ## 1. Container as a Directory Entity
