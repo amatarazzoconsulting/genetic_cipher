@@ -68,3 +68,11 @@ tailoring of the object encryption unit container_t  as a directory entity show 
 
    creating a polymorphic paramter setting data object for use in both global default, and optionally per
    transform operation as a ... 
+
+   tailoring prrng for plugin usage.
+   tailoring implementation for differnt security cipher requirements of password, electronic password, minibyte program or pipeline for adaptors and signal callback
+
+   providing mechanics for multiple cipher pipelines to be described, while others are out of the tree as either above in pipeline where states are saved or processing
+      occurs, -- or -- below where it is not within the randomization of cipher selection list cipher_pipeline_list.
+      this essentially makes the system to provide a constantly changing or signal based changing occurance of a individual cipher pipeline - nested.
+         ** this is possible with the correct archtecture and syntax instaniation th
