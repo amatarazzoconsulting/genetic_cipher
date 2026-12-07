@@ -1,0 +1,47 @@
+# Personal Notes
+
+
+tailoring of the object nme as a directory entity show be provided for both memory abd files using a like interface, however poly morphic
+  only some of the internal API will be affected, and not the exposed file api. perhaps reevaluate for payloads that are hugh and taylored for 
+  processing in multiple contexts. For some provisions where a type of network computer is deticated for this type of processing will deliver it
+  to known locations of internal LAN, computer ten feet away. This provides that older hardware can be used with extreme encryption. The machines internal
+  make one deticated for tasks and encumbered by specific form factor build provides a mechanism for saving cash by using existing hardware networked
+  through private means.
+
+  the memory insert api is basic. it uses a node list of internalized parts.working with these parts naturally in specific realms can bring new functionality and also sophisticated 
+  back end processing that will provide flexible options in package bulding using multiple threads. The packsm an object defined in multiple layers,
+  by the developer implenting the packing process it will be a known format. so that ability for comforn to types of serialization and also typeid holding 
+  is a type of signature when usually instaniated by a developer as a format. The bring both formatm, layered object system, select 
+  intriduction of api and architre points for usage will be effective using the work below. 
+  
+      api needs a stream input for brevity in source implementation when writing structured data type type, thus a serialization. 
+      optionally obsecure textual data using a compressor such as mean xor or nibble
+      by identifyinfy type as a process, the mechanics of format recognition for payload is dedced through implementation.
+        therfore signifying a symbol token input, or automatically capturing through type identification, and grouping data
+        internally as a unit for the complete memory object. 
+      The encrytion process at this point can be tailored as a backround thread and also multithreaded opering independtly to the api invokator
+        the stream system must provide a flat storage and tollerace. the mechanics of this are in the file system, yet the memory
+        processing as this form, or even memory to memory should be a pipeline and template configuration option.
+
+      The filesystem and others if completely a template, will produce more concise class binry definitions for the instaniation.
+        this is a good feature, and solid building of each member function as a templated polymorphic and also varidic in many cases,
+        provides a future scale while providing smallest binary, can make processing faster on machines with cpu l1 l2 l3 or program jump
+        decisions based upon code. this is a hinting mechanism in compiler technology, and thus the mechanics of the object
+        depend on compilation flags identifying target cpu(s). 
+
+     a flush or end of package. Therfore both starting and stopping a package can have impactful api and also polymorphicabilities with 
+        internalized signature information allowing the object to intellidenly decide its usage context. streaming, or 
+        induced through api usage. 
+
+      the effectiveness of a system when it has multiple types of behavour becomes cumbersome to understand/bug invention through syntax clarity.
+         that is, the aspect of the system running as an method single thread invocation api. to provide a yeilding intelalized 
+         smaller architectuer that allows ease of maintaince amd also extenability can be provided by making the API encrypt
+         and decrypt methods have a signaled callback mechanism. The api is extended to have a wait method and perhaps a status
+         or being in a status loop such as while(cipher.processing() { do_something(): cipher.continue(1000);  //waits in thread sleep for 1000, 
+         gives thread priority if has attributes set for os scheduler.
+
+        
+      
+
+        
+  yet it need to be expanded for 
