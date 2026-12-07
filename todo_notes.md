@@ -1,7 +1,7 @@
 # Personal Notes
 ## Architecture Notes — Organized
 
-# Architecture Notes — Introduction
+# Introduction
 
 The eighteen sections that follow are a working discussion, not a finished specification. They collect improvements, half-formed ideas, and new ways of thinking about encryption that have accumulated around the `genetic_cipher` library — a bit-level container and transform engine whose current header is small compared to the scope of what these notes describe. Some sections extend mechanisms that already exist. Some propose structures that do not exist yet. A few are speculative enough that they belong in the same conversation as the time-travel jokes, and the notes say so where that is true. The numbering is not a priority order; it is a reading order, moving from the container outward to the pipeline, the parameters, the packaging, the random-number generators, and finally the physics-simulated routing engine that ties motion to cryptographic choice. Readers looking for what is implemented should treat the version stamp as the boundary and read the "current state" remarks in each section as the honest floor. Readers looking for where the design is going should read the sections as a proposal under discussion, open to disagreement, revision, and replacement.
 
