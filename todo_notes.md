@@ -103,7 +103,17 @@ tailoring of the object encryption unit container_t  as a directory entity show 
   a very impactful feature is reocurrance code recursion dependicy, meaning that internal routines should also used the encryption library functional operators,
     means forward refernceing functions structs and also templated objeccts,classes, and also methods, data. Multipel code lines change, arhitecutre readmittance
 
-    
+    create prngs that are comglomirations. tailored through types of period noise in base driver that affect the outcomes for the variant speed up like star128 
+      or providing specialized processing for low end booleanin with configuration by implementation. Usually the number of objects is signifigant, to create a 
+      good distribution of small types of answers
+      these types of adaptors re runtime polymorphic through metric information. The HHM is likened, but here the mechanis are simplied for just a simplified behaveior.
+         the use of a grid, 2d, can be mantified by giving each object within an hythetical area of importance, the laborithm of stacking or visibility, adjacentness,
+         can be describe as collections of these objects by matth. objects represented as rectangle, or oval, poly<n> can be placed on the grid with attributed such as 
+         visibility, zorder, xyz distance - material attributes that are not related to visualization but of processing order, importance or object settings. The system 
+         can be controlled to also relocate objects using time locked intervals (this requires a known rate of error in timing for adaptive change, complicates issues for network in out ) but also basing the time in the domain of processing is more simulated through pure math unfolding of time rate, distance and also data that affect the timeingg for object jitter - it is heavy and therefore moves slower is a weight for input. 
+
+         
+         yet most likely tie
 
   
   update all documentation
