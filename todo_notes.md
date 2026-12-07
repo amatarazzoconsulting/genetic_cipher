@@ -38,6 +38,14 @@ Note: The Pleiades coordinate for the Pyramid of Teti (29.875457, 31.221988) sho
 
 ---
 
+# On Discussing Using Team Development and Collaborative Services 
+
+The provisions are found discussed below for moving the library in a component statis of OS build. This layer will not be an typical low level one,
+however the work as a binary footprint makes it necessary for it to be had in a service for even network connectivity. THerefore the 
+expresiveness and also length of code makes this form great. The features in systems make it a os component, and tailored for usage on os srvices. 
+services such as repository control, database, drm license management, finance, 
+
+
 ## 1. Container as a Directory Entity
 
 The `container_t` object encryption unit should be usable as a directory entity, available in both memory and file form through the same interface. Polymorphism should live inside the container; only part of the internal API needs to change, and the exposed file API should remain untouched. This design should be reevaluated for very large payloads that are tailored for processing across multiple contexts.
