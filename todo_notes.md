@@ -108,70 +108,84 @@ This is possible with the correct architecture and syntax instantiation using th
 
 ### `genetic_pool` — Pre/Post Operations Set Through the Pool API
 
-The pre- and post-cipher operations are set through the pool, not as template parameters. The caller calls `set_pre_op(...)` and `set_post_op(...)` with a callable — a lambda or any object invocable as `(uint64_t value, size_t bits, uint64_t grain) -> uint64_t` — and a matching inverse callable. The pool stores them in `std::function`s so the choice can be made at runtime, and applies them around each member cipher's run. A pool that never calls the setters uses the identity operations.
+# `genetic_pool` — Member Ciphers with Transform Template Classes
 
-This is a better fit for the notes' intent than template parameters: the pre/post choice is part of pool configuration, like `set_run_range` and `set_seed`, and it can change between loads without recompiling the pool type.
+The member ciphers are now complete `GeneticCipherT` specializations that name their transforms as template classes, the same way the header's `BitModeList` names widths. Each spec carries both the `BitModeList` and the transform sequence. The pool owns one shared `container_t`; each member cipher is constructed over it and runs its transforms on it. The pre/post operations are still set through `set_pre_op`/`set_post_op` with lambdas.
 
-## The code
+This assumes the header exposes the transforms as template classes — `BitwiseReverse`, `BitwiseGrayCode`, `TransformXorShift`, `ArithmeticAdd`, `Avalanche`, `Scatter`, `Rotate`, `InjectNoise`, `Diffuse`, `PushMode`, `PopMode`, `NoiseChaotic`, `NoiseImpulse` — each a stateless struct with `apply`/`inverse` as in the notes' section 13. If your header's transforms are member functions on `GeneticCipherT` rather than free template classes, the spec type below is the place to adapt; the pool itself does not change.
 
-Insert after the `GeneticCipherT` definition.
+## The spec
+
+A spec names a mode list and a transform pack. The pool turns each spec into a `GeneticCipherT<Modes, Transforms…>`.
+
+```cpp
+// A pool element names a BitModeList and a transform pack.
+// The pool constructs GeneticCipherT<modes, transforms...> from it.
+template<typename BitModes, typename... Transforms>
+struct pool_cipher_spec {
+    using modes = BitModes;
+    using transforms = std::tuple<Transforms...>;
+    static constexpr size_t transform_count = sizeof...(Transforms);
+};
+```
+
+## The pool
 
 ```cpp
 // ============================================================================
 // genetic_pool: a pool of GeneticCipherT instances sharing one container
 // ============================================================================
-// Every element is a complete GeneticCipherT specialization. The pool owns one
-// container_t; each member cipher is constructed over that container and runs
-// its own encrypt/decrypt pass on it. The pool decides which member runs, for
-// how many rounds, and applies optional pre/post callables around each run.
+// Every spec names a BitModeList and a transform pack. The pool constructs one
+// GeneticCipherT<modes, transforms...> per spec, all over the same container.
+// The pool picks a member by PRNG, runs it for a PRNG-chosen number of rounds,
+// applies optional pre/post callables around the run, and repeats.
 //
-// The pre/post operations are set through the pool API:
-//     pool.set_pre_op (forward_fn, inverse_fn);
-//     pool.set_post_op(forward_fn, inverse_fn);
-// Each callable has signature uint64_t(uint64_t value, size_t bits, uint64_t grain).
-// A pool that never calls the setters uses the identity operation.
-//
-// The pool exposes the GeneticCipherT interface: load, encrypt, decrypt,
-// extract, settings, data, and the mode-stack operations.
+// Pre/post operations are set through the pool API with lambdas.
 
 struct no_pre  { static uint64_t apply(uint64_t v, size_t, uint64_t) { return v; }
                  static uint64_t inverse(uint64_t v, size_t, uint64_t) { return v; } };
 struct no_post { static uint64_t apply(uint64_t v, size_t, uint64_t) { return v; }
                  static uint64_t inverse(uint64_t v, size_t, uint64_t) { return v; } };
 
-// The callable type used by the pool's pre/post setters.
 using element_op = std::function<uint64_t(uint64_t, size_t, uint64_t)>;
 
 template<typename... Specs>
 class genetic_pool {
     static_assert(sizeof...(Specs) > 0, "genetic_pool needs at least one cipher");
 
-    using Container = container_t;
-    using FirstSpec = std::tuple_element_t<0, std::tuple<Specs...>>;
-    using FirstCipher = GeneticCipherT<typename FirstSpec::modes>;
-
     template<typename S>
-    static constexpr bool is_spec_v = requires { typename S::modes; };
-    static_assert((is_spec_v<Specs> && ...), "every element must name a BitModes list");
+    static constexpr bool is_spec_v =
+        requires { typename S::modes; typename S::transforms; };
+    static_assert((is_spec_v<Specs> && ...), "every element must be a pool_cipher_spec");
 
     static constexpr size_t N = sizeof...(Specs);
 
-    // The shared container. Every member cipher operates on this one.
+    // Expand a spec into its GeneticCipherT type.
+    template<typename S>
+    using cipher_of = GeneticCipherT<typename S::modes,
+        /* transforms unpacked below */>;
+
+    // Helper: build GeneticCipherT<Modes, Transforms...> from a spec.
+    template<typename S>
+    struct expand;
+    template<typename M, typename... Ts>
+    struct expand<pool_cipher_spec<M, Ts...>> {
+        using type = GeneticCipherT<M, Ts...>;
+    };
+
+    using Container = container_t;
     Container m_container;
     EncryptionSettings m_settings;
 
     // One member cipher per spec, constructed over the pool's container.
-    std::tuple<GeneticCipherT<typename Specs::modes>...> m_members;
+    std::tuple<typename expand<Specs>::type...> m_members;
 
-    // Pre and post operations, set through set_pre_op / set_post_op.
-    // They default to identity and are stored as std::function so the choice
-    // can be made at runtime.
+    // Pre/post operations set through set_pre_op / set_post_op.
     element_op m_pre_fwd  = [](uint64_t v, size_t, uint64_t) { return v; };
     element_op m_pre_inv  = [](uint64_t v, size_t, uint64_t) { return v; };
     element_op m_post_fwd = [](uint64_t v, size_t, uint64_t) { return v; };
     element_op m_post_inv = [](uint64_t v, size_t, uint64_t) { return v; };
-    bool m_has_pre  = false;
-    bool m_has_post = false;
+    bool m_has_pre = false, m_has_post = false;
 
     // PRNG and run state.
     mutable std::mt19937_64 m_rng;
@@ -190,7 +204,6 @@ public:
 
     EncryptionSettings& settings() { return m_settings; }
     const EncryptionSettings& settings() const { return m_settings; }
-
     container_t& data() { return m_container; }
     const container_t& data() const { return m_container; }
 
@@ -199,7 +212,6 @@ public:
         m_remaining = 0;
         m_active = 0;
     }
-
     container_t extract() const { return m_container.clone(); }
 
     void encrypt(size_t rounds) { run_sequence(rounds, /*forward=*/true); }
@@ -213,35 +225,25 @@ public:
 
     // ---- pre/post API ---------------------------------------------------
 
-    // Set the pre-cipher operation. Both callables must be provided: the
-    // forward one runs before a member's pass, the inverse one runs after a
-    // member's pass on the decrypt side.
     genetic_pool& set_pre_op(element_op forward_fn, element_op inverse_fn) {
         m_pre_fwd = std::move(forward_fn);
         m_pre_inv = std::move(inverse_fn);
         m_has_pre = true;
         return *this;
     }
-
-    // Clear the pre-cipher operation back to identity.
     genetic_pool& clear_pre_op() {
-        m_pre_fwd = [](uint64_t v, size_t, uint64_t) { return v; };
-        m_pre_inv = [](uint64_t v, size_t, uint64_t) { return v; };
+        m_pre_fwd = m_pre_inv = [](uint64_t v, size_t, uint64_t) { return v; };
         m_has_pre = false;
         return *this;
     }
-
-    // Set the post-cipher operation.
     genetic_pool& set_post_op(element_op forward_fn, element_op inverse_fn) {
         m_post_fwd = std::move(forward_fn);
         m_post_inv = std::move(inverse_fn);
         m_has_post = true;
         return *this;
     }
-
     genetic_pool& clear_post_op() {
-        m_post_fwd = [](uint64_t v, size_t, uint64_t) { return v; };
-        m_post_inv = [](uint64_t v, size_t, uint64_t) { return v; };
+        m_post_fwd = m_post_inv = [](uint64_t v, size_t, uint64_t) { return v; };
         m_has_post = false;
         return *this;
     }
@@ -255,7 +257,6 @@ public:
         m_max_run = max_run;
         return *this;
     }
-
     genetic_pool& set_seed(uint64_t seed) {
         m_rng.seed(seed);
         m_remaining = 0;
@@ -286,11 +287,9 @@ private:
         while (done < rounds) {
             if (m_remaining == 0) select_next();
             const size_t chunk = std::min(rounds - done, m_remaining);
-
             if (m_has_pre)  apply_op(m_pre_fwd,  m_pre_inv,  forward);
             dispatch_member(m_active, chunk, forward);
             if (m_has_post) apply_op(m_post_fwd, m_post_inv, forward);
-
             done += chunk;
             m_remaining -= chunk;
         }
@@ -312,7 +311,6 @@ private:
     void dispatch_member(size_t idx, size_t rounds, bool forward) {
         dispatch_member_impl(std::make_index_sequence<N>{}, idx, rounds, forward);
     }
-
     template<size_t... Is>
     void dispatch_member_impl(std::index_sequence<Is...>, size_t idx,
                               size_t rounds, bool forward) {
@@ -320,7 +318,6 @@ private:
         static constexpr Fn table[] = { &run_member<Is>... };
         table[idx](*this, rounds, forward);
     }
-
     template<size_t I>
     static void run_member(genetic_pool& self, size_t rounds, bool forward) {
         auto& m = std::get<I>(self.m_members);
@@ -331,9 +328,9 @@ private:
 };
 ```
 
-## The long pool example, with lambdas
+## The long pool example
 
-The specs are designed on separate lines and then listed in the pool, as before. The pre and post operations are set through the pool API.
+Each spec is designed on its own line, naming a `BitModeList` and a transform pack. The pool lists the specs.
 
 ```cpp
 #include "genetic_cipher.hpp"
@@ -341,50 +338,78 @@ The specs are designed on separate lines and then listed in the pool, as before.
 namespace gc = genetic_cipher;
 
 // ---- Member cipher specifications, one per line ---------------------------
+// Each spec: pool_cipher_spec<BitModeList, Transforms...>.
 
-using spec_byte        = gc::pool_cipher_spec<gc::DefaultBitModes>;
+using spec_byte_shuffle = gc::pool_cipher_spec<
+    gc::DefaultBitModes,
+    gc::BitwiseReverse,
+    gc::BitwiseGrayCode,
+    gc::TransformXorShift,
+    gc::Avalanche>;
 
-using spec_nibble_word = gc::pool_cipher_spec<
-    gc::BitModeList<gc::bitmode::size<4>, gc::bitmode::size<8>, gc::bitmode::size<16>>>;
+using spec_nibble_scatter = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<4>, gc::bitmode::size<8>, gc::bitmode::size<16>>,
+    gc::Scatter,
+    gc::BitwiseGrayCode,
+    gc::Rotate>;
 
-using spec_low         = gc::pool_cipher_spec<
-    gc::BitModeList<gc::bitmode::size<1>, gc::bitmode::size<2>, gc::bitmode::size<3>>>;
+using spec_low_noise = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<1>, gc::bitmode::size<2>, gc::bitmode::size<3>>,
+    gc::NoiseChaotic,
+    gc::BitwiseXor,
+    gc::Avalanche>;
 
-using spec_word        = gc::pool_cipher_spec<
-    gc::BitModeList<gc::bitmode::size<32>, gc::bitmode::size<64>>>;
+using spec_word_add = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<32>, gc::bitmode::size<64>>,
+    gc::ArithmeticAdd,
+    gc::TransformXorShift,
+    gc::Diffuse>;
 
-using spec_wide        = gc::pool_cipher_spec<
-    gc::BitModeList<gc::bitmode::size<64>, gc::bitmode::size<128>>>;
+using spec_wide_rotate = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<64>, gc::bitmode::size<128>>,
+    gc::Rotate,
+    gc::BitwiseReverse,
+    gc::Avalanche>;
 
-using spec_mixed       = gc::pool_cipher_spec<
+using spec_mixed_inject = gc::pool_cipher_spec<
     gc::BitModeList<gc::bitmode::size<5>, gc::bitmode::size<6>,
-                    gc::bitmode::size<8>, gc::bitmode::size<16>>>;
+                    gc::bitmode::size<8>, gc::bitmode::size<16>>,
+    gc::InjectNoise,
+    gc::BitwiseGrayCode,
+    gc::TransformXorShift>;
 
-using spec_twelve      = gc::pool_cipher_spec<
-    gc::BitModeList<gc::bitmode::size<12>>>;
+using spec_twelve_mode = gc::pool_cipher_spec<
+    gc::BitModeList<gc::bitmode::size<12>>,
+    gc::PushMode,
+    gc::BitwiseReverse,
+    gc::PopMode,
+    gc::Avalanche>;
 
-using spec_byte_word   = gc::pool_cipher_spec<
+using spec_byte_word_noise = gc::pool_cipher_spec<
     gc::BitModeList<gc::bitmode::size<8>, gc::bitmode::size<16>,
-                    gc::bitmode::size<32>, gc::bitmode::size<64>>>;
+                    gc::bitmode::size<32>, gc::bitmode::size<64>>,
+    gc::NoiseImpulse,
+    gc::Scatter,
+    gc::Rotate,
+    gc::Avalanche>;
 
 int main() {
-    // The pool is built from the specs.
+    // The pool is built from the specs. Each spec becomes a member cipher
+    // with its own mode list and transform pack.
     auto enc = gc::genetic_pool<
-        spec_byte,
-        spec_nibble_word,
-        spec_low,
-        spec_word,
-        spec_wide,
-        spec_mixed,
-        spec_twelve,
-        spec_byte_word
+        spec_byte_shuffle,
+        spec_nibble_scatter,
+        spec_low_noise,
+        spec_word_add,
+        spec_wide_rotate,
+        spec_mixed_inject,
+        spec_twelve_mode,
+        spec_byte_word_noise
     >(/*seed=*/0xA5A5A5A5A5A5A5A5ULL);
 
-    // Configure the pool: run each member for 8 to 64 rounds before switching.
     enc.set_run_range(8, 64);
 
-    // Set the pre operation with lambdas. The forward lambda is Gray-coding;
-    // the inverse lambda is its exact bitwise inverse.
+    // Pre operation: Gray-code, set with lambdas.
     enc.set_pre_op(
         [](uint64_t v, size_t bits, uint64_t) {
             v &= gc::width_mask(bits);
@@ -395,38 +420,31 @@ int main() {
             uint64_t r = 0;
             for (size_t i = 0; i < bits; ++i) { r ^= v; v >>= 1; }
             return r & gc::width_mask(bits);
-        }
-    );
+        });
 
-    // Set the post operation with lambdas. The forward lambda is a grain XOR;
-    // XOR is its own inverse, so both lambdas are the same body.
+    // Post operation: grain XOR, set with lambdas. XOR is its own inverse.
     enc.set_post_op(
         [](uint64_t v, size_t bits, uint64_t grain) {
             return (v ^ grain) & gc::width_mask(bits);
         },
         [](uint64_t v, size_t bits, uint64_t grain) {
             return (v ^ grain) & gc::width_mask(bits);
-        }
-    );
+        });
 
-    // Configure the shared settings. Every member sees these.
     enc.settings().bit_mode = gc::BitMode::BYTE;
     enc.settings().window_size = 64;
     enc.settings().scatter_passes = 3;
     enc.settings().noise_level = 0.05;
     enc.settings().enable_rotation = true;
 
-    // Load a plaintext into the shared container.
     gc::container_t plaintext(4096, gc::BitMode::BYTE);
-    const char* msg = "a long pool of ciphers, each running for a prng-chosen length";
+    const char* msg = "a long pool of transform-bearing ciphers";
     plaintext.append_bytes(reinterpret_cast<const uint8_t*>(msg), std::strlen(msg));
     enc.load(plaintext);
 
-    // Encrypt. Pre runs, the selected member runs, post runs, repeat.
     enc.encrypt(128);
     gc::container_t ciphertext = enc.extract();
 
-    // Decrypt: load the ciphertext back and run the same number of rounds.
     enc.load(ciphertext);
     enc.decrypt(128);
     gc::container_t recovered = enc.extract();
@@ -434,44 +452,24 @@ int main() {
 }
 ```
 
-A pool with only a post operation, set after construction:
+## What the spec carries
 
-```cpp
-auto enc2 = gc::genetic_pool<spec_byte, spec_word, spec_wide>(0x1234ULL);
-enc2.set_run_range(16, 128);
-enc2.set_post_op(
-    [](uint64_t v, size_t bits, uint64_t grain) { return (v ^ grain) & gc::width_mask(bits); },
-    [](uint64_t v, size_t bits, uint64_t grain) { return (v ^ grain) & gc::width_mask(bits); }
-);
-enc2.load(plaintext);
-enc2.encrypt(64);
-```
+A `pool_cipher_spec<Modes, Transforms…>` names two things:
 
-Clearing an operation back to identity:
+- `Modes` — the `BitModeList` the member's mode-stack operations draw from.
+- `Transforms…` — the transform template classes the member runs, in order.
 
-```cpp
-enc.clear_pre_op();
-enc.clear_post_op();
-```
+The pool's `expand<Spec>` turns the spec into `GeneticCipherT<Modes, Transforms…>`. Each member is therefore a complete cipher with its own transform pipeline. The pool does not know which transforms a member has; it only calls `encrypt`/`decrypt` on the member, and the member runs its own pipeline.
 
-## What changed from the template-parameter form
-
-- `Pre` and `Post` are no longer template parameters of `genetic_pool`. The pool has one type regardless of which pre/post operations the caller sets.
-- The setters are `set_pre_op` and `set_post_op`, each taking a forward and an inverse callable. There are matching `clear_pre_op` and `clear_post_op`.
-- The callables are stored in `std::function`, so the pre/post choice can change between loads without recompiling.
-- The `m_has_pre` and `m_has_post` flags short-circuit the bulk-window walk when no operation is set, so an unconfigured pool pays nothing for the feature.
+This is the structural difference from the previous version: the transforms are not configured through shared `EncryptionSettings`; they are part of the member's type. The pool's `settings()` still configures the shared container, the run parameters, and the pre/post callables, but the transform sequence is fixed per member by its spec.
 
 ## What remains open
 
-**Replay.** The pool reseeds the selection on `load`, so a paired `load`/`encrypt` then `load`/`decrypt` mirrors correctly. A stream that is truncated or reordered between forward and inverse will diverge, because the inverse side's selection depends on the same PRNG sequence. The pool documents the paired-call contract; it does not enforce it.
+**Transform classes as template parameters.** This form assumes `GeneticCipherT` accepts transforms as template arguments after `BitModes` — `GeneticCipherT<Modes, Transforms…>`. If the header's `GeneticCipherT` takes only `BitModes` and configures transforms through `EncryptionSettings`, then the spec's `Transforms…` pack has no place to go, and the pool would need to set each member's settings from the spec instead. The two forms are mutually exclusive; the pool's `expand` is the single place to change if the header's signature differs.
 
-**Grain for the member ciphers.** The pool draws `m_grain` per run and passes it to the pre/post callables. The member `GeneticCipherT` instances do not currently receive it. If they should, `GeneticCipherT::encrypt` needs a grain parameter — a change to the cipher, not to the pool.
+**Per-member settings.** With transforms fixed by spec, per-member `EncryptionSettings` (window, passes, noise level, rotation) still come from the pool's `settings()` at run time. If a spec should carry its own settings, the spec grows a `settings` field and `run_member` uses it instead of the pool's. The notes do not say which is intended.
 
-**Per-member settings.** The pool applies its settings to every member before each run. A caller who wants one member to differ reaches it through `member_at<I>()` and sets its settings; the next run overwrites them with the pool's settings. If per-member settings should persist, the pool needs a per-member store and a precedence rule. The notes do not specify this.
-
-
----
-
+**Replay.** The pool reseeds the selection on `load`, so a paired `load`/`encrypt` then `load`/`decrypt` mirrors. A stream that is truncated or reordered between forward and inverse diverges. The paired-call contract is documented, not enforced.
 ## 11. Transforms, Mixers, and Front API Naming
 
 The front API should be analyzed for naming ease, with a tailored information-architecture grouping. A form should be created where transforms and mixers can be added easily through syntax, either as registered entities or through adaptor extension.
