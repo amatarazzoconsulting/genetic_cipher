@@ -25,7 +25,7 @@
 
 /*
 Abstract Reading:  I think the implication of philosphy enable far research searching on metaphorical relationships,
-in he Pyramid texts, power is taken away from the listener or person in tthe chanting chamber, When, after a while,
+in the Pyramid texts, power is taken away from the listener or person in tthe chanting chamber, When, after a while,
 days, time, the verses below are make audible, through realms, it is a stance of power negate. The proud bearing
 justified work. I like restin in this power and also how proud I am of the work and planning. This creates the satisfying
 relationship, and also a type of informational lie related to internalized structing of emotional and realism humans have.
@@ -36,7 +36,16 @@ to be neutral for moroe balanced interpretation of continued spell enchantment. 
 walls, they were celebrated as a living quarter of society and good works and accurate measure. Notice magic and backbone,
 the fingernail upon the snake? But here is a good encryption algorithm, and also first a good philosphy excert dating back to 
 the first writing systems in the world, heiroglyphs. These compound thoughts eround the modern facade of seditary 
-disillusionment. These were the free times, Horus, Re
+disillusionment. These functions are the realistic result of many peoples thinking process, yet the cyclic healing of 
+none learned emotional control is not functional. Many types of text must be evaluated to show functional healing 
+through muted metaphoircal releaionship rolloff. To forward where reverse is in the make shift emotional environment 
+typically described by conditions, winter, fall, summer. For example, ants are mentioned at the end of 
+proverbs in the Bible. Knowledge of what they eat meat in the summer. That is the practice of continued entanglement
+as friendly observers are persistence of the friend. Food, hunting. Thus emotionall founded in the natures of time,
+working along the path of ecursion, emotional + - orward logical thinking, and then the greatest secret we know of,
+the very internalized thoughts, and the movement of an ant from the shadow into the light. Your eye catches the moment
+at the necessary answer time. 
+These were the free times, Horus, Re at 2400–2300 BCE / ~4,325–4,425 years ago. 
 
 227a. To say: The head of the great black bull was cut off.
 227b. Hpn.w-serpent, this is said to thee. Ḫśr?-ntr-scorpion, this is said to thee:
