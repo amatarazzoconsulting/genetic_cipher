@@ -2586,3 +2586,2135 @@ Two notes on what you have so far. `get_node_by_tag()` returns the private `node
 
 I have not compiled this listing — no tool budget this turn. The first check I would run is a `GeneticCipher<BitMode::BYTE, Scatter<>, Diffuse<>, Mix<>>` round-trip, which exercises fix 1 (instantiation), fixes 2–4 (bulk window), and fix 8 in one pass.
 
+Continuing with **h6–h10**. Sections h6–h9 are faithful transcriptions of your v6.3 — no behavioural changes. **Fix 1 lands in h10**, and I've extended it slightly: rather than spelling `TransformPQC<>`, the terminal-stage detection now uses traits, so it also catches `TransformPQC<SomeGrain>` (the dispatch already handled any grain policy; only the asserts were broken).
+
+One correction to my earlier labelling: **fix 7** (`unapply_permutation` identity-initialise) lives in `GeneticCipherT`, not `container_t`, so it arrives in **h11**, not h4.
+
+---
+
+# h6 — Radix buffer, grid, Gray-code families, GrainStore, shape plumbing
+
+```cpp
+// Stages container elements as unsigned 64-bit words while retaining the
+// container's active scalar width for reversible radix-digit substitutions.
+class RadixDictionaryBuffer {
+    size_t m_element_bits;
+    std::vector<uint64_t> m_words;
+    size_t m_radix = 0;
+
+    static size_t checked_element_bits(const container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument(
+                "RadixDictionaryTransform requires a 1..64-bit scalar mode");
+        return bits;
+    }
+
+public:
+    explicit RadixDictionaryBuffer(const container_t& data)
+        : m_element_bits(checked_element_bits(data)) {
+        m_words.reserve(data.element_count());
+        for (size_t i = 0; i < data.element_count(); ++i)
+            m_words.push_back(data.get_element(i));
+    }
+
+    size_t   size()  const { return m_words.size(); }
+    size_t   radix() const { return m_radix; }
+    uint64_t get(size_t index) const { return m_words.at(index); }
+    void     set(size_t index, uint64_t value) { m_words.at(index) = value; }
+
+    void transform(CryptographicPRNG& prng, bool inverse) {
+        constexpr std::array<size_t, 4> digit_widths{1, 2, 4, 8};
+        std::array<size_t, digit_widths.size()> candidates{};
+        size_t candidate_count = 0;
+        for (size_t digit_bits : digit_widths) {
+            if (m_element_bits % digit_bits == 0)
+                candidates[candidate_count++] = digit_bits;
+        }
+        // digit_widths contains 1, and every width is divisible by 1, so
+        // candidate_count is never zero here.
+        const size_t digit_bits =
+            candidates[prng.generate_range_u64(0, candidate_count - 1)];
+        m_radix = size_t{1} << digit_bits;
+        const size_t digit_mask  = m_radix - 1;
+        const size_t digit_count = m_element_bits / digit_bits;
+
+        std::vector<std::vector<uint16_t>> dictionaries(
+            digit_count, std::vector<uint16_t>(m_radix));
+        for (auto& dictionary : dictionaries) {
+            for (size_t digit = 0; digit < m_radix; ++digit)
+                dictionary[digit] = static_cast<uint16_t>(digit);
+            for (size_t i = m_radix; i > 1; --i) {
+                const size_t j = static_cast<size_t>(prng.generate_range_u64(0, i - 1));
+                std::swap(dictionary[i - 1], dictionary[j]);
+            }
+            if (inverse) {
+                std::vector<uint16_t> inverse_dictionary(m_radix);
+                for (size_t digit = 0; digit < m_radix; ++digit)
+                    inverse_dictionary[dictionary[digit]] = static_cast<uint16_t>(digit);
+                dictionary.swap(inverse_dictionary);
+            }
+        }
+        for (uint64_t& word : m_words) {
+            uint64_t transformed = 0;
+            for (size_t position = 0; position < digit_count; ++position) {
+                const size_t shift = position * digit_bits;
+                const size_t digit = static_cast<size_t>((word >> shift) & digit_mask);
+                transformed |= static_cast<uint64_t>(dictionaries[position][digit]) << shift;
+            }
+            word = transformed;
+        }
+    }
+
+    void write_back(container_t& data) const {
+        if (data.element_count() != m_words.size() ||
+            bit_mode_to_size(data.global_mode()) != m_element_bits)
+            throw std::invalid_argument(
+                "RadixDictionaryBuffer target does not match its source");
+        for (size_t i = 0; i < m_words.size(); ++i)
+            data.set_element(i, m_words[i]);
+    }
+};
+
+// ============================================================================
+// Grid2D Class for Shape Operations
+// ============================================================================
+class Grid2D {
+private:
+    size_t m_width, m_height, m_total_elements;
+
+public:
+    Grid2D(size_t total_elements) {
+        m_width  = static_cast<size_t>(std::sqrt(total_elements));
+        m_height = m_width;
+        while (m_width * m_height > total_elements) m_height--;
+        m_total_elements = m_width * m_height;
+    }
+
+    size_t width()  const { return m_width; }
+    size_t height() const { return m_height; }
+    size_t total()  const { return m_total_elements; }
+
+    size_t index(size_t x, size_t y) const {
+        return (x < m_width && y < m_height) ? y * m_width + x : SIZE_MAX;
+    }
+    bool is_valid(size_t x, size_t y) const { return x < m_width && y < m_height; }
+
+    void swap_elements(container_t& data, size_t i1, size_t i2) const {
+        uint64_t v1 = data.get_element(i1);
+        uint64_t v2 = data.get_element(i2);
+        data.set_element(i1, v2);
+        data.set_element(i2, v1);
+    }
+
+    void swap_rows(size_t row1, size_t row2, container_t& data) const {
+        if (row1 >= m_height || row2 >= m_height) return;
+        for (size_t x = 0; x < m_width; ++x)
+            swap_elements(data, index(x, row1), index(x, row2));
+    }
+
+    void swap_columns(size_t col1, size_t col2, container_t& data) const {
+        if (col1 >= m_width || col2 >= m_width) return;
+        for (size_t y = 0; y < m_height; ++y)
+            swap_elements(data, index(col1, y), index(col2, y));
+    }
+
+    std::vector<size_t> get_row(size_t row) const {
+        std::vector<size_t> result;
+        if (row < m_height)
+            for (size_t x = 0; x < m_width; ++x)
+                result.push_back(index(x, row));
+        return result;
+    }
+
+    std::vector<size_t> get_column(size_t col) const {
+        std::vector<size_t> result;
+        if (col < m_width)
+            for (size_t y = 0; y < m_height; ++y)
+                result.push_back(index(col, y));
+        return result;
+    }
+
+    std::vector<size_t> plot_line(int x0, int y0, int x1, int y1) const {
+        std::vector<size_t> points;
+        const int dx = std::abs(x1 - x0);
+        const int sx = x0 < x1 ? 1 : -1;
+        const int dy = -std::abs(y1 - y0);
+        const int sy = y0 < y1 ? 1 : -1;
+        int error = dx + dy;
+        while (true) {
+            if (x0 >= 0 && y0 >= 0 &&
+                is_valid(static_cast<size_t>(x0), static_cast<size_t>(y0))) {
+                points.push_back(index(static_cast<size_t>(x0), static_cast<size_t>(y0)));
+            }
+            if (x0 == x1 && y0 == y1) break;
+            const int twice_error = 2 * error;
+            if (twice_error >= dy) { error += dy; x0 += sx; }
+            if (twice_error <= dx) { error += dx; y0 += sy; }
+        }
+        return points;
+    }
+};
+
+// ============================================================================
+// Gray-code styles and GrainStore
+// ============================================================================
+// Available reversible Gray-code mask families.
+enum class GrayCodeStyle : uint8_t {
+    Standard = 0,   // x ^ (x >> 1)
+    Shifted  = 1,   // x ^ (x >> k)
+    Left     = 2,   // x ^ (x << k)
+    Split    = 3,   // independent standard Gray code on each half
+    Rotated  = 4    // rotate, standard Gray code, rotate back
+};
+
+template<GrayCodeStyle... Styles>
+struct GrayCodeStyleList {
+    static_assert(sizeof...(Styles) > 0, "GrayCodeStyleList needs at least one style");
+    static constexpr size_t count = sizeof...(Styles);
+    inline static constexpr std::array<GrayCodeStyle, sizeof...(Styles)> styles{Styles...};
+    static constexpr GrayCodeStyle at(uint64_t index) noexcept {
+        return styles[static_cast<size_t>(index % count)];
+    }
+};
+
+namespace grain_detail {
+
+constexpr uint64_t mask_bits(size_t bits) noexcept {
+    return bits >= 64 ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
+}
+
+// Rotations stay inside the element width (never shift by >= 64).
+constexpr uint64_t rotl(uint64_t v, unsigned r, size_t bits) noexcept {
+    const uint64_t m = mask_bits(bits);
+    v &= m;
+    r = bits ? static_cast<unsigned>(r % bits) : 0U;
+    return r == 0 ? v : (((v << r) | (v >> (bits - r))) & m);
+}
+
+constexpr uint64_t rotr(uint64_t v, unsigned r, size_t bits) noexcept {
+    const uint64_t m = mask_bits(bits);
+    v &= m;
+    r = bits ? static_cast<unsigned>(r % bits) : 0U;
+    return r == 0 ? v : (((v >> r) | (v << (bits - r))) & m);
+}
+
+// Per-element style parameter: a pure function of (index, style, width), so the
+// inverse needs no stored state and consumes no PRNG output.
+constexpr unsigned parameter(size_t bits, uint64_t index, GrayCodeStyle style) noexcept {
+    return bits > 1
+        ? 1U + static_cast<unsigned>((index + static_cast<uint64_t>(style)) % (bits - 1))
+        : 1U;
+}
+
+} // namespace grain_detail
+
+// GrainStore is a list of Gray-code styles applied to ONE element at the moment
+// it is stored (inside the transform's set_element call), not as a separate pass.
+// An empty list means no additional operation.
+//
+// Random API (used by the bitwise transforms and MultiGrayCode):
+//   apply(value, bits, prng) / inverse(value, bits, prng)
+//     The style is chosen with prng.generate_u64() through the same at() lookup
+//     MultiGrayCode uses, and Shifted/Left/Rotated draw their parameter with
+//     prng.generate_range_u64(1, bits - 1). Forward and inverse draw in the same
+//     order from an identically seeded PRNG, so no state is stored.
+//     A single-style list draws nothing for the style.
+// Positional API (used where no PRNG is at hand: permutations and shapes):
+//   apply_at(value, bits, index) / inverse_at(value, bits, index)
+//     Style and parameter are pure functions of the index.
+// All functions work on 1..64-bit values.
+template<GrayCodeStyle... Styles>
+struct GrainStore {
+    static constexpr size_t count = sizeof...(Styles);
+    inline static constexpr std::array<GrayCodeStyle, count> styles{Styles...};
+
+    static constexpr GrayCodeStyle at(uint64_t index) noexcept {
+        static_assert(count > 0, "GrainStore::at requires at least one GrayCodeStyle");
+        return styles[static_cast<size_t>(index % count)];
+    }
+
+    // Same as at(), but total: an empty store reports Standard.
+    static constexpr GrayCodeStyle get_style(uint64_t index) noexcept {
+        if constexpr (count == 0) { (void)index; return GrayCodeStyle::Standard; }
+        else return styles[static_cast<size_t>(index % count)];
+    }
+
+    // ---- single-value kernels: style + parameter already chosen
+    static constexpr uint64_t encode(GrayCodeStyle style, unsigned k,
+                                     uint64_t value, size_t bits) noexcept {
+        using namespace grain_detail;
+        const uint64_t mask = mask_bits(bits);
+        value &= mask;
+        switch (style) {
+        case GrayCodeStyle::Standard: return (value ^ (value >> 1)) & mask;
+        case GrayCodeStyle::Shifted:  return (value ^ (value >> k)) & mask;
+        case GrayCodeStyle::Left:     return (value ^ (value << k)) & mask;
+        case GrayCodeStyle::Split: {
+            const size_t lo = bits / 2;
+            const uint64_t lv = value & mask_bits(lo);
+            const uint64_t hv = value >> lo;
+            return (((hv ^ (hv >> 1)) << lo) | (lv ^ (lv >> 1))) & mask;
+        }
+        case GrayCodeStyle::Rotated: {
+            const uint64_t q = rotl(value, k, bits);
+            return rotr(q ^ (q >> 1), k, bits);
+        }
+        }
+        return value;
+    }
+
+    static constexpr uint64_t decode(GrayCodeStyle style, unsigned k,
+                                     uint64_t value, size_t bits) noexcept {
+        using namespace grain_detail;
+        const uint64_t mask = mask_bits(bits);
+        value &= mask;
+        switch (style) {
+        case GrayCodeStyle::Standard:
+            for (size_t sh = 1; sh < bits; sh <<= 1) value ^= (value >> sh);
+            return value & mask;
+        case GrayCodeStyle::Shifted:
+            for (size_t sh = k; sh < bits; sh <<= 1) value ^= (value >> sh);
+            return value & mask;
+        case GrayCodeStyle::Left:
+            for (size_t sh = k; sh < bits; sh <<= 1)
+                value = (value ^ (value << sh)) & mask;
+            return value;
+        case GrayCodeStyle::Split: {
+            const size_t lo = bits / 2, hi = bits - lo;
+            uint64_t a = value & mask_bits(lo), b = (value >> lo) & mask_bits(hi);
+            for (size_t sh = 1; sh < lo; sh <<= 1) a ^= (a >> sh);
+            for (size_t sh = 1; sh < hi; sh <<= 1) b ^= (b >> sh);
+            return ((b << lo) | a) & mask;
+        }
+        case GrayCodeStyle::Rotated: {
+            uint64_t q = rotl(value, k, bits);
+            for (size_t sh = 1; sh < bits; sh <<= 1) q ^= (q >> sh);
+            return rotr(q, k, bits);
+        }
+        }
+        return value;
+    }
+
+    static constexpr bool needs_parameter(GrayCodeStyle style) noexcept {
+        return style == GrayCodeStyle::Shifted || style == GrayCodeStyle::Left ||
+               style == GrayCodeStyle::Rotated;
+    }
+
+    // ---- random API: draws style and parameter from the PRNG
+    template<typename PRNG>
+    static uint64_t apply(uint64_t value, size_t bits, PRNG& prng) {
+        if constexpr (count == 0) { (void)bits; (void)prng; return value; }
+        else {
+            const GrayCodeStyle style = (count == 1) ? styles[0] : at(prng.generate_u64());
+            unsigned k = 1;
+            if (needs_parameter(style) && bits > 1)
+                k = static_cast<unsigned>(prng.generate_range_u64(1, bits - 1));
+            return encode(style, k, value, bits);
+        }
+    }
+
+    template<typename PRNG>
+    static uint64_t inverse(uint64_t value, size_t bits, PRNG& prng) {
+        if constexpr (count == 0) { (void)bits; (void)prng; return value; }
+        else {
+            const GrayCodeStyle style = (count == 1) ? styles[0] : at(prng.generate_u64());
+            unsigned k = 1;
+            if (needs_parameter(style) && bits > 1)
+                k = static_cast<unsigned>(prng.generate_range_u64(1, bits - 1));
+            return decode(style, k, value, bits);
+        }
+    }
+
+    // ---- positional API: deterministic, no PRNG
+    static constexpr uint64_t apply_at(uint64_t value, size_t bits,
+                                       uint64_t index) noexcept {
+        if constexpr (count == 0) { (void)bits; (void)index; return value; }
+        else {
+            const GrayCodeStyle style = get_style(index);
+            return encode(style, grain_detail::parameter(bits, index, style), value, bits);
+        }
+    }
+
+    static constexpr uint64_t inverse_at(uint64_t value, size_t bits,
+                                         uint64_t index) noexcept {
+        if constexpr (count == 0) { (void)bits; (void)index; return value; }
+        else {
+            const GrayCodeStyle style = get_style(index);
+            return decode(style, grain_detail::parameter(bits, index, style), value, bits);
+        }
+    }
+};
+
+struct ShapePermutation {
+    std::vector<size_t> indices;
+    size_t shift = 0;
+    bool   pairwise_swap = false;
+};
+
+inline void add_shape_rotation(std::vector<ShapePermutation>& operations,
+                               std::vector<size_t> indices,
+                               CryptographicPRNG& prng) {
+    if (indices.size() < 2) return;
+    const auto shift = static_cast<size_t>(
+        prng.generate_range_u64(1, indices.size() - 1));
+    operations.push_back({std::move(indices), shift});
+}
+
+// Applies (or undoes) a list of shape permutations. With a non-empty GrainPolicy
+// each moved value is also Gray-coded for the position it occupies: encoded at its
+// DESTINATION when moving forward, decoded at its SOURCE (the position it was
+// encoded for) when moving back. The default empty policy is a pure permutation.
+template<typename GrainPolicy = GrainStore<>>
+inline void apply_shape_permutations(container_t& data,
+                                     const std::vector<ShapePermutation>& operations,
+                                     bool inverse) {
+    size_t bits = 0;
+    if constexpr (GrainPolicy::count != 0) {
+        bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("GrainStore requires 1..64-bit elements");
+    }
+    auto encode = [&](uint64_t v, size_t position) -> uint64_t {
+        if constexpr (GrainPolicy::count != 0)
+            return GrainPolicy::apply_at(v, bits, position);
+        else { (void)position; return v; }
+    };
+    auto decode = [&](uint64_t v, size_t position) -> uint64_t {
+        if constexpr (GrainPolicy::count != 0)
+            return GrainPolicy::inverse_at(v, bits, position);
+        else { (void)position; return v; }
+    };
+
+    auto apply = [&](const ShapePermutation& operation) {
+        const size_t count = operation.indices.size();
+        if (operation.pairwise_swap) {
+            for (size_t i = 0; i + 1 < count; i += 2) {
+                const size_t pa = operation.indices[i];
+                const size_t pb = operation.indices[i + 1];
+                const uint64_t first  = data.get_element(pa);
+                const uint64_t second = data.get_element(pb);
+                if (!inverse) {
+                    data.set_element(pa, encode(second, pa));
+                    data.set_element(pb, encode(first, pb));
+                } else {
+                    data.set_element(pa, decode(second, pb));
+                    data.set_element(pb, decode(first, pa));
+                }
+            }
+            return;
+        }
+        const size_t shift = inverse ? count - operation.shift : operation.shift;
+        std::vector<uint64_t> values;
+        values.reserve(count);
+        for (size_t index : operation.indices)
+            values.push_back(data.get_element(index));
+        for (size_t i = 0; i < count; ++i) {
+            const size_t destination = operation.indices[(i + shift) % count];
+            data.set_element(destination,
+                inverse ? decode(values[i], operation.indices[i])
+                        : encode(values[i], destination));
+        }
+    };
+
+    if (inverse) {
+        for (size_t i = operations.size(); i-- > 0;)
+            apply(operations[i]);
+    } else {
+        for (const auto& operation : operations)
+            apply(operation);
+    }
+}
+
+// ============================================================================
+// Shape Transform Base Class
+// ============================================================================
+struct ShapeContext {
+    CryptographicPRNG& prng;
+    const DistributionParams& params;
+    size_t  total_elements;
+    BitMode bit_mode;
+    size_t  current_round;
+
+    ShapeContext(CryptographicPRNG& p, const DistributionParams& par,
+                 size_t total, BitMode mode)
+        : prng(p), params(par), total_elements(total), bit_mode(mode),
+          current_round(0) {}
+};
+
+class ShapeTransform {
+protected:
+    DistributionParams m_params;
+public:
+    explicit ShapeTransform(const DistributionParams& params = DistributionParams())
+        : m_params(params) {}
+    virtual ~ShapeTransform() = default;
+    virtual void transform(container_t& data, ShapeContext& ctx) = 0;
+    virtual void inverse_transform(container_t& data, ShapeContext& ctx) = 0;
+    virtual std::string name() const = 0;
+};
+```
+
+**End of h6.**
+
+---
+
+# h7 — Mathematical transform plugins
+
+```cpp
+// ============================================================================
+// Reversible mathematical transform plugins (integrated into this header)
+// ============================================================================
+namespace math_transform_detail {
+
+inline constexpr std::array<std::uint8_t, 12> k8BitPrimes{{
+    5, 13, 29, 37, 53, 61, 101, 109, 149, 157, 173, 181
+}};
+
+inline constexpr std::array<std::uint16_t, 12> k16BitPrimes{{
+    0xff9d, 0xff85, 0xff65, 0xff4d, 0xff1d, 0xff0d,
+    0xfef5, 0xfebd, 0xfe95, 0xfe75, 0xfe4d, 0xfe1d
+}};
+
+inline constexpr std::array<std::uint32_t, 12> k32BitPrimes{{
+    0xffffff9dU, 0xffffff95U, 0xfffffef5U, 0xfffffed5U,
+    0xfffffec5U, 0xfffffe7dU, 0xfffffe5dU, 0xfffffe2dU,
+    0xfffffe1dU, 0xfffffd85U, 0xfffffccdU, 0xfffffc65U
+}};
+
+inline constexpr std::array<std::uint64_t, 12> k64BitPrimes{{
+    UINT64_C(0xffffffffffffffc5), UINT64_C(0xffffffffffffffad),
+    UINT64_C(0xffffffffffffff4d), UINT64_C(0xfffffffffffffebd),
+    UINT64_C(0xfffffffffffffe95), UINT64_C(0xfffffffffffffcb5),
+    UINT64_C(0xfffffffffffffc7d), UINT64_C(0xfffffffffffffb2d),
+    UINT64_C(0xfffffffffffffb05), UINT64_C(0xfffffffffffffad5),
+    UINT64_C(0xfffffffffffffa9d), UINT64_C(0xfffffffffffffa3d)
+}};
+
+inline constexpr std::uint64_t mask_for_width(std::size_t width) noexcept {
+    return width >= 64 ? UINT64_MAX
+                       : (width == 0 ? 0 : ((UINT64_C(1) << width) - 1));
+}
+
+inline std::uint64_t prime_for_width(std::size_t width, std::size_t index) noexcept {
+    if (width <= 8)  return k8BitPrimes[index % k8BitPrimes.size()];
+    if (width <= 16) return k16BitPrimes[index % k16BitPrimes.size()];
+    if (width <= 32) return k32BitPrimes[index % k32BitPrimes.size()];
+    return k64BitPrimes[index % k64BitPrimes.size()];
+}
+
+// Unsigned overflow is defined modulo 2^64; masking therefore gives exact
+// multiplication modulo 2^width for every supported width <= 64.
+inline std::uint64_t mul2w(std::uint64_t a, std::uint64_t b,
+                           std::size_t width) noexcept {
+    return (a * b) & mask_for_width(width);
+}
+inline std::uint64_t add2w(std::uint64_t a, std::uint64_t b,
+                           std::size_t width) noexcept {
+    return (a + b) & mask_for_width(width);
+}
+inline std::uint64_t sub2w(std::uint64_t a, std::uint64_t b,
+                           std::size_t width) noexcept {
+    return (a - b) & mask_for_width(width);
+}
+
+inline std::uint64_t pow2w(std::uint64_t base, std::uint64_t exponent,
+                           std::size_t width) noexcept {
+    const auto mask = mask_for_width(width);
+    std::uint64_t result = UINT64_C(1) & mask;
+    base &= mask;
+    while (exponent) {
+        if (exponent & 1U) result = mul2w(result, base, width);
+        exponent >>= 1U;
+        if (exponent) base = mul2w(base, base, width);
+    }
+    return result;
+}
+
+// Newton iteration; value must be odd. Six rounds reach 64 bits from
+// a one-bit inverse, and fewer-width results are obtained by masking.
+inline std::uint64_t inverse_odd2w(std::uint64_t value, std::size_t width) {
+    if ((value & 1U) == 0 || width == 0 || width > 64)
+        throw std::logic_error("inverse_odd2w requires an odd value and width 1..64");
+    std::uint64_t x = value;
+    for (unsigned i = 0; i < 6; ++i)
+        x = mul2w(x, sub2w(2, mul2w(value, x, width), width), width);
+    return x & mask_for_width(width);
+}
+
+// Discrete logarithm in the cyclic subgroup {z : z == 1 (mod 4)}.
+// The supplied base must be 5 (mod 8), hence has order 2^(width-2).
+inline std::uint64_t log_generator2w(std::uint64_t base,
+                                     std::uint64_t target,
+                                     std::size_t width) {
+    if (width < 4 || width > 64 || (base & 7U) != 5U || (target & 3U) != 1U)
+        throw std::logic_error("invalid 2-adic discrete-log domain");
+    std::uint64_t exponent = 0;
+    std::uint64_t current  = 1;
+    for (std::size_t bit = 0; bit < width - 2; ++bit) {
+        const std::uint64_t ratio = mul2w(target, inverse_odd2w(current, width), width);
+        if ((ratio >> (bit + 2)) & 1U) {
+            exponent |= (UINT64_C(1) << bit);
+            current = mul2w(current, pow2w(base, UINT64_C(1) << bit, width), width);
+        }
+    }
+    return exponent & mask_for_width(width - 2);
+}
+
+inline std::uint64_t choose_generator(std::uint64_t random,
+                                      std::size_t width) noexcept {
+    // Every table member is prime and 5 mod 8. Masking to width >= 4
+    // preserves the 5 mod 8 residue and full order 2^(width-2).
+    return prime_for_width(width, static_cast<std::size_t>(random % 12U)) &
+           mask_for_width(width);
+}
+
+inline std::vector<std::size_t> affine_permutation(std::size_t count,
+                                                   std::uint64_t seed,
+                                                   bool stern_brocot) {
+    std::vector<std::size_t> p(count);
+    if (count == 0) return p;
+
+    // Derive a candidate multiplier from prime material or a Stern-Brocot
+    // left/right mediant walk. Then advance to a unit modulo count.
+    std::uint64_t candidate = seed | 1U;
+    if (stern_brocot) {
+        std::uint64_t left = 0, right = 1;
+        std::uint64_t numerator = 1, denominator = 1;
+        for (unsigned bit = 0; bit < 64; ++bit) {
+            if ((seed >> bit) & 1U) {
+                left = numerator;
+                numerator = left + right;
+            } else {
+                right = denominator;
+                denominator = left + right;
+            }
+            // Keep the path arithmetic bounded and deterministic.
+            numerator   = (numerator | 1U);
+            denominator = (denominator | 1U);
+        }
+        candidate ^= numerator + (denominator << 1U);
+    } else {
+        candidate = prime_for_width(64, static_cast<std::size_t>(seed % 12U));
+        candidate ^= (seed << 1U);
+    }
+
+    std::size_t a = static_cast<std::size_t>(candidate % count);
+    if (a == 0) a = 1;
+    while (std::gcd(a, count) != 1) {
+        ++a;
+        if (a == count) a = 1;
+    }
+    const std::size_t b = static_cast<std::size_t>((seed >> 17U) % count);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        // Overflow-safe modular multiplication by repeated doubling.
+        std::size_t x = a, y = i, product = 0;
+        while (y) {
+            if (y & 1U)
+                product = (product >= count - x) ? product - (count - x) : product + x;
+            y >>= 1U;
+            if (y) x = (x >= count - x) ? x - (count - x) : x + x;
+        }
+        p[i] = (product >= count - b) ? product - (count - b) : product + b;
+    }
+    return p;
+}
+
+inline void permute_forward(container_t& data,
+                            const std::vector<std::size_t>& permutation) {
+    const std::size_t n = permutation.size();
+    std::vector<std::uint64_t> old(n);
+    for (std::size_t i = 0; i < n; ++i) old[i] = data.get_element(i);
+    for (std::size_t i = 0; i < n; ++i) data.set_element(permutation[i], old[i]);
+}
+
+inline void permute_inverse(container_t& data,
+                            const std::vector<std::size_t>& permutation) {
+    const std::size_t n = permutation.size();
+    std::vector<std::uint64_t> old(n);
+    for (std::size_t i = 0; i < n; ++i) old[i] = data.get_element(i);
+    for (std::size_t i = 0; i < n; ++i) data.set_element(i, old[permutation[i]]);
+}
+
+} // namespace math_transform_detail
+
+// Exponentiation on the subgroup 1 (mod 4), while preserving the low two
+// bits. This is a permutation of every w-bit value for w >= 4.
+class ModExpTransform final : public ShapeTransform {
+public:
+    explicit ModExpTransform(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "ModExpTransform"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto width  = bit_mode_to_size(data.global_mode());
+        const auto random = ctx.prng.generate_u64();   // also consumed for no-op widths
+        if (width < 4 || width > 64) return;
+        const auto base     = math_transform_detail::choose_generator(random, width);
+        const auto low_mask = UINT64_C(3);
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto x = data.get_element(i);
+            const auto e = x >> 2U;
+            const auto y = math_transform_detail::pow2w(base, e, width);
+            data.set_element(i, (y & ~low_mask) | (x & low_mask));
+        }
+    }
+
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto width  = bit_mode_to_size(data.global_mode());
+        const auto random = ctx.prng.generate_u64();
+        if (width < 4 || width > 64) return;
+        const auto base = math_transform_detail::choose_generator(random, width);
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto y      = data.get_element(i);
+            const auto target = (y & ~UINT64_C(3)) | UINT64_C(1);
+            const auto e = math_transform_detail::log_generator2w(base, target, width);
+            data.set_element(i, (e << 2U) | (y & UINT64_C(3)));
+        }
+    }
+};
+
+// The forward is the inverse mapping of ModExpTransform; inverse_transform
+// performs exponentiation. It is useful as an independently selectable stage.
+class DiscreteLogTransform final : public ShapeTransform {
+public:
+    explicit DiscreteLogTransform(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "DiscreteLogTransform"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto width  = bit_mode_to_size(data.global_mode());
+        const auto random = ctx.prng.generate_u64();
+        if (width < 4 || width > 64) return;
+        const auto base = math_transform_detail::choose_generator(random, width);
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto x      = data.get_element(i);
+            const auto target = (x & ~UINT64_C(3)) | UINT64_C(1);
+            const auto e = math_transform_detail::log_generator2w(base, target, width);
+            data.set_element(i, (e << 2U) | (x & UINT64_C(3)));
+        }
+    }
+
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto width  = bit_mode_to_size(data.global_mode());
+        const auto random = ctx.prng.generate_u64();
+        if (width < 4 || width > 64) return;
+        const auto base = math_transform_detail::choose_generator(random, width);
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto x = data.get_element(i);
+            const auto e = x >> 2U;
+            const auto y = math_transform_detail::pow2w(base, e, width);
+            data.set_element(i, (y & ~UINT64_C(3)) | (x & UINT64_C(3)));
+        }
+    }
+};
+
+// Bijective affine permutation i -> a*i+b (mod n), with gcd(a,n)=1.
+class PrimeIndexPermute final : public ShapeTransform {
+public:
+    explicit PrimeIndexPermute(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "PrimeIndexPermute"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto seed = ctx.prng.generate_u64();
+        const auto p = math_transform_detail::affine_permutation(
+            data.element_count(), seed, false);
+        math_transform_detail::permute_forward(data, p);
+    }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto seed = ctx.prng.generate_u64();
+        const auto p = math_transform_detail::affine_permutation(
+            data.element_count(), seed, false);
+        math_transform_detail::permute_inverse(data, p);
+    }
+};
+
+// Per-position multiplication by an odd embedded prime, followed by a
+// seed-derived translation. Both operations are invertible modulo 2^width.
+class PrimeFactorCascade final : public ShapeTransform {
+public:
+    explicit PrimeFactorCascade(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "PrimeFactorCascade"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto seed  = ctx.prng.generate_u64();
+        if (width == 0 || width > 64) return;
+        const auto mask   = math_transform_detail::mask_for_width(width);
+        const auto addend = seed & mask;
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto prime = math_transform_detail::prime_for_width(width, i) & mask;
+            const auto x = data.get_element(i);
+            data.set_element(i, math_transform_detail::add2w(
+                math_transform_detail::mul2w(x, prime, width), addend, width));
+        }
+    }
+
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto seed  = ctx.prng.generate_u64();
+        if (width == 0 || width > 64) return;
+        const auto mask   = math_transform_detail::mask_for_width(width);
+        const auto addend = seed & mask;
+        for (std::size_t i = 0; i < data.element_count(); ++i) {
+            const auto prime = math_transform_detail::prime_for_width(width, i) & mask;
+            const auto inv   = math_transform_detail::inverse_odd2w(prime, width);
+            const auto y = data.get_element(i);
+            data.set_element(i, math_transform_detail::mul2w(
+                math_transform_detail::sub2w(y, addend, width), inv, width));
+        }
+    }
+};
+
+// Reversible continued-fraction-inspired adjacent-pair matrix steps:
+// (x,y) -> (a*x+y,x), determinant -1 modulo 2^width.
+class ContinuedFractionTransform final : public ShapeTransform {
+public:
+    explicit ContinuedFractionTransform(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "ContinuedFractionTransform"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto n     = data.element_count();
+        std::vector<std::uint64_t> coefficients(n > 0 ? n - 1 : 0);
+        for (auto& a : coefficients)
+            a = ctx.prng.generate_u64() & math_transform_detail::mask_for_width(width);
+        if (width == 0 || width > 64) return;
+        for (std::size_t i = 0; i + 1 < n; ++i) {
+            const auto x = data.get_element(i);
+            const auto y = data.get_element(i + 1);
+            const auto u = math_transform_detail::add2w(
+                math_transform_detail::mul2w(coefficients[i], x, width), y, width);
+            data.set_element(i, u);
+            data.set_element(i + 1, x);
+        }
+    }
+
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto width = bit_mode_to_size(data.global_mode());
+        const auto n     = data.element_count();
+        std::vector<std::uint64_t> coefficients(n > 0 ? n - 1 : 0);
+        for (auto& a : coefficients)
+            a = ctx.prng.generate_u64() & math_transform_detail::mask_for_width(width);
+        if (width == 0 || width > 64) return;
+        for (std::size_t j = n; j > 1; --j) {
+            const std::size_t i = j - 2;
+            const auto u = data.get_element(i);
+            const auto x = data.get_element(i + 1);
+            const auto y = math_transform_detail::sub2w(
+                u, math_transform_detail::mul2w(coefficients[i], x, width), width);
+            data.set_element(i, x);
+            data.set_element(i + 1, y);
+        }
+    }
+};
+
+// A Stern-Brocot-path-derived affine permutation. The path determines the
+// affine multiplier candidate; coprimality adjustment guarantees bijection.
+class SternBrocotPermute final : public ShapeTransform {
+public:
+    explicit SternBrocotPermute(const DistributionParams& p = DistributionParams())
+        : ShapeTransform(p) {}
+    std::string name() const override { return "SternBrocotPermute"; }
+
+    void transform(container_t& data, ShapeContext& ctx) override {
+        const auto seed = ctx.prng.generate_u64();
+        const auto p = math_transform_detail::affine_permutation(
+            data.element_count(), seed, true);
+        math_transform_detail::permute_forward(data, p);
+    }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override {
+        const auto seed = ctx.prng.generate_u64();
+        const auto p = math_transform_detail::affine_permutation(
+            data.element_count(), seed, true);
+        math_transform_detail::permute_inverse(data, p);
+    }
+};
+```
+
+**End of h7.**
+
+---
+
+# h8 — Square, circle and regular-polygon shape transforms
+
+```cpp
+// ============================================================================
+// Built-in Shape Transforms
+// ============================================================================
+class SquareTransform : public ShapeTransform {
+    struct Region { size_t x, y, width, height, depth; };
+
+    static void validate(const DistributionParams& params) {
+        if (!std::isfinite(params.coverage_percentage) ||
+            params.coverage_percentage < 0 || params.coverage_percentage > 100 ||
+            !std::isfinite(params.subdivision_percentage) ||
+            params.subdivision_percentage < 0 || params.subdivision_percentage > 100 ||
+            params.min_subdivision_size < 2 ||
+            params.max_subdivision_size < params.min_subdivision_size)
+            throw std::invalid_argument("Invalid square distribution parameters");
+    }
+
+    void collect_ops(ShapeContext& ctx, std::vector<ShapePermutation>& operations) {
+        validate(ctx.params);
+        Grid2D grid(ctx.total_elements);
+        const size_t side = grid.width();
+        if (side < 2 || ctx.params.coverage_percentage == 0) return;
+
+        auto include = [&] {
+            return ctx.prng.generate_double() * 100.0 < ctx.params.coverage_percentage;
+        };
+
+        for (size_t row = 0; row < side; ++row)
+            if (include()) add_shape_rotation(operations, grid.get_row(row), ctx.prng);
+        for (size_t column = 0; column < side; ++column)
+            if (include()) add_shape_rotation(operations, grid.get_column(column), ctx.prng);
+
+        std::vector<Region> pending{{0, 0, side, side, 0}};
+        while (!pending.empty()) {
+            const Region region = pending.back();
+            pending.pop_back();
+            const size_t area = region.width * region.height;
+
+            if (ctx.params.recursive_subdivisions &&
+                region.depth < ctx.params.recursion_depth &&
+                area > ctx.params.min_subdivision_size &&
+                region.width > 1 && region.height > 1) {
+                const size_t left = region.width / 2;
+                const size_t top  = region.height / 2;
+                std::array<Region, 4> children{{
+                    {region.x, region.y, left, top, region.depth + 1},
+                    {region.x + left, region.y, region.width - left, top, region.depth + 1},
+                    {region.x, region.y + top, left, region.height - top, region.depth + 1},
+                    {region.x + left, region.y + top, region.width - left,
+                     region.height - top, region.depth + 1}}};
+                std::array<size_t, 4> order{0, 1, 2, 3};
+                for (size_t i = order.size(); i > 1; --i) {
+                    const size_t j = ctx.prng.generate_range_u64(0, i - 1);
+                    std::swap(order[i - 1], order[j]);
+                }
+                size_t selected = static_cast<size_t>(
+                    std::ceil(4.0 * ctx.params.subdivision_percentage / 100.0));
+                if (ctx.params.subdivision_percentage > 0)
+                    selected = std::max<size_t>(1, selected);
+                for (size_t i = 0; i < selected; ++i)
+                    pending.push_back(children[order[i]]);
+                continue;
+            }
+
+            std::vector<size_t> points;
+            points.reserve(area);
+            for (size_t y = region.y; y < region.y + region.height; ++y)
+                for (size_t x = region.x; x < region.x + region.width; ++x)
+                    points.push_back(grid.index(x, y));
+
+            for (size_t start = 0; start < points.size();) {
+                const size_t remaining = points.size() - start;
+                const size_t upper = std::min(ctx.params.max_subdivision_size, remaining);
+                const size_t lower = std::min(ctx.params.min_subdivision_size, upper);
+                const size_t count = lower == upper
+                    ? upper
+                    : static_cast<size_t>(ctx.prng.generate_range_u64(lower, upper));
+                std::vector<size_t> piece(points.begin() + start,
+                                          points.begin() + start + count);
+                if (include()) add_shape_rotation(operations, std::move(piece), ctx.prng);
+                start += count;
+            }
+        }
+
+        const size_t line_count = std::max<size_t>(
+            1, static_cast<size_t>(side * ctx.params.subdivision_percentage / 100.0));
+        for (size_t i = 0; i < line_count; ++i) {
+            const int x0 = static_cast<int>(ctx.prng.generate_range_u64(0, side - 1));
+            const int y0 = static_cast<int>(ctx.prng.generate_range_u64(0, side - 1));
+            const int x1 = static_cast<int>(ctx.prng.generate_range_u64(0, side - 1));
+            const int y1 = static_cast<int>(ctx.prng.generate_range_u64(0, side - 1));
+            auto line = grid.plot_line(x0, y0, x1, y1);
+            if (line.size() > 1 && include())
+                add_shape_rotation(operations, std::move(line), ctx.prng);
+        }
+    }
+
+    void apply(container_t& data, ShapeContext& ctx, bool inverse) {
+        std::vector<ShapePermutation> operations;
+        collect_ops(ctx, operations);
+        apply_shape_permutations(data, operations, inverse);
+    }
+
+public:
+    explicit SquareTransform(const DistributionParams& params = DistributionParams())
+        : ShapeTransform(params) {}
+    void transform(container_t& data, ShapeContext& ctx) override { apply(data, ctx, false); }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override { apply(data, ctx, true); }
+    std::string name() const override { return "SquareTransform"; }
+};
+
+class CircleTransform : public ShapeTransform {
+    void collect_ops(ShapeContext& ctx, std::vector<ShapePermutation>& operations) {
+        if (!std::isfinite(ctx.params.coverage_percentage) ||
+            ctx.params.coverage_percentage < 0 || ctx.params.coverage_percentage > 100 ||
+            !std::isfinite(ctx.params.subdivision_percentage) ||
+            ctx.params.subdivision_percentage < 0 || ctx.params.subdivision_percentage > 100 ||
+            ctx.params.min_subdivision_size < 2 ||
+            ctx.params.max_subdivision_size < ctx.params.min_subdivision_size)
+            throw std::invalid_argument("Invalid circle distribution parameters");
+
+        Grid2D grid(ctx.total_elements);
+        const size_t side = grid.width();
+        if (side < 4 || ctx.params.coverage_percentage == 0) return;
+
+        const double center   = (static_cast<double>(side) - 1.0) / 2.0;
+        const double radius_x = (static_cast<double>(side) / 2.0) *
+                                std::sqrt(ctx.params.coverage_percentage / 100.0);
+        const double radius_y = radius_x * 0.72;
+        const size_t ring_count = std::max<size_t>(
+            2, static_cast<size_t>(side * ctx.params.subdivision_percentage / 100.0));
+
+        std::vector<std::vector<size_t>> rings(ring_count);
+        for (size_t y = 0; y < side; ++y) {
+            for (size_t x = 0; x < side; ++x) {
+                const double dx = (static_cast<double>(x) - center) / radius_x;
+                const double dy = (static_cast<double>(y) - center) / radius_y;
+                const double radial = std::sqrt(dx * dx + dy * dy);
+                if (radial > 1.0) continue;
+                const size_t ring = std::min(
+                    ring_count - 1, static_cast<size_t>(radial * ring_count));
+                rings[ring].push_back(grid.index(x, y));
+            }
+        }
+
+        auto angle_of = [side, center](size_t index) {
+            const double x = static_cast<double>(index % side) - center;
+            const double y = static_cast<double>(index / side) - center;
+            return std::atan2(y, x);
+        };
+
+        for (auto& ring : rings) {
+            std::sort(ring.begin(), ring.end(), [&](size_t a, size_t b) {
+                const double aa = angle_of(a), ab = angle_of(b);
+                return aa == ab ? a < b : aa < ab;
+            });
+            if (ring.size() > 1)
+                add_shape_rotation(operations, ring, ctx.prng);
+        }
+
+        for (size_t ring = 0; ring + 1 < rings.size(); ring += 2) {
+            const auto& inner = rings[ring];
+            const auto& outer = rings[ring + 1];
+            const size_t count = std::min(inner.size(), outer.size());
+            ShapePermutation exchange;
+            exchange.pairwise_swap = true;
+            exchange.indices.reserve(count * 2);
+            for (size_t i = 0; i < count; ++i) {
+                exchange.indices.push_back(inner[i]);
+                exchange.indices.push_back(outer[i]);
+            }
+            if (!exchange.indices.empty()) operations.push_back(std::move(exchange));
+        }
+
+        const size_t sweep_count = std::max<size_t>(
+            4, static_cast<size_t>(side * ctx.params.subdivision_percentage / 100.0));
+        for (size_t sweep = 0; sweep < sweep_count; ++sweep) {
+            const double angle = 2.0 * std::acos(-1.0) * sweep / sweep_count;
+            const int x1 = static_cast<int>(std::lround(center + (radius_x - 1) * std::cos(angle)));
+            const int y1 = static_cast<int>(std::lround(center + (radius_y - 1) * std::sin(angle)));
+            auto ray = grid.plot_line(static_cast<int>(std::lround(center)),
+                                      static_cast<int>(std::lround(center)), x1, y1);
+            add_shape_rotation(operations, std::move(ray), ctx.prng);
+        }
+    }
+
+    void apply(container_t& data, ShapeContext& ctx, bool inverse) {
+        std::vector<ShapePermutation> operations;
+        collect_ops(ctx, operations);
+        apply_shape_permutations(data, operations, inverse);
+    }
+
+public:
+    explicit CircleTransform(const DistributionParams& params = DistributionParams())
+        : ShapeTransform(params) {}
+    void transform(container_t& data, ShapeContext& ctx) override { apply(data, ctx, false); }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override { apply(data, ctx, true); }
+    std::string name() const override { return "CircleTransform"; }
+};
+
+// ============================================================================
+// Operation Tag Structs - All Fully Reversible
+// ============================================================================
+// Regular polygons rasterized onto the existing square grid. Subdivision clips
+// the polygon into four spatial quadrants, producing smaller polygon regions.
+// Only positions move; values and the incomplete-grid tail are preserved.
+template<size_t Sides>
+class RegularPolygonTransform : public ShapeTransform {
+    static_assert(Sides >= 3 && Sides <= 64, "Polygon needs 3..64 sides");
+
+    struct Region {
+        std::vector<size_t> indices;
+        size_t x, y, width, height, depth;
+    };
+
+    static void validate(const DistributionParams& p) {
+        if (!std::isfinite(p.coverage_percentage) ||
+            p.coverage_percentage < 0 || p.coverage_percentage > 100 ||
+            !std::isfinite(p.subdivision_percentage) ||
+            p.subdivision_percentage < 0 || p.subdivision_percentage > 100 ||
+            p.min_subdivision_size < 2 || p.max_subdivision_size < p.min_subdivision_size)
+            throw std::invalid_argument("Invalid polygon distribution parameters");
+    }
+
+    std::vector<ShapePermutation> make_operations(ShapeContext& ctx) {
+        validate(ctx.params);
+        Grid2D grid(ctx.total_elements);
+        const size_t side = grid.width();
+        std::vector<ShapePermutation> operations;
+        if (side < 2 || ctx.params.coverage_percentage == 0) return operations;
+
+        const double pi     = std::acos(-1.0);
+        const double center = double(side - 1) / 2;
+        const double radius = double(side) / 2 *
+                              std::sqrt(ctx.params.coverage_percentage / 100.0);
+
+        std::array<std::pair<double, double>, Sides> vertices;
+        for (size_t i = 0; i < Sides; ++i) {
+            const double angle = -pi / 2 + 2 * pi * double(i) / Sides;
+            vertices[i] = {center + radius * std::cos(angle),
+                           center + radius * std::sin(angle)};
+        }
+
+        std::vector<size_t> polygon_points;
+        std::vector<bool> included(grid.total(), false);
+        for (size_t y = 0; y < side; ++y) {
+            for (size_t x = 0; x < side; ++x) {
+                bool inside = false;
+                for (size_t i = 0, j = Sides - 1; i < Sides; j = i++) {
+                    const auto [xi, yi] = vertices[i];
+                    const auto [xj, yj] = vertices[j];
+                    const bool crosses = ((yi > double(y)) != (yj > double(y))) &&
+                        (double(x) < (xj - xi) * (double(y) - yi) / (yj - yi) + xi);
+                    if (crosses) inside = !inside;
+                }
+                if (inside) {
+                    const size_t point = grid.index(x, y);
+                    polygon_points.push_back(point);
+                    included[point] = true;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < Sides; ++i) {
+            const auto [x0, y0] = vertices[i];
+            const auto [x1, y1] = vertices[(i + 1) % Sides];
+            auto edge = grid.plot_line(static_cast<int>(std::lround(x0)),
+                                       static_cast<int>(std::lround(y0)),
+                                       static_cast<int>(std::lround(x1)),
+                                       static_cast<int>(std::lround(y1)));
+            for (size_t point : edge) {
+                if (!included[point]) {
+                    polygon_points.push_back(point);
+                    included[point] = true;
+                }
+            }
+        }
+        if (polygon_points.size() < 2) return operations;
+
+        auto add_pieces = [&](std::vector<size_t> points) {
+            std::sort(points.begin(), points.end(), [&](size_t a, size_t b) {
+                const double ax = double(a % side) - center;
+                const double ay = double(a / side) - center;
+                const double bx = double(b % side) - center;
+                const double by = double(b / side) - center;
+                const double angle_a = std::atan2(ay, ax);
+                const double angle_b = std::atan2(by, bx);
+                if (angle_a != angle_b) return angle_a < angle_b;
+                const double radius_a = ax * ax + ay * ay;
+                const double radius_b = bx * bx + by * by;
+                return radius_a == radius_b ? a < b : radius_a < radius_b;
+            });
+            for (size_t start = 0; start < points.size();) {
+                const size_t remaining = points.size() - start;
+                const size_t upper = std::min(ctx.params.max_subdivision_size, remaining);
+                const size_t lower = std::min(ctx.params.min_subdivision_size, upper);
+                const size_t count = lower == upper
+                    ? upper
+                    : static_cast<size_t>(ctx.prng.generate_range_u64(lower, upper));
+                std::vector<size_t> piece(points.begin() + start,
+                                          points.begin() + start + count);
+                add_shape_rotation(operations, std::move(piece), ctx.prng);
+                start += count;
+            }
+        };
+
+        if constexpr (Sides == 3) {
+            std::array<std::vector<size_t>, 3> sides;
+            for (size_t point : polygon_points) {
+                const double x = double(point % side), y = double(point / side);
+                size_t closest = 0;
+                double nearest = std::numeric_limits<double>::max();
+                for (size_t vertex = 0; vertex < vertices.size(); ++vertex) {
+                    const double dx = x - vertices[vertex].first;
+                    const double dy = y - vertices[vertex].second;
+                    const double distance = dx * dx + dy * dy;
+                    if (distance < nearest) { nearest = distance; closest = vertex; }
+                }
+                sides[closest].push_back(point);
+            }
+            for (const auto& side_points : sides) add_pieces(side_points);
+
+            std::sort(sides[1].begin(), sides[1].end());
+            std::sort(sides[2].begin(), sides[2].end());
+            const size_t paired = std::min(sides[1].size(), sides[2].size());
+            ShapePermutation exchange;
+            exchange.pairwise_swap = true;
+            exchange.indices.reserve(paired * 2);
+            for (size_t i = 0; i < paired; ++i) {
+                exchange.indices.push_back(sides[1][i]);
+                exchange.indices.push_back(sides[2][i]);
+            }
+            if (!exchange.indices.empty()) operations.push_back(std::move(exchange));
+
+            const int cx = static_cast<int>(std::lround(center));
+            const int cy = static_cast<int>(std::lround(center));
+            for (const auto& [vx, vy] : vertices) {
+                auto median = grid.plot_line(cx, cy, static_cast<int>(std::lround(vx)),
+                                             static_cast<int>(std::lround(vy)));
+                add_shape_rotation(operations, std::move(median), ctx.prng);
+            }
+        } else {
+            std::vector<Region> pending;
+            pending.push_back({polygon_points, 0, 0, side, side, 0});
+            while (!pending.empty()) {
+                Region region = std::move(pending.back());
+                pending.pop_back();
+                if (region.indices.size() < 2) continue;
+
+                const size_t left = region.width / 2;
+                const size_t top  = region.height / 2;
+                if (ctx.params.recursive_subdivisions &&
+                    region.depth < ctx.params.recursion_depth &&
+                    region.indices.size() > ctx.params.min_subdivision_size &&
+                    region.width > 1 && region.height > 1) {
+                    std::array<Region, 4> children{{
+                        {{}, region.x, region.y, left, top, region.depth + 1},
+                        {{}, region.x + left, region.y, region.width - left,
+                         top, region.depth + 1},
+                        {{}, region.x, region.y + top, left, region.height - top,
+                         region.depth + 1},
+                        {{}, region.x + left, region.y + top, region.width - left,
+                         region.height - top, region.depth + 1}}};
+                    for (size_t point : region.indices) {
+                        const size_t quadrant =
+                            (point % side >= region.x + left ? 1 : 0) +
+                            (point / side >= region.y + top  ? 2 : 0);
+                        children[quadrant].indices.push_back(point);
+                    }
+                    std::array<size_t, 4> order{0, 1, 2, 3};
+                    for (size_t i = order.size(); i > 1; --i) {
+                        const size_t j = ctx.prng.generate_range_u64(0, i - 1);
+                        std::swap(order[i - 1], order[j]);
+                    }
+                    size_t selected = static_cast<size_t>(
+                        std::ceil(4.0 * ctx.params.subdivision_percentage / 100.0));
+                    if (ctx.params.subdivision_percentage > 0)
+                        selected = std::max<size_t>(1, selected);
+                    for (size_t i = 0; i < selected; ++i)
+                        if (!children[order[i]].indices.empty())
+                            pending.push_back(std::move(children[order[i]]));
+                }
+                add_pieces(std::move(region.indices));
+            }
+        }
+        return operations;
+    }
+
+    void apply(container_t& data, ShapeContext& ctx, bool inverse) {
+        auto operations = make_operations(ctx);
+        apply_shape_permutations(data, operations, inverse);
+    }
+
+public:
+    explicit RegularPolygonTransform(const DistributionParams& params = DistributionParams())
+        : ShapeTransform(params) {}
+    void transform(container_t& data, ShapeContext& ctx) override { apply(data, ctx, false); }
+    void inverse_transform(container_t& data, ShapeContext& ctx) override { apply(data, ctx, true); }
+    std::string name() const override {
+        return "Polygon" + std::to_string(Sides) + "Transform";
+    }
+};
+
+using TriangleTransform = RegularPolygonTransform<3>;
+using PentagonTransform = RegularPolygonTransform<5>;
+using HexagonTransform  = RegularPolygonTransform<6>;
+using OctagonTransform  = RegularPolygonTransform<8>;
+using PolygonTransform  = HexagonTransform;
+```
+
+**End of h8.**
+
+---
+
+# h9 — Stealth-growth traits, operation tags, mixer packs
+
+> The two new terminal-stage traits at the end of the tag block are what **h10** uses for fix 1.
+
+```cpp
+template<size_t GrowthPercentage>
+struct StealthGrowth {
+    static_assert(GrowthPercentage <= 100000,
+                  "StealthGrowth percentage is unreasonably large");
+    static constexpr size_t percentage = GrowthPercentage;
+};
+
+template<typename T>
+struct stealth_growth_traits {
+    static constexpr bool   is  = false;
+    static constexpr size_t pct = 0;
+};
+template<size_t P>
+struct stealth_growth_traits<StealthGrowth<P>> {
+    static constexpr bool   is  = true;
+    static constexpr size_t pct = P;
+};
+
+enum class GrainOperationKind : uint8_t {
+    Scatter, Shuffle, Diffuse, Mix, MixRotateXor, HashChainMixer, Permute,
+    Rotate, Flip, Swap, BufferBitwiseTransform, BufferBitwiseTransform128,
+    RadixDictionaryTransform, ArithmeticNegate, ArithmeticAdd, ArithmeticSub,
+    ArithmeticMul, ArithmeticDiv, ByteSwap, ByteReverse, ByteRotate, WordSwap,
+    WordMix, TransformXorShift, TransformChaCha, TransformSbox, TransformPQC,
+    TransformChaCha20Poly1305, ChunkPermute, ChunkCascade, Cascade, Spiral,
+    Interleave, Entangle, FractalPermute
+};
+
+template<typename G, GrainOperationKind K>
+struct GrainOperationTag {
+    using grain_store = G;
+    static constexpr GrainOperationKind grain_kind = K;
+};
+
+template<typename T, typename = void>
+struct grain_operation_traits {
+    static constexpr bool is = false;
+    static constexpr GrainOperationKind kind = GrainOperationKind::Scatter;
+    using grain_store = GrainStore<>;
+};
+template<typename T>
+struct grain_operation_traits<T, std::void_t<decltype(T::grain_kind),
+                                             typename T::grain_store>> {
+    static constexpr bool is = true;
+    static constexpr GrainOperationKind kind = T::grain_kind;
+    using grain_store = typename T::grain_store;
+};
+
+#define GC_IS_OPERATION(T,K) \
+    (grain_operation_traits<T>::is && grain_operation_traits<T>::kind == GrainOperationKind::K)
+
+template<typename G, typename C>
+void apply_grain_stage(C& d) {
+    if constexpr (G::count) {
+        size_t b = bit_mode_to_size(d.global_mode());
+        if (b == 0 || b > 64)
+            throw std::invalid_argument("GrainStore requires scalar elements of 1..64 bits");
+        for (size_t i = 0; i < d.element_count(); ++i)
+            d.set_element(i, G::apply_at(d.get_element(i), b, i));
+    }
+}
+template<typename G, typename C>
+void inverse_grain_stage(C& d) {
+    if constexpr (G::count) {
+        size_t b = bit_mode_to_size(d.global_mode());
+        if (b == 0 || b > 64)
+            throw std::invalid_argument("GrainStore requires scalar elements of 1..64 bits");
+        for (size_t i = 0; i < d.element_count(); ++i)
+            d.set_element(i, G::inverse_at(d.get_element(i), b, i));
+    }
+}
+
+template<typename G = GrainStore<>> struct Scatter : GrainOperationTag<G, GrainOperationKind::Scatter> {};
+template<typename G = GrainStore<>> struct Shuffle : GrainOperationTag<G, GrainOperationKind::Shuffle> {};
+template<typename G = GrainStore<>> struct Diffuse : GrainOperationTag<G, GrainOperationKind::Diffuse> {};
+template<typename G = GrainStore<>> struct Mix     : GrainOperationTag<G, GrainOperationKind::Mix> {};
+template<typename G = GrainStore<>> struct MixRotateXor : GrainOperationTag<G, GrainOperationKind::MixRotateXor> {};
+
+// Sequential reversible value mixer. Its state is reproduced from the
+// operation-index-reseeded PRNG, so no process-local transform object is needed.
+template<typename G = GrainStore<>> struct HashChainMixer : GrainOperationTag<G, GrainOperationKind::HashChainMixer> {};
+
+template<typename G = GrainStore<>> struct Permute : GrainOperationTag<G, GrainOperationKind::Permute> {};
+template<typename G = GrainStore<>> struct Rotate  : GrainOperationTag<G, GrainOperationKind::Rotate> {};
+template<typename G = GrainStore<>> struct Flip    : GrainOperationTag<G, GrainOperationKind::Flip> {};
+template<typename G = GrainStore<>> struct Swap    : GrainOperationTag<G, GrainOperationKind::Swap> {};
+
+// Bitwise operation tags are declared after GrayCodeStyle/GrainStore.
+template<typename GrainPolicy = GrainStore<>> struct BitwiseNot          { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseRotL         { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseRotR         { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseReverse      { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseSwapNibbles  { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseGrayCode     { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseXor          { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseAnd          { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseOr           { using grain_store = GrainPolicy; };
+
+template<typename T> struct is_bitwise_not : std::false_type {};
+template<typename G> struct is_bitwise_not<BitwiseNot<G>> : std::true_type {};
+template<typename T> struct is_bitwise_rotl : std::false_type {};
+template<typename G> struct is_bitwise_rotl<BitwiseRotL<G>> : std::true_type {};
+template<typename T> struct is_bitwise_rotr : std::false_type {};
+template<typename G> struct is_bitwise_rotr<BitwiseRotR<G>> : std::true_type {};
+template<typename T> struct is_bitwise_reverse : std::false_type {};
+template<typename G> struct is_bitwise_reverse<BitwiseReverse<G>> : std::true_type {};
+template<typename T> struct is_bitwise_swap_nibbles : std::false_type {};
+template<typename G> struct is_bitwise_swap_nibbles<BitwiseSwapNibbles<G>> : std::true_type {};
+template<typename T> struct is_bitwise_gray : std::false_type {};
+template<typename G> struct is_bitwise_gray<BitwiseGrayCode<G>> : std::true_type {};
+template<typename T> struct is_bitwise_xor : std::false_type {};
+template<typename G> struct is_bitwise_xor<BitwiseXor<G>> : std::true_type {};
+template<typename T> struct is_bitwise_and : std::false_type {};
+template<typename G> struct is_bitwise_and<BitwiseAnd<G>> : std::true_type {};
+template<typename T> struct is_bitwise_or : std::false_type {};
+template<typename G> struct is_bitwise_or<BitwiseOr<G>> : std::true_type {};
+
+// MultiGrayCode applies a selected Gray-code family; its optional GrainStore
+// policy is a separate, deterministic per-element Gray-code stage.
+template<typename StyleList, bool UsePRNG = false, typename GrainPolicy = GrainStore<>>
+struct MultiGrayCode {
+    using style_list  = StyleList;
+    using grain_store = GrainPolicy;
+    static constexpr bool use_prng = UsePRNG;
+};
+template<typename T> struct is_multi_gray_code : std::false_type {};
+template<typename SL, bool UP, typename G>
+struct is_multi_gray_code<MultiGrayCode<SL, UP, G>> : std::true_type {};
+
+template<typename G = GrainStore<>> struct BufferBitwiseTransform    : GrainOperationTag<G, GrainOperationKind::BufferBitwiseTransform> {};
+template<typename G = GrainStore<>> struct BufferBitwiseTransform128 : GrainOperationTag<G, GrainOperationKind::BufferBitwiseTransform128> {};
+template<typename G = GrainStore<>> struct RadixDictionaryTransform  : GrainOperationTag<G, GrainOperationKind::RadixDictionaryTransform> {};
+
+template<typename G = GrainStore<>> struct ArithmeticNegate : GrainOperationTag<G, GrainOperationKind::ArithmeticNegate> {};
+template<typename G = GrainStore<>> struct ArithmeticAdd    : GrainOperationTag<G, GrainOperationKind::ArithmeticAdd> {};
+template<typename G = GrainStore<>> struct ArithmeticSub    : GrainOperationTag<G, GrainOperationKind::ArithmeticSub> {};
+template<typename G = GrainStore<>> struct ArithmeticMul    : GrainOperationTag<G, GrainOperationKind::ArithmeticMul> {};
+template<typename G = GrainStore<>> struct ArithmeticDiv    : GrainOperationTag<G, GrainOperationKind::ArithmeticDiv> {};
+
+template<typename G = GrainStore<>> struct ByteSwap    : GrainOperationTag<G, GrainOperationKind::ByteSwap> {};
+template<typename G = GrainStore<>> struct ByteReverse : GrainOperationTag<G, GrainOperationKind::ByteReverse> {};
+template<typename G = GrainStore<>> struct ByteRotate  : GrainOperationTag<G, GrainOperationKind::ByteRotate> {};
+template<typename G = GrainStore<>> struct WordSwap    : GrainOperationTag<G, GrainOperationKind::WordSwap> {};
+template<typename G = GrainStore<>> struct WordMix     : GrainOperationTag<G, GrainOperationKind::WordMix> {};
+
+template<typename G = GrainStore<>> struct TransformXorShift : GrainOperationTag<G, GrainOperationKind::TransformXorShift> {};
+// Legacy reversible quarter-round-like mixer; not RFC 8439 AEAD.
+template<typename G = GrainStore<>> struct TransformChaCha   : GrainOperationTag<G, GrainOperationKind::TransformChaCha> {};
+template<typename G = GrainStore<>> struct TransformSbox     : GrainOperationTag<G, GrainOperationKind::TransformSbox> {};
+using TransformAES = TransformSbox<>;   // source-compatibility alias; this is not AES
+
+template<typename G = GrainStore<>> struct TransformPQC : GrainOperationTag<G, GrainOperationKind::TransformPQC> {};
+// OpenSSL EVP authenticated-encryption terminal stage.
+template<typename G = GrainStore<>> struct TransformChaCha20Poly1305 : GrainOperationTag<G, GrainOperationKind::TransformChaCha20Poly1305> {};
+
+// FIX 1 support: match the terminal stages for ANY grain policy. Comparing
+// against the bare template-name (as v6.3 did) is ill-formed; comparing against
+// TransformPQC<> would silently miss TransformPQC<SomeGrain>. These traits agree
+// with what GC_IS_OPERATION already does in the dispatcher.
+template<typename T> struct is_pqc_terminal : std::false_type {};
+template<typename G> struct is_pqc_terminal<TransformPQC<G>> : std::true_type {};
+template<typename T> struct is_chacha_terminal : std::false_type {};
+template<typename G> struct is_chacha_terminal<TransformChaCha20Poly1305<G>> : std::true_type {};
+
+struct PushMode {};
+struct PopMode {};
+struct SwitchMode {};
+struct ModeCycle {};
+struct ModeFeedback {};
+
+template<typename G = GrainStore<>> struct ChunkPermute  : GrainOperationTag<G, GrainOperationKind::ChunkPermute> {};
+template<typename G = GrainStore<>> struct ChunkCascade  : GrainOperationTag<G, GrainOperationKind::ChunkCascade> {};
+template<typename G = GrainStore<>> struct Cascade       : GrainOperationTag<G, GrainOperationKind::Cascade> {};
+template<typename G = GrainStore<>> struct Spiral        : GrainOperationTag<G, GrainOperationKind::Spiral> {};
+template<typename G = GrainStore<>> struct Interleave    : GrainOperationTag<G, GrainOperationKind::Interleave> {};
+template<typename G = GrainStore<>> struct Entangle      : GrainOperationTag<G, GrainOperationKind::Entangle> {};
+template<typename G = GrainStore<>> struct FractalPermute : GrainOperationTag<G, GrainOperationKind::FractalPermute> {};
+
+template<typename... MixerTypes> struct Avalanche {};
+template<typename... MixerTypes> struct ChaosInject {};
+
+// Mixer contract: provide static apply(value, bits, key) and inverse(value, bits, key)
+// functions. Each must be a bijection modulo 2^bits. The pipeline selects mixer
+// types and repeat counts from its operation PRNG and regenerates the same schedule
+// during inversion.
+struct MixerXor {
+    static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+        return (v ^ key) & width_mask(bits);
+    }
+    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+        return apply(v, bits, key);
+    }
+};
+
+struct MixerAdd {
+    static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+        return (v + key) & width_mask(bits);
+    }
+    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+        return (v - key) & width_mask(bits);
+    }
+};
+
+struct MixerRotate {
+    static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+        if (bits <= 1) return v & width_mask(bits);
+        const unsigned r = static_cast<unsigned>(key % bits);
+        return r ? ((v << r) | (v >> (bits - r))) & width_mask(bits)
+                 : v & width_mask(bits);
+    }
+    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+        if (bits <= 1) return v & width_mask(bits);
+        const unsigned r = static_cast<unsigned>(key % bits);
+        return r ? ((v >> r) | (v << (bits - r))) & width_mask(bits)
+                 : v & width_mask(bits);
+    }
+};
+
+struct MixerMultiply {
+    static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+        const uint64_t mask = width_mask(bits);
+        return (v * ((key | 1ULL) & mask)) & mask;
+    }
+    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+        const uint64_t mask = width_mask(bits);
+        uint64_t odd = (key | 1ULL) & mask;
+        if (bits == 1) odd = 1;
+        uint64_t x = odd;
+        for (int i = 0; i < 6; ++i) x *= 2 - odd * x;
+        return (v * x) & mask;
+    }
+};
+
+template<typename... MixerTypes> struct BufferMixer {};
+template<typename... MixerTypes> struct DualBlockWeave {};
+template<typename... MixerTypes> struct InstructionCascade {};
+template<typename... MixerTypes> struct StateMachineMix {};
+template<typename... MixerTypes> struct LoopFusion {};
+template<typename... MixerTypes> struct BlockResonance {};
+
+template<typename T> struct mixer_transform_traits {
+    static constexpr int kind = 0;
+    using tuple = std::tuple<>;
+};
+
+using DefaultMixerTuple = std::tuple<MixerXor, MixerRotate, MixerAdd, MixerMultiply>;
+
+template<typename... M> struct mixer_transform_traits<BufferMixer<M...>> {
+    static constexpr int kind = 1;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<DualBlockWeave<M...>> {
+    static constexpr int kind = 2;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<StateMachineMix<M...>> {
+    static constexpr int kind = 3;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<LoopFusion<M...>> {
+    static constexpr int kind = 4;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<BlockResonance<M...>> {
+    static constexpr int kind = 5;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<Avalanche<M...>> {
+    static constexpr int kind = 6;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<ChaosInject<M...>> {
+    static constexpr int kind = 7;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+template<typename... M> struct mixer_transform_traits<InstructionCascade<M...>> {
+    static constexpr int kind = 8;
+    using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
+};
+
+// Explicit names for default mixer packs. Existing source that previously used
+// bare tags must now spell DualBlockWeave<>, BufferMixer<>, etc.
+using DefaultDualBlockWeave     = DualBlockWeave<>;
+using DefaultBufferMixer        = BufferMixer<>;
+using DefaultStateMachineMix    = StateMachineMix<>;
+using DefaultLoopFusion         = LoopFusion<>;
+using DefaultBlockResonance     = BlockResonance<>;
+using DefaultAvalanche          = Avalanche<>;
+using DefaultChaosInject        = ChaosInject<>;
+using DefaultInstructionCascade = InstructionCascade<>;
+
+// Plain (non-template) tags. The grain-capable upgrade discussed separately is
+// NOT part of this bug-fix revision; these keep their v6.3 spelling.
+struct ParallelScatter {};
+struct ParallelShuffle {};
+struct ParallelDiffuse {};
+
+struct NoiseWhite {};
+struct NoisePink {};
+struct NoiseBrown {};
+struct NoiseGaussian {};
+struct NoiseImpulse {};
+struct NoiseQuantum {};
+struct NoiseAdaptive {};
+struct NoiseStructured {};
+struct NoiseChaotic {};
+
+// Advanced geometric and mathematical transforms from the v6.2 pipeline.
+struct SpiralTransform {};
+struct VoronoiTransform {};
+struct FractalTransform {};
+struct MobiusTransform {};
+struct HyperbolicTransform {};
+struct NestedSubdivide {};
+struct StripBandWeave {};
+
+// ============================================================================
+// File Chunk for Streaming
+// ============================================================================
+struct FileChunk {
+    std::string filename;
+    uint64_t file_offset;
+    uint64_t chunk_size;
+    uint64_t original_offset;
+    uint64_t chunk_id;
+    std::vector<uint8_t> data;
+    bool     is_complete;
+    uint64_t priority;
+
+    FileChunk()
+        : file_offset(0), chunk_size(0), original_offset(0),
+          chunk_id(0), is_complete(false), priority(0) {}
+};
+```
+
+**End of h9.**
+
+---
+
+# h10 — GeneticCipherT: terminal asserts (fix 1), members, streaming, core helpers
+
+```cpp
+// ============================================================================
+// Main Genetic Cipher Class with Full Streaming Support
+// ============================================================================
+// ModeList (see BitModeList) is the set of lane widths the mode-stack operations
+// choose from; GeneticCipher<...> below keeps the original signature and uses the
+// default list.
+template<typename ModeList, BitMode InitialMode, typename... Operations>
+class GeneticCipherT {
+private:
+    static_assert(ModeList::count > 0, "ModeList must not be empty");
+
+    // FIX 1: v6.3 wrote std::is_same_v<Operations, TransformPQC>. TransformPQC is
+    // a class template, so a bare template-name is not a valid type argument and
+    // the expression is ill-formed on every instantiation. The traits from h9
+    // match any grain policy, which is exactly what GC_IS_OPERATION does below.
+    static constexpr size_t pqc_transform_count =
+        (size_t{0} + ... + (is_pqc_terminal<Operations>::value ? 1 : 0));
+
+    static constexpr bool pqc_transform_is_last = [] {
+        if constexpr (sizeof...(Operations) == 0) return false;
+        else return is_pqc_terminal<
+            std::tuple_element_t<sizeof...(Operations) - 1,
+                                 std::tuple<Operations...>>>::value;
+    }();
+
+    static_assert(pqc_transform_count == 0 || pqc_transform_count == 1,
+                  "TransformPQC may appear only once");
+    static_assert(pqc_transform_count == 0 || pqc_transform_is_last,
+                  "TransformPQC must be the final operation");
+
+    static constexpr size_t chacha_aead_count =
+        (size_t{0} + ... + (is_chacha_terminal<Operations>::value ? 1 : 0));
+
+    static constexpr bool chacha_aead_is_last = [] {
+        if constexpr (sizeof...(Operations) == 0) return false;
+        else return is_chacha_terminal<
+            std::tuple_element_t<sizeof...(Operations) - 1,
+                                 std::tuple<Operations...>>>::value;
+    }();
+
+    static_assert(chacha_aead_count == 0 || chacha_aead_count == 1,
+                  "TransformChaCha20Poly1305 may appear only once");
+    static_assert(chacha_aead_count == 0 || chacha_aead_is_last,
+                  "TransformChaCha20Poly1305 must be the final operation");
+    static_assert(pqc_transform_count == 0 || chacha_aead_count == 0,
+                  "Select only one terminal authenticated-encryption stage");
+
+    CryptographicPRNG  m_prng;
+    EncryptionSettings m_settings;
+    container_t        m_data;
+    std::vector<uint8_t> m_user_password;
+    std::vector<uint8_t> m_electronic_password;
+
+    pqc::PKey m_pqc_public_key;
+    pqc::PKey m_pqc_private_key;
+
+    std::array<uint8_t, 32> m_chacha20_poly1305_key{};
+    std::vector<uint8_t>    m_chacha20_poly1305_aad;
+    size_t m_chacha_original_element_count = 0;
+    bool   m_has_chacha20_poly1305_key     = false;
+
+    std::vector<std::unique_ptr<ShapeTransform>> m_custom_transforms;
+    std::vector<BitMode> m_mode_stack;
+    std::array<std::vector<BitMode>, sizeof...(Operations) + 1> m_mode_history;
+
+    StealthStorage   m_stealth;
+    DirectoryManager m_directory;
+
+    // Streaming file management
+    struct PendingFileInfo {
+        std::string filename;
+        std::string original_path;
+        uint64_t file_size;
+        uint64_t bytes_processed;
+        uint64_t total_chunks;
+        uint64_t file_hash;
+        FileAccessMode access_mode;
+        std::vector<uint64_t> chunk_offsets;   // For RANDOM_CHUNK mode
+        size_t next_chunk_index;
+
+        PendingFileInfo()
+            : file_size(0), bytes_processed(0), total_chunks(0), file_hash(0),
+              access_mode(FileAccessMode::SEQUENTIAL), next_chunk_index(0) {}
+    };
+
+    std::unordered_map<std::string, PendingFileInfo> m_pending_files;
+    uint64_t    m_current_encrypted_offset;
+    std::ofstream m_output_stream;
+    std::string m_current_output_file;
+    mutable std::mutex m_encrypt_mutex;
+
+    BitMode current_mode() const {
+        return m_mode_stack.empty() ? m_settings.bit_mode : m_mode_stack.back();
+    }
+
+    // ========================================================================
+    // Streaming File Chunk Retrieval Methods
+    // ========================================================================
+    static void read_chunk_or_throw(FileChunk& chunk, const std::string& path) {
+        if (chunk.file_offset >
+            static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            throw std::length_error("Chunk offset exceeds stream limits");
+        if (chunk.chunk_size >
+            static_cast<size_t>(std::numeric_limits<std::streamsize>::max()))
+            throw std::length_error("Chunk size exceeds stream limits");
+
+        std::ifstream file(path, std::ios::binary);
+        if (!file.is_open()) throw std::runtime_error("Cannot open input file: " + path);
+        file.seekg(static_cast<std::streamoff>(chunk.file_offset), std::ios::beg);
+        if (!file) throw std::runtime_error("Cannot seek input file: " + path);
+        chunk.data.resize(chunk.chunk_size);
+        auto requested = static_cast<std::streamsize>(chunk.chunk_size);
+        file.read(reinterpret_cast<char*>(chunk.data.data()), requested);
+        if (file.gcount() != requested)
+            throw std::runtime_error("Incomplete chunk read: " + path);
+    }
+
+    std::vector<FileChunk> get_next_chunks_sequential() {
+        std::vector<FileChunk> chunks;
+        static uint64_t global_chunk_id = 0;
+        for (auto& [filename, info] : m_pending_files) {
+            if (info.bytes_processed < info.file_size &&
+                chunks.size() < MAX_CONCURRENT_CHUNKS) {
+                FileChunk chunk;
+                chunk.filename        = info.filename;
+                chunk.file_offset     = info.bytes_processed;
+                chunk.chunk_size      = std::min(m_settings.chunk_size,
+                                                 info.file_size - info.bytes_processed);
+                chunk.original_offset = info.bytes_processed;
+                chunk.chunk_id        = global_chunk_id++;
+                chunk.is_complete     = (info.bytes_processed + chunk.chunk_size >= info.file_size);
+                chunk.priority        = 1;
+                read_chunk_or_throw(chunk, info.original_path);
+                info.bytes_processed += chunk.data.size();
+                chunks.push_back(std::move(chunk));
+            }
+        }
+        return chunks;
+    }
+
+    std::vector<FileChunk> get_next_chunks_interleaved() {
+        std::vector<FileChunk> chunks;
+        static uint64_t global_chunk_id = 0;
+        static size_t   current_file_index = 0;
+
+        std::vector<std::string> active_files;
+        for (const auto& [filename, info] : m_pending_files)
+            if (info.bytes_processed < info.file_size)
+                active_files.push_back(filename);
+        if (active_files.empty()) return chunks;
+
+        for (size_t i = 0; i < std::min(MAX_CONCURRENT_CHUNKS, active_files.size()); ++i) {
+            const auto& filename =
+                active_files[(current_file_index + i) % active_files.size()];
+            auto& info = m_pending_files[filename];
+            if (info.bytes_processed < info.file_size) {
+                FileChunk chunk;
+                chunk.filename        = info.filename;
+                chunk.file_offset     = info.bytes_processed;
+                chunk.chunk_size      = std::min(m_settings.chunk_size,
+                                                 info.file_size - info.bytes_processed);
+                chunk.original_offset = info.bytes_processed;
+                chunk.chunk_id        = global_chunk_id++;
+                chunk.is_complete     = (info.bytes_processed + chunk.chunk_size >= info.file_size);
+                chunk.priority        = 1;
+                read_chunk_or_throw(chunk, info.original_path);
+                info.bytes_processed += chunk.data.size();
+                chunks.push_back(std::move(chunk));
+            }
+        }
+        current_file_index = (current_file_index + 1) % active_files.size();
+        return chunks;
+    }
+
+    std::vector<FileChunk> get_next_chunks_random() {
+        std::vector<FileChunk> chunks;
+        static uint64_t global_chunk_id = 0;
+        for (auto& [filename, info] : m_pending_files) {
+            if (info.next_chunk_index < info.total_chunks &&
+                chunks.size() < MAX_CONCURRENT_CHUNKS) {
+                if (info.chunk_offsets.empty()) {
+                    info.total_chunks = info.file_size / m_settings.chunk_size +
+                        (info.file_size % m_settings.chunk_size != 0 ? 1 : 0);
+                    info.chunk_offsets.resize(info.total_chunks);
+                    for (uint64_t i = 0; i < info.total_chunks; ++i)
+                        info.chunk_offsets[i] = i * m_settings.chunk_size;
+                    // Fisher-Yates shuffle using PRNG
+                    for (uint64_t i = info.total_chunks - 1; i > 0; --i) {
+                        uint64_t j = m_prng.generate_range_u64(0, i);
+                        std::swap(info.chunk_offsets[i], info.chunk_offsets[j]);
+                    }
+                }
+                FileChunk chunk;
+                chunk.filename        = info.filename;
+                chunk.file_offset     = info.chunk_offsets[info.next_chunk_index];
+                chunk.chunk_size      = std::min(m_settings.chunk_size,
+                                                 info.file_size - chunk.file_offset);
+                chunk.original_offset = chunk.file_offset;
+                chunk.chunk_id        = global_chunk_id++;
+                chunk.is_complete     = (info.next_chunk_index + 1 >= info.total_chunks);
+                chunk.priority        = m_prng.generate_range_u64(1, 100);
+                read_chunk_or_throw(chunk, info.original_path);
+                info.next_chunk_index++;
+                chunks.push_back(std::move(chunk));
+            }
+        }
+        return chunks;
+    }
+
+    std::vector<FileChunk> get_next_chunks_priority() {
+        std::vector<FileChunk> chunks;
+        static uint64_t global_chunk_id = 0;
+
+        // Build priority queue based on remaining file size (largest first)
+        using PriorityPair = std::pair<uint64_t, std::string>;
+        std::priority_queue<PriorityPair> priority_queue;
+        for (const auto& [filename, info] : m_pending_files) {
+            if (info.bytes_processed < info.file_size) {
+                uint64_t remaining = info.file_size - info.bytes_processed;
+                priority_queue.emplace(remaining, filename);
+            }
+        }
+        while (!priority_queue.empty() && chunks.size() < MAX_CONCURRENT_CHUNKS) {
+            auto [priority, filename] = priority_queue.top();
+            priority_queue.pop();
+            auto& info = m_pending_files[filename];
+            if (info.bytes_processed < info.file_size) {
+                FileChunk chunk;
+                chunk.filename        = info.filename;
+                chunk.file_offset     = info.bytes_processed;
+                chunk.chunk_size      = std::min(m_settings.chunk_size,
+                                                 info.file_size - info.bytes_processed);
+                chunk.original_offset = info.bytes_processed;
+                chunk.chunk_id        = global_chunk_id++;
+                chunk.is_complete     = (info.bytes_processed + chunk.chunk_size >= info.file_size);
+                chunk.priority        = priority;
+                read_chunk_or_throw(chunk, info.original_path);
+                info.bytes_processed += chunk.data.size();
+                chunks.push_back(std::move(chunk));
+            }
+        }
+        return chunks;
+    }
+
+    // ========================================================================
+    // Reversible Operation Core
+    // ========================================================================
+    //
+    // Design rule: every operation must be a bijection on the element vector for
+    // a given keystream. Before each operation - during encryption and during
+    // decryption alike - the PRNG is reseeded with a token derived from that
+    // operation's position in the Operations pack (see run_forward/run_inverse).
+    // Forward and inverse therefore see identical randomness, so an inverse only
+    // has to undo the maths and never has to rewind the stream.
+    // ========================================================================
+    static uint64_t element_mask(size_t bits) {
+        return (bits >= 64) ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
+    }
+
+    static uint64_t random_element_value(CryptographicPRNG& prng, size_t bits,
+                                         bool nonzero = false) {
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("Random element width must be 1..64 bits");
+        const uint64_t mask = element_mask(bits);
+        uint64_t value;
+        if (bits == 64) {
+            // Avoid overflow in generate_range_u64(0, UINT64_MAX).
+            value = prng.generate_u64();
+        } else {
+            value = prng.generate_range_u64(0, mask);
+        }
+        if (nonzero && value == 0) value = 1;
+        return value;
+    }
+
+    static uint64_t random_odd_element_value(CryptographicPRNG& prng, size_t bits) {
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("Odd multiplier width must be 1..64 bits");
+        const uint64_t mask = element_mask(bits);
+        return (random_element_value(prng, bits) | 1ULL) & mask;
+    }
+
+    // Multiplicative inverse modulo 2^64 for odd a (Newton iteration, doubles bits).
+    static uint64_t mod_inverse_odd(uint64_t a) {
+        uint64_t x = a;
+        for (int i = 0; i < 6; ++i) x *= 2 - a * x;
+        return x;
+    }
+
+    // Rotations must stay inside the element width: a 64-bit std::rotl followed by
+    // masking silently discards bits for narrow modes (1/2/3/4/5/6/8/16/32).
+    static uint64_t rotl_within(uint64_t v, unsigned r, size_t bits) {
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("rotl_within requires a 1..64-bit width");
+        r %= static_cast<unsigned>(bits);
+        if (r == 0) return v;
+        uint64_t mask = element_mask(bits);
+        v &= mask;
+        return ((v << r) | (v >> (bits - r))) & mask;
+    }
+
+    static uint64_t rotr_within(uint64_t v, unsigned r, size_t bits) {
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("rotr_within requires a 1..64-bit width");
+        r %= static_cast<unsigned>(bits);
+        if (r == 0) return v;
+        uint64_t mask = element_mask(bits);
+        v &= mask;
+        return ((v >> r) | (v << (bits - r))) & mask;
+    }
+
+    static uint64_t reverse_bits_width(uint64_t value, size_t bits) {
+        uint64_t out = 0;
+        for (size_t i = 0; i < bits; ++i)
+            out |= ((value >> i) & 1ULL) << (bits - 1 - i);
+        return out & element_mask(bits);
+    }
+
+    static uint64_t gray_decode_width(uint64_t value, size_t bits) {
+        uint64_t out = value & element_mask(bits);
+        for (unsigned shift = 1; shift < bits; shift <<= 1) out ^= out >> shift;
+        return out & element_mask(bits);
+    }
+
+    static uint64_t undo_xorshift_right_width(uint64_t value, unsigned shift,
+                                              size_t bits) {
+        value &= element_mask(bits);
+        uint64_t out = value;
+        for (unsigned s = shift; s < bits; s += shift) out ^= value >> s;
+        return out & element_mask(bits);
+    }
+
+    template<typename Tuple, size_t I = 0>
+    static uint64_t dispatch_mixer(size_t selected, uint64_t value, size_t bits,
+                                   uint64_t key, bool inverse) {
+        if constexpr (I < std::tuple_size_v<Tuple>) {
+            if (selected == I) {
+                using Mixer = std::tuple_element_t<I, Tuple>;
+                static_assert(requires(uint64_t v, size_t w, uint64_t k) {
+                    { Mixer::apply(v, w, k) }   -> std::convertible_to<uint64_t>;
+                    { Mixer::inverse(v, w, k) } -> std::convertible_to<uint64_t>;
+                }, "Mixer types must provide static apply(value,bits,key) and inverse(value,bits,key)");
+                return inverse ? Mixer::inverse(value, bits, key)
+                               : Mixer::apply(value, bits, key);
+            }
+            return dispatch_mixer<Tuple, I + 1>(selected, value, bits, key, inverse);
+        } else {
+            throw std::logic_error("Mixer selection is outside the configured mixer pack");
+        }
+    }
+
+    template<typename Tuple>
+    void apply_mixer_chain(uint64_t& value, size_t bits, bool inverse) {
+        static_assert(std::tuple_size_v<Tuple> > 0, "Mixer pack must not be empty");
+        struct Step { size_t type; uint64_t key; };
+        const size_t rounds = static_cast<size_t>(m_prng.generate_range_u64(1, 3));
+        std::array<Step, 3> schedule{};
+        for (size_t r = 0; r < rounds; ++r) {
+            schedule[r].type = static_cast<size_t>(
+                m_prng.generate_range_u64(0, std::tuple_size_v<Tuple> - 1));
+            schedule[r].key = m_prng.generate_u64();
+        }
+        if (!inverse) {
+            for (size_t r = 0; r < rounds; ++r)
+                value = dispatch_mixer<Tuple>(schedule[r].type, value, bits,
+                                              schedule[r].key, false);
+        } else {
+            for (size_t r = rounds; r-- > 0;)
+                value = dispatch_mixer<Tuple>(schedule[r].type, value, bits,
+                                              schedule[r].key, true);
+        }
+        value &= element_mask(bits);
+    }
+
+    static u128 reverse_bits_128(u128 value) {
+        u128 out{};
+        for (unsigned i = 0; i < 128; ++i) {
+            const uint64_t bit = i < 64 ? ((value.lo >> i) & 1ULL)
+                                        : ((value.hi >> (i - 64)) & 1ULL);
+            if (bit) {
+                const unsigned dst = 127 - i;
+                if (dst < 64) out.lo |= uint64_t{1} << dst;
+                else          out.hi |= uint64_t{1} << (dst - 64);
+            }
+        }
+        return out;
+    }
+
+    static uint64_t mix64(uint64_t z) {
+        z += 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+
+    // Inverse of y = x ^ (x << k), rebuilt from the low bits upward.
+    static uint64_t undo_xorshift_left(uint64_t y, unsigned k) {
+        uint64_t x = 0;
+        for (unsigned i = 0; i < 64; ++i) {
+            uint64_t prev = (i >= k) ? ((x >> (i - k)) & 1ULL) : 0ULL;
+            if (((y >> i) & 1ULL) ^ prev) x |= (1ULL << i);
+        }
+        return x;
+    }
+
+    // Width-bounded inverse of y = x ^ ((x << k) & mask). Reconstructs only
+    // the active logical element bits, avoiding an implicit 64-bit inverse.
+    static uint64_t undo_xorshift_left_width(uint64_t y, unsigned k, size_t bits) {
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("xorshift width must be 1..64 bits");
+        if (k == 0) return y & element_mask(bits);
+        const uint64_t mask = element_mask(bits);
+        y &= mask;
+        uint64_t x = 0;
+        for (size_t i = 0; i < bits; ++i) {
+            const uint64_t previous = (i >= k) ? ((x >> (i - k)) & 1ULL) : 0ULL;
+            if (((y >> i) & 1ULL) ^ previous) x |= (uint64_t{1} << i);
+        }
+        return x & mask;
+    }
+
+    // Inverse of y = x ^ (x >> k), rebuilt from the high bits downward.
+    static uint64_t undo_xorshift_right(uint64_t y, unsigned k) {
+        uint64_t x = 0;
+        for (int i = 63; i >= 0; --i) {
+            uint64_t next = (i + static_cast<int>(k) < 64)
+                          ? ((x >> (i + k)) & 1ULL) : 0ULL;
+            if (((y >> i) & 1ULL) ^ next) x |= (1ULL << i);
+        }
+        return x;
+    }
+
+    // Inverse of y = x + (x >> k): strictly increasing, solved by contraction.
+    static uint64_t undo_add_shift_right(uint64_t y, unsigned k) {
+        uint64_t x = y;
+        for (int i = 0; i < 80; ++i) x = y - (x >> k);
+        return x;
+    }
+
+    // ------------------------------------------------------------------------
+    // Permutation helpers
+    // ------------------------------------------------------------------------
+    // out[perm[i]] = in[i]. With a non-empty GrainPolicy each value is also
+    // Gray-coded for the position it lands in (perm[i]); the default empty policy
+    // is a pure permutation, so existing call sites are unchanged.
+    template<typename GrainPolicy = GrainStore<>>
+    void perm_apply(container_t& d, const std::vector<uint64_t>& perm) {
+        const size_t n = perm.size();
+        size_t bits = 0;
+        if constexpr (GrainPolicy::count != 0) {
+            bits = bit_mode_to_size(d.global_mode());
+            if (bits == 0 || bits > 64)
+                throw std::invalid_argument("GrainStore requires 1..64-bit elements");
+        }
+        std::vector<uint64_t> vals(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t v = d.get_element(i);
+            if constexpr (GrainPolicy::count != 0)
+                v = GrainPolicy::apply_at(v, bits, perm[i]);
+            vals[perm[i]] = v;
+        }
+        for (size_t i = 0; i < n; ++i) d.set_element(i, vals[i]);
+    }
+
+    // in[i] = out[perm[i]]; exact inverse of perm_apply with the same GrainPolicy.
+    template<typename GrainPolicy = GrainStore<>>
+    void perm_unapply(container_t& d, const std::vector<uint64_t>& perm) {
+        const size_t n = perm.size();
+        size_t bits = 0;
+        if constexpr (GrainPolicy::count != 0) {
+            bits = bit_mode_to_size(d.global_mode());
+            if (bits == 0 || bits > 64)
+                throw std::invalid_argument("GrainStore requires 1..64-bit elements");
+        }
+        std::vector<uint64_t> vals(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t v = d.get_element(perm[i]);
+            if constexpr (GrainPolicy::count != 0)
+                v = GrainPolicy::inverse_at(v, bits, perm[i]);
+            vals[i] = v;
+        }
+        for (size_t i = 0; i < n; ++i) d.set_element(i, vals[i]);
+    }
+
+    std::vector<uint64_t> fisher_yates(size_t n) {
+        std::vector<uint64_t> perm(n);
+        for (size_t i = 0; i < n; ++i) perm[i] = static_cast<uint64_t>(i);
+        for (size_t i = n; i-- > 1;) {
+            size_t j = m_prng.generate_range_u64(0, i);
+            std::swap(perm[i], perm[j]);
+        }
+        return perm;
+    }
+```
+
+**End of h10 — the class is still open.** h11 continues directly inside `GeneticCipherT`.
+
+---
+
+## Continue
+
+Reply **continue** for **h11–h15**:
+
+| Section | Contents |
+|---|---|
+| **h11** | Geometric permutation makers (`make_spiral/voronoi/fractal/mobius/hyperbolic/strip`), `apply_permutation` / **`unapply_permutation` — fix 7 lands here**, geometric apply/unapply pairs, GF(2⁸) helpers and the AES S-box tables |
+| **h12** | `apply_scatter`/`shuffle`/`diffuse`/`mix`, `MixRotateXor`, `HashChainMixer`, permute/rotate/flip/swap, the full bitwise family, `MultiGrayCode` |
+| **h13** | Buffer bitwise (scalar + 128), radix dispatch, arithmetic family, byte/word family, xorshift / legacy-ChaCha / S-box |
+| **h14** | Mode-stack ops, chunk ops, advanced ops, mixer-pack ops, parallel ops, noise family, `apply_transform`, PQC/ChaCha seal & open, StealthGrowth apply/unapply |
+| **h15** | Dispatch (`apply_operation` / `apply_reverse_operation` and both `_impl` chains), keystream control with **fix 3's `bulk_guard` wired into `run_forward`/`run_inverse`**, public API, file I/O, closing alias and `#endif` |
+
+Two notes on this batch. The `is_pqc_terminal` / `is_chacha_terminal` traits in h9 are new code, not in your original — they replace an ill-formed construct rather than merely re-spelling it, and they make the asserts agree with the dispatcher for any grain policy. And the plain tags in h9 (`NoiseWhite`, `ParallelScatter`, `SpiralTransform`, …) deliberately keep their non-template v6.3 form; the grain-capable upgrade we discussed is a separate change and is not folded into this bug-fix listing.
+
+Still uncompiled — no tool budget. When you assemble h1–h15, the first check worth running is a `GeneticCipher<BitMode::BYTE, Scatter<>, Diffuse<>, Mix<>>` round-trip: it exercises fix 1 (instantiation at all), fixes 2–4 (bulk window), and fix 8 in a single pass.
+
