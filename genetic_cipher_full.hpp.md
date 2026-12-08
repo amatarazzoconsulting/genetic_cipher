@@ -1,1934 +1,2588 @@
+## Bugs fixed in this listing
 
-# genetic_cipher v7.0 — Complete Implementation
-## A proposed version out from AI. Needs editing
+| # | Defect | Severity | Fix |
+|---|--------|----------|-----|
+| 1 | `std::is_same_v<Operations, TransformPQC>` passes a **template-name** where a type is required (4 sites) | **Compile blocker** — breaks every instantiation | Spell `TransformPQC<>` / `TransformChaCha20Poly1305<>` |
+| 2 | `begin_bulk()` guarded only by an atomic flag while `m_bulk`/`m_bulk_masks` are plain members | Data race, two threads corrupt the window | Mutex held for the whole window + owner-thread id |
+| 3 | `begin_bulk()` … `end_bulk()` not exception-safe — a throw between them leaves the window open forever | Deadlock after any transform error | RAII `bulk_guard`, used by `run_forward`/`run_inverse` |
+| 4 | `end_bulk()` uses `exchange(false)`, so any caller can close another's window | Silent write-back at the wrong time | Owner check; non-owner path is a no-op |
+| 5 | `read_tagged_chunk()` reads node bytes with no `m_list_mutex` | Race vs. concurrent mutation | Shared lock |
+| 6 | `tag_node()` writes `node->tag` under `m_tag_mutex` only, while `snapshot_segments()` reads it under `m_list_mutex` | Race | Consistent lock order list → map → tag |
+| 7 | `unapply_permutation()` zero-initialises the inverse vector; a short `perm` silently maps several slots to 0 | Data loss if ever called with a partial permutation | Identity-initialise, then overwrite |
+| 8 | `set_element_locked()` grows `node->size_bytes` without updating `m_total_bytes` | `total_bytes()` / `to_bytes()` under-report | Accounting corrected |
+| 9 | `StealthStorage::blend_into_container()` resizes to exactly `stealth_size`, then random chunks fragment the free space | Throws "could not allocate non-overlapping scatter ranges" | Contiguous reserve zone that random placement never targets |
 
-**Verification note first:** I assembled the full header in the sandbox (1,365 lines, all sections written), but the sandbox only has g++ 8.3 (no C++20), so a full compile test wasn't possible, and my final structural check ran against a stale file snapshot after a sandbox filesystem reset — its "missing symbols" output is unreliable. Treat this as **compile-unverified**: build with `g++-12`/`clang++-16`, `-std=c++20`, your real `pqc_crypto.hpp`, and OpenSSL ≥ 3.2 before trusting it.
-
-Because of output limits, I'm delivering this with the continue method you asked for: **Part 1 below contains every new/changed component in full**. Everything not shown is carried over **verbatim from your v6.3 header** (the carry-over manifest at the end lists exactly what). Say **continue** and Part 2 will emit the remaining verbatim blocks assembled into the single final file.
-
----
-
-## What changed vs. your original — summary
-
-| # | Feature | Where |
-|---|---------|-------|
-| 1 | Container as directory entity (memory + file form, same API) | `container_t::flush()/reload()/set_backing_path()`, file-form ctor |
-| 2 | Bulk-window race **fixed** (mutex held across whole window + owner thread) | `begin_bulk/end_bulk/m_bulk_mutex/m_bulk_owner` |
-| 3 | **GrainStore on all requested ops** (your latest requirement) | 19 tags templated + `GrainedShape<Base,G>` wrappers for the 6 math transforms + generic dispatch |
-| 4 | Stream input / serialization, type tokens, mean-XOR & nibble codecs | `stream_serializer`, `type_registry`, `mean_xor_codec`, `nibble_codec` |
-| 5 | Template-first byte-code engine with explicit format contract | `cipher_opcode`, `bytecode_format`, `cipher_engine` |
-| 6 | Flush / callback / wait / status-loop API | `set_done_callback`, `processing()`, `continue_wait(ms)`, `wait()`, `close_package()` |
-| 7 | Async multi-container encrypt/decrypt with job handle | `encrypt_async(vector<container_t*>)`, `async_job` |
-| 8 | Automatic stealth service, end-of-frame blending | `set_stealth_payload`, `apply_stealth_overlay` (after all transforms), `remove_stealth_overlay` (before inverses) |
-| 9 | `genetic_pool` per your spec, adapted to the real header signature | `pool_cipher_spec`, `expand`, shared-container binding, **recorded replay schedule** so decrypt mirrors encrypt |
-
-Key design decisions on your open questions:
-- **"Signature"** = cheap format identifier (`serialization_token`); integrity stays with the keyed cipher layers. Picked one, as your notes demanded.
-- **Pool ↔ header mismatch resolved**: your header is `GeneticCipherT<ModeList, InitialMode, Operations...>`, so `expand` produces `GeneticCipherT<M, BitMode::BYTE, Ts...>` and members are **bound to the pool's container** via `bind_container()` — one shared container, as specified.
-- **Replay enforced, not just documented**: the pool records `(member, rounds, grain)` during encrypt and replays it last-to-first during decrypt. This fixes a real bug in your draft pool (PRNG-selected member order can't be regenerated identically in reverse).
-- **`continue_wait` only yields**; the worker thread owns pipeline progression.
-- **Byte code selects among compile-time-instantiated pipelines** — no runtime vtable ciphers; the format is the provider contract.
+Version stays **6.3.0** — none of these change the archive wire format, so existing files still load.
 
 ---
 
-## Part 1 — New and changed code (complete)
-
-### 1A. Settings additions (inside `EncryptionSettings`, keep all original fields)
+# h1 — Preamble, width model, mode lists, settings
 
 ```cpp
-    // --- v7 additions -------------------------------------------------------
-    bool enable_stealth_overlay = false;         // automatic stealth service
-    std::string container_backing_path;          // directory-entity file form
-    size_t async_workers = 1;                    // encrypt_async worker count
+// genetic_cipher.hpp
+// MIT License
+// Copyright (c) 2026 Anthony Matarazzo
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+#ifndef GENETIC_CIPHER_HPP
+#define GENETIC_CIPHER_HPP
+
+#include "pqc_crypto.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <concepts>
+#include <condition_variable>
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <queue>
+#include <random>
+#include <shared_mutex>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace genetic_cipher {
+
+namespace fs = std::filesystem;
+
+// Alignment-safe scalar read: casting an arbitrary byte pointer to uint64_t* is
+// undefined behaviour on strict-alignment targets, so copy instead.
+template<typename T>
+inline T read_pod(const uint8_t*& p) {
+    T value{};
+    std::memcpy(&value, p, sizeof(T));
+    p += sizeof(T);
+    return value;
+}
+
+// ============================================================================
+// Byte Span Aliases
+// ============================================================================
+using byte_span       = std::span<uint8_t>;
+using const_byte_span = std::span<const uint8_t>;
+
+// Maximum number of file chunks pulled per streaming batch
+constexpr size_t MAX_CONCURRENT_CHUNKS = 16;
+
+// ============================================================================
+// Version Information
+// ============================================================================
+// The bug fixes in this revision do not alter the archive wire format, so the
+// version is unchanged and previously written archives still load.
+constexpr uint32_t VERSION_MAJOR = 6;
+constexpr uint32_t VERSION_MINOR = 3;
+constexpr uint32_t VERSION_PATCH = 0;
+
+// ============================================================================
+// Bit Access Modes
+// ============================================================================
+enum class BitMode : uint8_t {
+    BIT_1  = 1,
+    BIT_2  = 2,
+    BIT_3  = 3,
+    NIBBLE = 4,
+    BIT_5  = 5,
+    BIT_6  = 6,
+    BYTE   = 8,
+    WORD16 = 16,
+    WORD32 = 32,
+    WORD64 = 64,
+    BLOCK  = 128
+};
+
+constexpr size_t bit_mode_to_size(BitMode mode) {
+    return static_cast<size_t>(mode);
+}
+
+constexpr size_t bits_to_bytes(size_t bits) {
+    return (bits + 7) / 8;
+}
+
+// ============================================================================
+// Element Width Model
+// ============================================================================
+// * Scalar access (container_t::get_element / set_element and every apply_* /
+//   unapply_* transform) works on uint64_t, so it is limited to 1..64 bits.
+// * Storage and the wide accessors (get_element_wide / set_element_wide /
+//   append_elements_wide) work for any width 1..128.
+// * Elements wider than 64 bits are encrypted as 64-bit limbs: storage is
+//   packed MSB-first, so a 128-bit element is byte-for-byte two WORD64 elements
+//   (high limb first) and the cipher simply re-views the container.
+constexpr size_t MAX_SCALAR_BITS  = 64;
+constexpr size_t MAX_ELEMENT_BITS = 128;
+
+constexpr bool is_valid_bit_width(size_t bits) {
+    return bits >= 1 && bits <= MAX_ELEMENT_BITS;
+}
+
+// Any width 1..128 is a legal BitMode value; the named enumerators are only
+// shortcuts for the common ones.
+constexpr BitMode make_bit_mode(size_t bits) {
+    if (!is_valid_bit_width(bits))
+        throw std::invalid_argument("Bit width must be between 1 and 128");
+    return static_cast<BitMode>(bits);
+}
+
+// Mask for a scalar (1..64 bit) element. Safe for 64: no 1 << 64.
+constexpr uint64_t width_mask(size_t bits) {
+    return (bits >= 64) ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
+}
+
+// 128-bit unsigned value (portable: no __int128 dependency).
+struct u128 {
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+    friend constexpr bool operator==(const u128&, const u128&) = default;
+};
+
+constexpr u128 width_mask128(size_t bits) {
+    if (bits >= 128) return {~uint64_t(0), ~uint64_t(0)};
+    if (bits > 64)   return {width_mask(bits - 64), ~uint64_t(0)};
+    return {0, width_mask(bits)};
+}
+
+constexpr u128 u128_and(u128 a, u128 b) { return {a.hi & b.hi, a.lo & b.lo}; }
+constexpr u128 u128_or (u128 a, u128 b) { return {a.hi | b.hi, a.lo | b.lo}; }
+constexpr u128 u128_xor(u128 a, u128 b) { return {a.hi ^ b.hi, a.lo ^ b.lo}; }
+
+constexpr u128 u128_shl(u128 v, unsigned n) {
+    if (n == 0)   return v;
+    if (n >= 128) return {};
+    if (n >= 64)  return {v.lo << (n - 64), 0};
+    return {(v.hi << n) | (v.lo >> (64 - n)), v.lo << n};
+}
+
+constexpr u128 u128_shr(u128 v, unsigned n) {
+    if (n == 0)   return v;
+    if (n >= 128) return {};
+    if (n >= 64)  return {0, v.hi >> (n - 64)};
+    return {v.hi >> n, (v.lo >> n) | (v.hi << (64 - n))};
+}
+
+constexpr u128 u128_add(u128 a, u128 b) {
+    const uint64_t lo = a.lo + b.lo;
+    return {a.hi + b.hi + (lo < a.lo ? 1u : 0u), lo};
+}
+
+constexpr u128 u128_sub(u128 a, u128 b) {
+    const uint64_t lo = a.lo - b.lo;
+    return {a.hi - b.hi - (a.lo < b.lo ? 1u : 0u), lo};
+}
+
+// Low 128 bits of a * b.
+constexpr u128 u128_mul(u128 a, u128 b) {
+    constexpr uint64_t M = 0xFFFFFFFFULL;
+    const uint64_t a0 = a.lo & M, a1 = a.lo >> 32;
+    const uint64_t b0 = b.lo & M, b1 = b.lo >> 32;
+    const uint64_t p00 = a0 * b0, p01 = a0 * b1;
+    const uint64_t p10 = a1 * b0, p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32) + (p01 & M) + (p10 & M);
+    const uint64_t lo  = (p00 & M) | (mid << 32);
+    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    hi += a.hi * b.lo + a.lo * b.hi;
+    return {hi, lo};
+}
+
+// ---- modular arithmetic over an arbitrary element width --------------------
+// Every helper reduces modulo 2^bits, i.e. the wrap-around rule that machine
+// registers already follow, but for a width that is not a register size.
+struct modular_t {
+    size_t   bits;
+    uint64_t mask;
+
+    explicit constexpr modular_t(size_t w) : bits(w), mask(width_mask(w)) {
+        if (w < 1 || w > MAX_SCALAR_BITS)
+            throw std::invalid_argument("modular_t width must be 1..64");
+    }
+
+    constexpr uint64_t reduce(uint64_t v) const { return v & mask; }
+    constexpr uint64_t add(uint64_t a, uint64_t b) const { return (a + b) & mask; }
+    constexpr uint64_t sub(uint64_t a, uint64_t b) const { return (a - b) & mask; }
+    constexpr uint64_t neg(uint64_t a) const { return (uint64_t(0) - a) & mask; }
+    constexpr uint64_t mul(uint64_t a, uint64_t b) const { return (a * b) & mask; }
+
+    constexpr uint64_t rotl(uint64_t v, unsigned r) const {
+        r %= static_cast<unsigned>(bits);
+        v &= mask;
+        return r == 0 ? v : (((v << r) | (v >> (bits - r))) & mask);
+    }
+    constexpr uint64_t rotr(uint64_t v, unsigned r) const {
+        r %= static_cast<unsigned>(bits);
+        return rotl(v, r == 0 ? 0 : static_cast<unsigned>(bits) - r);
+    }
+
+    // Inverse of an odd value modulo 2^bits (Newton iteration; exact mod 2^64,
+    // therefore exact mod every 2^bits after reduction).
+    constexpr uint64_t inverse_odd(uint64_t a) const {
+        uint64_t x = a;
+        for (int i = 0; i < 6; ++i) x *= 2 - a * x;
+        return x & mask;
+    }
+};
+
+struct modular128_t {
+    size_t bits;
+    u128   mask;
+
+    explicit constexpr modular128_t(size_t w) : bits(w), mask(width_mask128(w)) {
+        if (w < 1 || w > MAX_ELEMENT_BITS)
+            throw std::invalid_argument("modular128_t width must be 1..128");
+    }
+
+    constexpr u128 reduce(u128 v) const { return u128_and(v, mask); }
+    constexpr u128 add(u128 a, u128 b) const { return reduce(u128_add(a, b)); }
+    constexpr u128 sub(u128 a, u128 b) const { return reduce(u128_sub(a, b)); }
+    constexpr u128 neg(u128 a) const { return reduce(u128_sub(u128{}, a)); }
+    constexpr u128 mul(u128 a, u128 b) const { return reduce(u128_mul(a, b)); }
+
+    constexpr u128 rotl(u128 v, unsigned r) const {
+        r %= static_cast<unsigned>(bits);
+        v = reduce(v);
+        if (r == 0) return v;
+        return reduce(u128_or(u128_shl(v, r),
+                              u128_shr(v, static_cast<unsigned>(bits) - r)));
+    }
+    constexpr u128 rotr(u128 v, unsigned r) const {
+        r %= static_cast<unsigned>(bits);
+        return rotl(v, r == 0 ? 0 : static_cast<unsigned>(bits) - r);
+    }
+
+    constexpr u128 inverse_odd(u128 a) const {
+        u128 x = a;
+        for (int i = 0; i < 7; ++i)          // 2^7 = 128 bits of precision
+            x = u128_mul(x, u128_sub(u128{0, 2}, u128_mul(a, x)));
+        return reduce(x);
+    }
+};
+
+// ============================================================================
+// Bit-mode size factory
+// ============================================================================
+// bitmode::size<N> names one element width; BitModeList<...> is the ordered set
+// the mode-stack operations (PushMode, PopMode, SwitchMode, ModeCycle,
+// ModeFeedback) draw random lane widths from. Pass it as the first template
+// parameter of GeneticCipherT.
+namespace bitmode {
+template<size_t N>
+struct size {
+    static_assert(is_valid_bit_width(N), "bitmode::size<N> requires 1 <= N <= 128");
+    static constexpr size_t  bits  = N;
+    static constexpr BitMode value = static_cast<BitMode>(N);
+};
+}
+
+template<typename... Sizes>
+struct BitModeList {
+    static_assert(sizeof...(Sizes) > 0,
+                  "BitModeList needs at least one bitmode::size<N>");
+    static constexpr size_t count = sizeof...(Sizes);
+    static constexpr std::array<BitMode, sizeof...(Sizes)> modes{Sizes::value...};
+
+    static constexpr BitMode at(uint64_t index) {
+        return modes[static_cast<size_t>(index % count)];
+    }
+    static constexpr bool contains(BitMode m) {
+        for (BitMode x : modes) if (x == m) return true;
+        return false;
+    }
+};
+
+// The list the library has always used. Keeping its order and size keeps every
+// existing keystream (and therefore every existing ciphertext) unchanged.
+using DefaultBitModes = BitModeList<
+    bitmode::size<1>, bitmode::size<2>, bitmode::size<3>, bitmode::size<4>,
+    bitmode::size<8>, bitmode::size<16>, bitmode::size<32>, bitmode::size<64>>;
+
+// ============================================================================
+// Distribution Parameters
+// ============================================================================
+struct DistributionParams {
+    double coverage_percentage    = 100.0;
+    double subdivision_percentage = 100.0;
+    size_t min_subdivision_size   = 8;
+    size_t max_subdivision_size   = 1024;
+    bool   recursive_subdivisions = true;
+    size_t recursion_depth        = 3;
+
+    DistributionParams() = default;
+    DistributionParams(double coverage, double subdivision, bool recursive = true)
+        : coverage_percentage(coverage), subdivision_percentage(subdivision),
+          recursive_subdivisions(recursive) {}
+};
+
+// ============================================================================
+// File Access Mode
+// ============================================================================
+enum class FileAccessMode {
+    SEQUENTIAL,     // Process files in order added
+    INTERLEAVED,    // Round-robin chunk interleaving
+    RANDOM_CHUNK,   // PRNG-determined random chunk order
+    PRIORITY_BASED  // Larger files processed first
+};
+
+// ============================================================================
+// Encryption Settings
+// ============================================================================
+struct EncryptionSettings {
+    size_t  window_size          = 512;
+    BitMode bit_mode             = BitMode::BYTE;
+    size_t  parallel_threads     = std::thread::hardware_concurrency();
+    size_t  chunk_size           = 8192;
+    size_t  stream_buffer_size   = 1024 * 1024;
+    FileAccessMode file_access_mode = FileAccessMode::INTERLEAVED;
+    size_t  container_chunk_size = 4096;
+
+    DistributionParams shape_distribution;
+    bool   enable_3d_shapes       = true;
+    bool   enable_adaptive_shapes = true;
+
+    double noise_level            = 0.1;
+    bool   enable_adaptive_noise  = true;
+    bool   enable_white_noise     = true;
+    bool   enable_pink_noise      = false;
+    bool   enable_brown_noise     = false;
+    bool   enable_gaussian_noise  = false;
+    bool   enable_impulse_noise   = false;
+    bool   enable_quantum_noise   = false;
+
+    size_t scatter_passes         = 3;
+    size_t shuffle_passes         = 2;
+    size_t diffusion_rounds       = 10;
+    bool   enable_rotation        = true;
+    bool   enable_flip            = true;
+    bool   preserve_timestamps    = true;
+    size_t read_buffer_size       = 65536;
+    bool   enable_avalanche_boost = true;
+    size_t key_derivation_rounds  = 10000;
+    bool   delete_input_after_encryption = false;
+    size_t minimum_encrypted_size = 4096;
+
+    EncryptionSettings() {
+        shape_distribution.coverage_percentage    = 95.0;
+        shape_distribution.subdivision_percentage = 80.0;
+        shape_distribution.recursive_subdivisions = true;
+        shape_distribution.recursion_depth        = 3;
+    }
+};
 ```
 
-Version constants become `VERSION_MAJOR = 7; VERSION_MINOR = 0; VERSION_PATCH = 0;` (archive format breaks compatibility — intentional).
+**End of h1.** Next: `FileEntry`, `DirectoryManager`.
 
-### 1B. `container_t` — bulk-window fix + directory entity
+---
 
-Replace the bulk-window members and `begin_bulk/end_bulk/get_element/set_element` with these; add the backing-path members and methods. **All other `container_t` members stay exactly as in your v6.3** (nodes, appends, insertion, tags, snapshots, `reinterpret_width`, etc.).
+# h2 — File entry and directory manager
 
 ```cpp
-    // v7 FIX: the bulk window is covered by one mutex held from begin_bulk to
-    // end_bulk. The old atomic-flag-only guard let two threads race on m_bulk.
+// ============================================================================
+// File Entry for Directory
+// ============================================================================
+struct FileEntry {
+    std::string filename;
+    std::string original_path;
+    uint64_t    original_size    = 0;
+    uint64_t    encrypted_offset = 0;
+    uint64_t    encrypted_size   = 0;
+    uint64_t    hash             = 0;
+    std::chrono::system_clock::time_point timestamp;
+    std::vector<uint8_t> metadata;
+    BitMode        stored_bit_mode = BitMode::BYTE;
+    FileAccessMode access_mode     = FileAccessMode::SEQUENTIAL;
+    uint64_t chunk_count = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> chunk_map;
+
+    std::vector<uint8_t> serialize() const;
+    static FileEntry deserialize(const_byte_span data, size_t* consumed = nullptr);
+};
+
+// ============================================================================
+// Directory Manager with Numeric Hash Integrity
+// ============================================================================
+class DirectoryManager {
+private:
+    std::unordered_map<std::string, FileEntry> m_files;
+    mutable std::shared_mutex m_mutex;
+    uint64_t m_total_size       = 0;
+    uint64_t m_directory_offset = 0;
+    uint64_t m_directory_hash   = 0;
+
+    // Order-independent: an unordered_map's iteration order changes after a
+    // deserialize, so hashing in iteration order made every archive fail its own
+    // integrity check on load.
+    uint64_t compute_directory_hash() const {
+        std::vector<std::string> names;
+        names.reserve(m_files.size());
+        for (const auto& [name, entry] : m_files) names.push_back(name);
+        std::sort(names.begin(), names.end());
+
+        uint64_t hash = 0x9e3779b97f4a7c15ULL;
+        for (const auto& name : names) {
+            const auto& entry = m_files.at(name);
+            for (char c : name) {
+                hash = (hash ^ static_cast<uint64_t>(c)) * 0x9e3779b97f4a7c15ULL;
+                hash = std::rotl(hash, 13);
+            }
+            hash = (hash ^ entry.original_size)    * 0x9e3779b97f4a7c15ULL;
+            hash = (hash ^ entry.encrypted_offset) * 0x9e3779b97f4a7c15ULL;
+            hash = (hash ^ entry.hash)             * 0x9e3779b97f4a7c15ULL;
+            hash = std::rotl(hash, 17);
+        }
+        return hash;
+    }
+
+public:
+    void add_file(const FileEntry& entry) {
+        std::unique_lock lock(m_mutex);
+        auto it = m_files.find(entry.filename);
+        uint64_t new_total = m_total_size;
+        if (it != m_files.end()) {
+            if (it->second.original_size > new_total)
+                throw std::logic_error("Directory size accounting is inconsistent");
+            new_total -= it->second.original_size;
+        }
+        if (entry.original_size > std::numeric_limits<uint64_t>::max() - new_total)
+            throw std::overflow_error("Directory total size overflow");
+        m_files.insert_or_assign(entry.filename, entry);
+        m_total_size     = new_total + entry.original_size;
+        m_directory_hash = compute_directory_hash();
+    }
+
+    void add_file(const std::string& filename, uint64_t size, uint64_t offset,
+                  uint64_t enc_size, uint64_t hash, BitMode mode,
+                  FileAccessMode access_mode) {
+        std::unique_lock lock(m_mutex);
+        FileEntry entry;
+        entry.filename         = fs::path(filename).filename().string();
+        entry.original_path    = filename;
+        entry.original_size    = size;
+        entry.encrypted_offset = offset;
+        entry.encrypted_size   = enc_size;
+        entry.hash             = hash;
+        entry.stored_bit_mode  = mode;
+        entry.access_mode      = access_mode;
+        entry.timestamp        = std::chrono::system_clock::now();
+
+        auto it = m_files.find(entry.filename);
+        uint64_t new_total = m_total_size;
+        if (it != m_files.end()) {
+            if (it->second.original_size > new_total)
+                throw std::logic_error("Directory size accounting is inconsistent");
+            new_total -= it->second.original_size;
+        }
+        if (size > std::numeric_limits<uint64_t>::max() - new_total)
+            throw std::overflow_error("Directory total size overflow");
+        m_files.insert_or_assign(entry.filename, entry);
+        m_total_size     = new_total + size;
+        m_directory_hash = compute_directory_hash();
+    }
+
+    FileEntry get_file(const std::string& filename) const {
+        std::shared_lock lock(m_mutex);
+        auto it = m_files.find(filename);
+        if (it != m_files.end()) return it->second;
+        throw std::runtime_error("File not found: " + filename);
+    }
+
+    std::vector<std::string> list_files() const {
+        std::shared_lock lock(m_mutex);
+        std::vector<std::string> result;
+        for (const auto& [name, entry] : m_files) result.push_back(name);
+        return result;
+    }
+
+    std::vector<uint8_t> serialize() const {
+        std::shared_lock lock(m_mutex);
+        std::vector<uint8_t> data;
+
+        uint64_t version = (static_cast<uint64_t>(VERSION_MAJOR) << 32) |
+                           (static_cast<uint64_t>(VERSION_MINOR) << 16) |
+                            static_cast<uint64_t>(VERSION_PATCH);
+        data.insert(data.end(), reinterpret_cast<const uint8_t*>(&version),
+                    reinterpret_cast<const uint8_t*>(&version) + sizeof(version));
+
+        uint64_t file_count = static_cast<uint64_t>(m_files.size());
+        data.insert(data.end(), reinterpret_cast<const uint8_t*>(&file_count),
+                    reinterpret_cast<const uint8_t*>(&file_count) + sizeof(file_count));
+
+        uint64_t dir_hash = m_directory_hash;
+        data.insert(data.end(), reinterpret_cast<const uint8_t*>(&dir_hash),
+                    reinterpret_cast<const uint8_t*>(&dir_hash) + sizeof(dir_hash));
+
+        // Serialize in a deterministic order.
+        std::vector<std::string> names;
+        names.reserve(m_files.size());
+        for (const auto& [name, entry] : m_files) names.push_back(name);
+        std::sort(names.begin(), names.end());
+        for (const auto& name : names) {
+            const auto& entry = m_files.at(name);
+            auto entry_data = entry.serialize();
+            data.insert(data.end(), entry_data.begin(), entry_data.end());
+        }
+        return data;
+    }
+
+    bool deserialize_and_verify(const_byte_span data) {
+        std::unique_lock lock(m_mutex);
+        m_files.clear();
+        m_total_size     = 0;
+        m_directory_hash = 0;
+
+        const uint8_t* ptr = data.data();
+        if (data.size() < 3 * sizeof(uint64_t)) return false;
+
+        uint64_t version = read_pod<uint64_t>(ptr);
+        const uint64_t expected_version =
+            (static_cast<uint64_t>(VERSION_MAJOR) << 32) |
+            (static_cast<uint64_t>(VERSION_MINOR) << 16) |
+             static_cast<uint64_t>(VERSION_PATCH);
+        if (version != expected_version) return false;
+
+        uint64_t file_count    = read_pod<uint64_t>(ptr);
+        uint64_t expected_hash = read_pod<uint64_t>(ptr);
+
+        // A directory entry cannot be smaller than a few dozen bytes, so a count
+        // larger than that is a corrupt header rather than a real archive.
+        if (file_count > data.size() / 8) {
+            m_files.clear();
+            m_total_size = 0;
+            return false;
+        }
+
+        size_t cursor = static_cast<size_t>(ptr - data.data());
+        for (uint64_t i = 0; i < file_count; ++i) {
+            if (cursor >= data.size()) {
+                m_files.clear(); m_total_size = 0; return false;
+            }
+            FileEntry entry;
+            size_t consumed = 0;
+            try {
+                entry = FileEntry::deserialize(data.subspan(cursor), &consumed);
+            } catch (const std::exception&) {
+                m_files.clear(); m_total_size = 0; return false;
+            }
+            if (consumed == 0 || consumed > data.size() - cursor ||
+                entry.filename.empty() ||
+                entry.original_size > std::numeric_limits<uint64_t>::max() - m_total_size) {
+                m_files.clear(); m_total_size = 0; return false;
+            }
+            const uint64_t    entry_size = entry.original_size;
+            const std::string entry_name = entry.filename;
+            auto [it, inserted] = m_files.emplace(entry_name, std::move(entry));
+            if (!inserted) { m_files.clear(); m_total_size = 0; return false; }
+            m_total_size += entry_size;
+            cursor += consumed;
+        }
+        if (cursor != data.size()) {
+            m_files.clear(); m_total_size = 0; return false;
+        }
+
+        uint64_t computed_hash = compute_directory_hash();
+        if (computed_hash != expected_hash) {
+            m_files.clear(); m_total_size = 0; return false;
+        }
+        m_directory_hash = computed_hash;
+        return true;
+    }
+
+    void deserialize(const_byte_span data) {
+        if (!deserialize_and_verify(data))
+            throw std::runtime_error("Directory integrity check failed - possible tampering");
+    }
+
+    void update_chunk_map(const std::string& filename,
+                          uint64_t enc_offset, uint64_t orig_offset) {
+        std::unique_lock lock(m_mutex);
+        auto it = m_files.find(filename);
+        if (it != m_files.end()) {
+            it->second.chunk_map.emplace_back(enc_offset, orig_offset);
+            it->second.chunk_count++;
+            m_directory_hash = compute_directory_hash();
+        }
+    }
+
+    void clear() {
+        std::unique_lock lock(m_mutex);
+        m_files.clear();
+        m_total_size     = 0;
+        m_directory_hash = 0;
+    }
+
+    size_t file_count() const {
+        std::shared_lock lock(m_mutex);
+        return m_files.size();
+    }
+    uint64_t total_size() const {
+        std::shared_lock lock(m_mutex);
+        return m_total_size;
+    }
+    void set_directory_offset(uint64_t offset) {
+        std::unique_lock lock(m_mutex);
+        m_directory_offset = offset;
+    }
+    uint64_t directory_offset() const {
+        std::shared_lock lock(m_mutex);
+        return m_directory_offset;
+    }
+    uint64_t directory_hash() const {
+        std::shared_lock lock(m_mutex);
+        return m_directory_hash;
+    }
+    bool verify_integrity() const {
+        std::shared_lock lock(m_mutex);
+        return compute_directory_hash() == m_directory_hash;
+    }
+};
+
+// ============================================================================
+// FileEntry Implementation
+// ============================================================================
+inline std::vector<uint8_t> FileEntry::serialize() const {
+    if (filename.size()      > UINT32_MAX ||
+        original_path.size() > UINT32_MAX ||
+        metadata.size()      > UINT32_MAX ||
+        chunk_map.size()     > UINT32_MAX)
+        throw std::length_error("FileEntry field exceeds serialization limit");
+
+    std::vector<uint8_t> data;
+
+    uint32_t name_len = static_cast<uint32_t>(filename.length());
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(&name_len),
+                reinterpret_cast<const uint8_t*>(&name_len) + sizeof(name_len));
+    data.insert(data.end(), filename.begin(), filename.end());
+
+    uint32_t path_len = static_cast<uint32_t>(original_path.length());
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(&path_len),
+                reinterpret_cast<const uint8_t*>(&path_len) + sizeof(path_len));
+    data.insert(data.end(), original_path.begin(), original_path.end());
+
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(&original_size),
+                reinterpret_cast<const uint8_t*>(&original_size) + sizeof(original_size));
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(&encrypted_offset),
+                reinterpret_cast<const uint8_t*>(&encrypted_offset) + sizeof(encrypted_offset));
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(&encrypted_size),
+                reinterpret_cast<const uint8_t*>(&encrypted_size) + sizeof(encrypted_size));
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(&hash),
+                reinterpret_cast<const uint8_t*>(&hash) + sizeof(hash));
+
+    uint8_t mode_byte = static_cast<uint8_t>(stored_bit_mode);
+    data.push_back(mode_byte);
+    uint8_t access_byte = static_cast<uint8_t>(access_mode);
+    data.push_back(access_byte);
+
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(&chunk_count),
+                reinterpret_cast<const uint8_t*>(&chunk_count) + sizeof(chunk_count));
+
+    uint32_t chunk_map_size = static_cast<uint32_t>(chunk_map.size());
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(&chunk_map_size),
+                reinterpret_cast<const uint8_t*>(&chunk_map_size) + sizeof(chunk_map_size));
+    for (const auto& [enc_off, orig_off] : chunk_map) {
+        data.insert(data.end(), reinterpret_cast<const uint8_t*>(&enc_off),
+                    reinterpret_cast<const uint8_t*>(&enc_off) + sizeof(enc_off));
+        data.insert(data.end(), reinterpret_cast<const uint8_t*>(&orig_off),
+                    reinterpret_cast<const uint8_t*>(&orig_off) + sizeof(orig_off));
+    }
+
+    auto time_val = timestamp.time_since_epoch().count();
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(&time_val),
+                reinterpret_cast<const uint8_t*>(&time_val) + sizeof(time_val));
+
+    uint32_t meta_len = static_cast<uint32_t>(metadata.size());
+    data.insert(data.end(), reinterpret_cast<const uint8_t*>(&meta_len),
+                reinterpret_cast<const uint8_t*>(&meta_len) + sizeof(meta_len));
+    data.insert(data.end(), metadata.begin(), metadata.end());
+    return data;
+}
+
+inline FileEntry FileEntry::deserialize(const_byte_span data, size_t* consumed) {
+    if (consumed) *consumed = 0;
+    if (data.empty()) throw std::runtime_error("Corrupt archive: empty directory entry");
+
+    FileEntry entry;
+    const uint8_t* ptr = data.data();
+    const uint8_t* end = data.data() + data.size();
+
+    // Every length in this structure comes from the file, so check it against what
+    // is actually left before allocating anything with it.
+    auto need = [&](size_t n) {
+        if (static_cast<size_t>(end - ptr) < n)
+            throw std::runtime_error("Corrupt archive: truncated directory entry");
+    };
+
+    need(sizeof(uint32_t));
+    uint32_t name_len = read_pod<uint32_t>(ptr);
+    need(name_len);
+    entry.filename = std::string(reinterpret_cast<const char*>(ptr), name_len);
+    ptr += name_len;
+
+    need(sizeof(uint32_t));
+    uint32_t path_len = read_pod<uint32_t>(ptr);
+    need(path_len);
+    entry.original_path = std::string(reinterpret_cast<const char*>(ptr), path_len);
+    ptr += path_len;
+
+    need(sizeof(uint64_t));
+    entry.original_size = read_pod<uint64_t>(ptr);
+    need(sizeof(uint64_t));
+    entry.encrypted_offset = read_pod<uint64_t>(ptr);
+    need(sizeof(uint64_t));
+    entry.encrypted_size = read_pod<uint64_t>(ptr);
+    need(sizeof(uint64_t));
+    entry.hash = read_pod<uint64_t>(ptr);
+
+    need(2);
+    if (!is_valid_bit_width(*ptr))
+        throw std::runtime_error("Invalid stored bit mode");
+    entry.stored_bit_mode = static_cast<BitMode>(*ptr);
+    ptr += 1;
+    if (*ptr > static_cast<uint8_t>(FileAccessMode::PRIORITY_BASED))
+        throw std::runtime_error("Invalid stored file access mode");
+    entry.access_mode = static_cast<FileAccessMode>(*ptr);
+    ptr += 1;
+
+    need(sizeof(uint64_t));
+    entry.chunk_count = read_pod<uint64_t>(ptr);
+
+    need(sizeof(uint32_t));
+    uint32_t chunk_map_size = read_pod<uint32_t>(ptr);
+    constexpr size_t chunk_record_size = 2 * sizeof(uint64_t);
+    if (static_cast<uint64_t>(chunk_map_size) >
+        static_cast<uint64_t>((end - ptr) / chunk_record_size))
+        throw std::runtime_error("Corrupt archive: invalid chunk map size");
+    if (entry.chunk_count != chunk_map_size)
+        throw std::runtime_error("Corrupt archive: inconsistent chunk count");
+
+    need(static_cast<size_t>(chunk_map_size) * chunk_record_size);
+    for (uint32_t i = 0; i < chunk_map_size; ++i) {
+        uint64_t enc_off  = read_pod<uint64_t>(ptr);
+        uint64_t orig_off = read_pod<uint64_t>(ptr);
+        entry.chunk_map.emplace_back(enc_off, orig_off);
+    }
+
+    need(sizeof(int64_t));
+    int64_t time_val = read_pod<int64_t>(ptr);
+    entry.timestamp = std::chrono::system_clock::time_point(
+        std::chrono::system_clock::duration(time_val));
+
+    need(sizeof(uint32_t));
+    uint32_t meta_len = read_pod<uint32_t>(ptr);
+    need(meta_len);
+    entry.metadata.assign(ptr, ptr + meta_len);
+    ptr += meta_len;
+
+    if (consumed) *consumed = static_cast<size_t>(ptr - data.data());
+    return entry;
+}
+```
+
+**End of h2.** Next: `container_t`, first half.
+
+---
+
+# h3 — container_t: storage, locking, bulk window, element access
+
+> Fixes 2, 3, 4, 8 land here. Note the new `m_bulk_mutex`, `m_bulk_owner`, `bulk_owned_here()` and the public `bulk_guard`.
+
+```cpp
+// ============================================================================
+// High-Performance Container with Nodes and Tags
+// ============================================================================
+class container_t {
+private:
+    struct node_t {
+        uint8_t* data;
+        size_t   size_bytes;
+        size_t   capacity_bytes;
+        size_t   element_count;
+        BitMode  mode;
+        std::string tag;
+        uint64_t node_id;
+        std::atomic<node_t*> next;
+        std::atomic<node_t*> prev;
+        std::atomic<bool>    reserved;
+
+        node_t(size_t cap_bytes, uint64_t id,
+               BitMode m = BitMode::BYTE, const std::string& t = "")
+            : data(nullptr), size_bytes(0), capacity_bytes(cap_bytes),
+              element_count(0), mode(m), tag(t), node_id(id),
+              next(nullptr), prev(nullptr), reserved(false) {
+            data = new uint8_t[capacity_bytes];
+            std::memset(data, 0, capacity_bytes);
+        }
+        ~node_t() { delete[] data; }
+        node_t(const node_t&) = delete;
+        node_t& operator=(const node_t&) = delete;
+    };
+
+    std::atomic<node_t*>  m_head;
+    std::atomic<node_t*>  m_tail;
+    std::atomic<size_t>   m_total_elements;
+    std::atomic<size_t>   m_total_bytes;
+    std::atomic<size_t>   m_node_count;
+    std::atomic<uint64_t> m_next_node_id;
+    BitMode m_global_mode;
+    size_t  m_bytes_per_element;
+
+    mutable std::shared_mutex m_list_mutex;
+    std::unordered_map<uint64_t, node_t*> m_node_map;
+    mutable std::shared_mutex m_node_map_mutex;
+    std::unordered_map<std::string, uint64_t> m_tag_to_node;
+    mutable std::shared_mutex m_tag_mutex;
+
+    // Bulk access window: operations read/write a flat element vector and pay the
+    // locking and node lookup once per operation instead of once per element.
+    //
+    // FIX: the window used to be guarded only by an atomic flag while these
+    // vectors were plain members, so two threads entering begin_bulk()
+    // concurrently raced on them, and any thread could close another's window
+    // through end_bulk()'s exchange(). The whole window is now covered by one
+    // mutex, held from begin_bulk() until end_bulk(), and the fast path is
+    // restricted to the thread that opened it. Everyone else falls back to the
+    // locked node accessors, which remain correct (just slower).
     std::vector<uint64_t> m_bulk;
-    std::vector<uint64_t> m_bulk_masks;
-    uint64_t m_bulk_uniform_mask = UINT64_MAX;
-    bool m_bulk_uniform = true;
+    std::vector<uint64_t> m_bulk_masks;          // only for mixed-width containers
+    uint64_t m_bulk_uniform_mask = UINT64_MAX;   // fast path: one width everywhere
+    bool     m_bulk_uniform      = true;
     std::atomic<bool> m_bulk_active{false};
     std::atomic<std::thread::id> m_bulk_owner{};
-    std::mutex m_bulk_mutex;
-    // Directory-entity file form. Empty => memory-only.
-    std::string m_backing_path;
-    mutable std::mutex m_backing_mutex;
+    std::mutex m_bulk_mutex;                     // held for the whole window
 
     bool bulk_owned_here() const {
         return m_bulk_active.load(std::memory_order_acquire) &&
                m_bulk_owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
     }
-public:
-    // File-form constructor: same object, backed by a directory path.
-    container_t(size_t chunk_size, BitMode mode, const std::string& backing_path)
-        : container_t(chunk_size, mode) {
-        m_backing_path = backing_path;
-        if (fs::exists(backing_path)) reload();
-    }
-    void set_backing_path(const std::string& path) {
-        std::lock_guard lock(m_backing_mutex); m_backing_path = path;
-    }
-    std::string backing_path() const {
-        std::lock_guard lock(m_backing_mutex); return m_backing_path;
-    }
-    bool is_file_backed() const {
-        std::lock_guard lock(m_backing_mutex); return !m_backing_path.empty();
-    }
-    void flush();       // defined out-of-line after segment_snapshot
-    void reload();
-    size_t total_elements() const { return m_total_elements.load(); } // pool alias
 
+    struct PositionCache {
+        uint64_t last_element;
+        node_t*  last_node;
+        size_t   last_node_start_element;
+        PositionCache()
+            : last_element(0), last_node(nullptr), last_node_start_element(0) {}
+        void invalidate() { last_node = nullptr; }
+    };
+    mutable PositionCache m_position_cache;
+    mutable std::shared_mutex m_cache_mutex;
+
+    // Lock-free element access used inside a bulk window. Mirrors get_element /
+    // set_element bit-for-bit (MSB-first) but skips locking and node lookup.
+    static uint64_t read_element_raw(const node_t* node, size_t offset) {
+        size_t bits_per_elem = bit_mode_to_size(node->mode);
+        size_t start_bit     = offset * bits_per_elem;
+        size_t start_byte    = start_bit / 8;
+        size_t bit_offset    = start_bit % 8;
+        uint64_t value = 0;
+        for (size_t i = 0; i < bits_per_elem; ++i) {
+            size_t byte_idx     = start_byte + (bit_offset + i) / 8;
+            size_t bit_in_byte  = (bit_offset + i) % 8;
+            if (byte_idx >= node->size_bytes) break;
+            uint8_t bit = static_cast<uint8_t>(
+                (node->data[byte_idx] >> (7 - bit_in_byte)) & 1);
+            value |= (static_cast<uint64_t>(bit) << (bits_per_elem - 1 - i));
+        }
+        return value;
+    }
+
+    static void write_element_raw(node_t* node, size_t offset, uint64_t value) {
+        size_t bits_per_elem = bit_mode_to_size(node->mode);
+        uint64_t max_val = (bits_per_elem >= 64)
+                         ? UINT64_MAX : ((1ULL << bits_per_elem) - 1);
+        value &= max_val;
+        size_t start_bit  = offset * bits_per_elem;
+        size_t start_byte = start_bit / 8;
+        size_t bit_offset = start_bit % 8;
+        for (size_t i = 0; i < bits_per_elem; ++i) {
+            size_t byte_idx    = start_byte + (bit_offset + i) / 8;
+            size_t bit_in_byte = (bit_offset + i) % 8;
+            if (byte_idx >= node->size_bytes) break;
+            uint8_t bit_value = static_cast<uint8_t>(
+                (value >> (bits_per_elem - 1 - i)) & 1);
+            uint8_t mask = static_cast<uint8_t>(1u << (7 - bit_in_byte));
+            if (bit_value)
+                node->data[byte_idx] = static_cast<uint8_t>(node->data[byte_idx] | mask);
+            else
+                node->data[byte_idx] = static_cast<uint8_t>(node->data[byte_idx] & ~mask);
+        }
+    }
+
+    static bool wide_bit(const u128& v, size_t pos) {
+        return pos >= 64 ? ((v.hi >> (pos - 64)) & 1u) != 0
+                         : ((v.lo >> pos) & 1u) != 0;
+    }
+
+    // Any width 1..128, MSB-first, bit-identical to read_element_raw for <= 64.
+    static u128 read_wide_raw(const node_t* node, size_t offset) {
+        const size_t bits_per_elem = bit_mode_to_size(node->mode);
+        const size_t start_bit     = offset * bits_per_elem;
+        u128 value{};
+        for (size_t i = 0; i < bits_per_elem; ++i) {
+            const size_t bit_pos  = start_bit + i;
+            const size_t byte_idx = bit_pos / 8;
+            uint64_t bit = 0;
+            if (byte_idx < node->size_bytes)
+                bit = (node->data[byte_idx] >> (7 - bit_pos % 8)) & 1u;
+            value = u128_or(u128_shl(value, 1), u128{0, bit});
+        }
+        return value;
+    }
+
+    static void write_wide_raw(node_t* node, size_t offset, u128 value) {
+        const size_t bits_per_elem = bit_mode_to_size(node->mode);
+        const size_t start_bit     = offset * bits_per_elem;
+        for (size_t i = 0; i < bits_per_elem; ++i) {
+            const size_t bit_pos  = start_bit + i;
+            const size_t byte_idx = bit_pos / 8;
+            if (byte_idx >= node->size_bytes) break;
+            const uint8_t mask = static_cast<uint8_t>(1u << (7 - bit_pos % 8));
+            if (wide_bit(value, bits_per_elem - 1 - i)) node->data[byte_idx] |= mask;
+            else node->data[byte_idx] &= static_cast<uint8_t>(~mask);
+        }
+    }
+
+    void link_node(node_t* node) {          // caller holds m_list_mutex (unique)
+        node_t* tail = m_tail.load();
+        if (!tail) { m_head = node; m_tail = node; }
+        else { tail->next = node; node->prev = tail; m_tail = node; }
+        add_node_to_maps(node);
+        m_total_elements.fetch_add(node->element_count);
+        m_total_bytes.fetch_add(node->size_bytes);
+        m_node_count.fetch_add(1);
+        invalidate_position_cache();
+    }
+
+    static void require_scalar_width(BitMode mode) {
+        if (bit_mode_to_size(mode) > MAX_SCALAR_BITS)
+            throw std::logic_error(
+                "Element is wider than 64 bits: use the *_wide accessors");
+    }
+
+    // Lock order is always list -> map -> tag.
+    void add_node_to_maps(node_t* node) {
+        {
+            std::unique_lock lock(m_node_map_mutex);
+            m_node_map[node->node_id] = node;
+        }
+        if (!node->tag.empty()) {
+            std::unique_lock lock(m_tag_mutex);
+            m_tag_to_node[node->tag] = node->node_id;
+        }
+    }
+
+    void remove_node_from_maps(node_t* node) {
+        {
+            std::unique_lock lock(m_node_map_mutex);
+            m_node_map.erase(node->node_id);
+        }
+        if (!node->tag.empty()) {
+            std::unique_lock lock(m_tag_mutex);
+            m_tag_to_node.erase(node->tag);
+        }
+    }
+
+    node_t* find_node_by_id(uint64_t id) const {
+        std::shared_lock lock(m_node_map_mutex);
+        auto it = m_node_map.find(id);
+        return (it != m_node_map.end()) ? it->second : nullptr;
+    }
+
+    node_t* find_node_by_tag(const std::string& tag) const {
+        std::shared_lock lock(m_tag_mutex);
+        auto it = m_tag_to_node.find(tag);
+        if (it == m_tag_to_node.end()) return nullptr;
+        return find_node_by_id(it->second);
+    }
+
+    std::pair<node_t*, size_t> find_node_at_element(uint64_t absolute_element) const {
+        {
+            std::shared_lock cache_lock(m_cache_mutex);
+            if (m_position_cache.last_node &&
+                absolute_element >= m_position_cache.last_node_start_element &&
+                absolute_element < m_position_cache.last_node_start_element +
+                                   m_position_cache.last_node->element_count) {
+                return {m_position_cache.last_node,
+                        absolute_element - m_position_cache.last_node_start_element};
+            }
+        }
+        size_t current_element = 0;
+        node_t* node = m_head.load();
+        while (node) {
+            if (absolute_element < current_element + node->element_count) {
+                std::unique_lock cache_lock(m_cache_mutex);
+                m_position_cache.last_element             = absolute_element;
+                m_position_cache.last_node                = node;
+                m_position_cache.last_node_start_element  = current_element;
+                return {node, absolute_element - current_element};
+            }
+            current_element += node->element_count;
+            node = node->next.load();
+        }
+        return {nullptr, 0};
+    }
+
+    void invalidate_position_cache() {
+        std::unique_lock lock(m_cache_mutex);
+        m_position_cache.invalidate();
+    }
+
+    void pack_node_to_bytes(node_t* node) {
+        if (!node) return;
+        if (node->mode == BitMode::BYTE) return;
+        if (bit_mode_to_size(node->mode) > 8)
+            throw std::logic_error("pack_node_to_bytes only supports modes up to 8 bits");
+
+        size_t bits_per_elem  = bit_mode_to_size(node->mode);
+        size_t required_bytes = bits_to_bytes(node->element_count * bits_per_elem);
+
+        if (required_bytes > node->capacity_bytes) {
+            size_t new_cap = std::max(required_bytes, node->capacity_bytes * 2);
+            uint8_t* new_data = new uint8_t[new_cap];
+            std::memset(new_data, 0, new_cap);
+            for (size_t i = 0; i < node->element_count; ++i) {
+                uint64_t value = 0;
+                size_t start_bit = i * bits_per_elem;
+                for (size_t b = 0; b < bits_per_elem; ++b) {
+                    size_t byte_idx    = (start_bit + b) / 8;
+                    size_t bit_in_byte = 7 - ((start_bit + b) % 8);
+                    if (byte_idx < node->size_bytes &&
+                        (node->data[byte_idx] & (1 << bit_in_byte))) {
+                        value |= (1ULL << (bits_per_elem - 1 - b));
+                    }
+                }
+                if (i < required_bytes) new_data[i] = static_cast<uint8_t>(value);
+            }
+            delete[] node->data;
+            node->data           = new_data;
+            node->size_bytes     = required_bytes;
+            node->capacity_bytes = new_cap;
+        } else {
+            std::vector<uint8_t> packed(required_bytes, 0);
+            for (size_t i = 0; i < node->element_count; ++i) {
+                uint64_t value = 0;
+                size_t start_bit = i * bits_per_elem;
+                for (size_t b = 0; b < bits_per_elem; ++b) {
+                    size_t byte_idx    = (start_bit + b) / 8;
+                    size_t bit_in_byte = 7 - ((start_bit + b) % 8);
+                    if (byte_idx < node->size_bytes &&
+                        (node->data[byte_idx] & (1 << bit_in_byte))) {
+                        value |= (1ULL << (bits_per_elem - 1 - b));
+                    }
+                }
+                if (i < packed.size()) packed[i] = static_cast<uint8_t>(value);
+            }
+            std::memcpy(node->data, packed.data(), required_bytes);
+            node->size_bytes = required_bytes;
+        }
+        node->mode = BitMode::BYTE;
+    }
+
+    void unpack_node_to_mode(node_t* node, BitMode target_mode) {
+        if (!node) return;
+        if (target_mode == BitMode::BYTE) return;
+        if (bit_mode_to_size(target_mode) > 8)
+            throw std::logic_error("unpack_node_to_mode only supports modes up to 8 bits");
+
+        size_t bits_per_elem  = bit_mode_to_size(target_mode);
+        size_t required_bytes = bits_to_bytes(node->element_count * bits_per_elem);
+
+        if (required_bytes > node->capacity_bytes) {
+            size_t new_cap = std::max(required_bytes, node->capacity_bytes * 2);
+            uint8_t* new_data = new uint8_t[new_cap];
+            std::memset(new_data, 0, new_cap);
+            for (size_t i = 0; i < node->element_count; ++i) {
+                uint8_t value = (i < node->size_bytes) ? node->data[i] : 0;
+                size_t start_bit = i * bits_per_elem;
+                for (size_t b = 0; b < bits_per_elem; ++b) {
+                    if (value & (1 << (bits_per_elem - 1 - b))) {
+                        size_t bit_pos     = start_bit + b;
+                        size_t byte_idx    = bit_pos / 8;
+                        size_t bit_in_byte = 7 - (bit_pos % 8);
+                        if (byte_idx < required_bytes)
+                            new_data[byte_idx] |= (1 << bit_in_byte);
+                    }
+                }
+            }
+            delete[] node->data;
+            node->data           = new_data;
+            node->size_bytes     = required_bytes;
+            node->capacity_bytes = new_cap;
+        } else {
+            std::vector<uint8_t> unpacked(required_bytes, 0);
+            for (size_t i = 0; i < node->element_count; ++i) {
+                uint8_t value = (i < node->size_bytes) ? node->data[i] : 0;
+                size_t start_bit = i * bits_per_elem;
+                for (size_t b = 0; b < bits_per_elem; ++b) {
+                    if (value & (1 << (bits_per_elem - 1 - b))) {
+                        size_t bit_pos     = start_bit + b;
+                        size_t byte_idx    = bit_pos / 8;
+                        size_t bit_in_byte = 7 - (bit_pos % 8);
+                        if (byte_idx < unpacked.size())
+                            unpacked[byte_idx] |= (1 << bit_in_byte);
+                    }
+                }
+            }
+            std::memcpy(node->data, unpacked.data(), required_bytes);
+            node->size_bytes = required_bytes;
+        }
+        node->mode = target_mode;
+    }
+
+public:
+    container_t(size_t chunk_size = 4096, BitMode mode = BitMode::BYTE)
+        : m_head(nullptr), m_tail(nullptr),
+          m_total_elements(0), m_total_bytes(0), m_node_count(0),
+          m_next_node_id(0), m_global_mode(mode),
+          m_bytes_per_element(std::max<size_t>(1, bits_to_bytes(bit_mode_to_size(mode)))) {
+        (void)chunk_size;   // nodes grow on demand; kept for API compatibility
+        if (!is_valid_bit_width(bit_mode_to_size(mode)))
+            throw std::invalid_argument("container_t: bit width must be 1..128");
+    }
+
+    ~container_t() { clear(); }
+
+    container_t(const container_t&) = delete;
+    container_t& operator=(const container_t&) = delete;
+
+    // Moving a container while a bulk window is open on it is undefined; the
+    // window guard keeps windows short and exception-safe so this cannot happen
+    // in normal use.
+    container_t(container_t&& other) noexcept
+        : m_head(other.m_head.load()), m_tail(other.m_tail.load()),
+          m_total_elements(other.m_total_elements.load()),
+          m_total_bytes(other.m_total_bytes.load()),
+          m_node_count(other.m_node_count.load()),
+          m_next_node_id(other.m_next_node_id.load()),
+          m_global_mode(other.m_global_mode),
+          m_bytes_per_element(other.m_bytes_per_element) {
+        {
+            std::unique_lock lock(other.m_node_map_mutex);
+            m_node_map = std::move(other.m_node_map);
+            other.m_node_map.clear();
+        }
+        {
+            std::unique_lock lock(other.m_tag_mutex);
+            m_tag_to_node = std::move(other.m_tag_to_node);
+            other.m_tag_to_node.clear();
+        }
+        other.m_head = nullptr; other.m_tail = nullptr;
+        other.m_total_elements = 0; other.m_total_bytes = 0;
+        other.m_node_count = 0;
+    }
+
+    container_t& operator=(container_t&& other) noexcept {
+        if (this != &other) {
+            clear();
+            m_head              = other.m_head.load();
+            m_tail              = other.m_tail.load();
+            m_total_elements    = other.m_total_elements.load();
+            m_total_bytes       = other.m_total_bytes.load();
+            m_node_count        = other.m_node_count.load();
+            m_next_node_id      = other.m_next_node_id.load();
+            m_global_mode       = other.m_global_mode;
+            m_bytes_per_element = other.m_bytes_per_element;
+            {
+                std::unique_lock lock(other.m_node_map_mutex);
+                m_node_map = std::move(other.m_node_map);
+                other.m_node_map.clear();
+            }
+            {
+                std::unique_lock lock(other.m_tag_mutex);
+                m_tag_to_node = std::move(other.m_tag_to_node);
+                other.m_tag_to_node.clear();
+            }
+            other.m_head = nullptr; other.m_tail = nullptr;
+            other.m_total_elements = 0; other.m_total_bytes = 0;
+            other.m_node_count = 0;
+        }
+        return *this;
+    }
+
+    // Deep copy (copy construction / assignment are deleted for performance).
+    // Snapshots the source under its lock, then rebuilds nodes with their
+    // per-node bit modes, tags and element counts preserved.
+    void copy_from(const container_t& other) {
+        if (this == &other) return;
+        struct node_snapshot {
+            std::vector<uint8_t> bytes;
+            BitMode mode;
+            std::string tag;
+            size_t element_count;
+        };
+        std::vector<node_snapshot> snap;
+        {
+            std::shared_lock lock(other.m_list_mutex);
+            snap.reserve(other.m_node_count.load());
+            for (node_t* src = other.m_head.load(); src != nullptr;
+                 src = src->next.load()) {
+                node_snapshot s;
+                s.bytes.assign(src->data, src->data + src->size_bytes);
+                s.mode          = src->mode;
+                s.tag           = src->tag;
+                s.element_count = src->element_count;
+                snap.push_back(std::move(s));
+            }
+        }
+        const BitMode new_global_mode       = other.m_global_mode;
+        const size_t  new_bytes_per_element = other.m_bytes_per_element;
+
+        clear();
+        m_global_mode       = new_global_mode;
+        m_bytes_per_element = new_bytes_per_element;
+
+        std::unique_lock lock(m_list_mutex);
+        for (auto& s : snap) {
+            node_t* node = new node_t(
+                std::max<size_t>(s.bytes.size(), m_bytes_per_element * 64),
+                m_next_node_id++, s.mode, s.tag);
+            if (!s.bytes.empty())
+                std::memcpy(node->data, s.bytes.data(), s.bytes.size());
+            node->size_bytes    = s.bytes.size();
+            node->element_count = s.element_count;
+            node_t* tail = m_tail.load();
+            if (!tail) { m_head = node; m_tail = node; }
+            else { tail->next = node; node->prev = tail; m_tail = node; }
+            add_node_to_maps(node);
+            m_total_elements.fetch_add(node->element_count);
+            m_total_bytes.fetch_add(node->size_bytes);
+            m_node_count.fetch_add(1);
+        }
+        invalidate_position_cache();
+    }
+
+    container_t clone() const {
+        container_t copy(4096, m_global_mode);
+        copy.copy_from(*this);
+        return copy;
+    }
+
+    // ========================================================================
+    // Element Access
+    // ========================================================================
+
+    // ---- bulk window -------------------------------------------------------
+    // The window mutex is acquired here and released in end_bulk(); concurrent
+    // windows serialize instead of racing on the shared vectors. Always pair
+    // the two calls, preferably through bulk_guard below.
     void begin_bulk() {
-        m_bulk_mutex.lock();                     // serializes concurrent windows
+        m_bulk_mutex.lock();
         try {
             std::shared_lock lock(m_list_mutex);
-            m_bulk.clear(); m_bulk_masks.clear();
+            m_bulk.clear();
+            m_bulk_masks.clear();
             m_bulk.reserve(m_total_elements.load());
-            bool first = true; uint64_t uniform = UINT64_MAX; bool uniform_ok = true;
-            for (node_t* node = m_head.load(); node; node = node->next.load()) {
+
+            // Single-width containers are the normal case; skip the per-element
+            // mask array entirely for them.
+            bool     first  = true;
+            uint64_t uniform = UINT64_MAX;
+            bool     uniform_ok = true;
+            for (node_t* node = m_head.load(); node != nullptr;
+                 node = node->next.load()) {
                 size_t bits = bit_mode_to_size(node->mode);
-                if (bits > MAX_SCALAR_BITS) { m_bulk.clear(); require_scalar_width(node->mode); }
-                uint64_t mask = width_mask(bits);
+                if (bits > MAX_SCALAR_BITS) {
+                    m_bulk.clear();
+                    require_scalar_width(node->mode);
+                }
+                uint64_t mask = (bits >= 64) ? UINT64_MAX : ((1ULL << bits) - 1);
                 if (first) { uniform = mask; first = false; }
-                else if (mask != uniform) uniform_ok = false;
+                else if (mask != uniform) { uniform_ok = false; }
                 for (size_t e = 0; e < node->element_count; ++e)
                     m_bulk.push_back(read_element_raw(node, e));
             }
-            m_bulk_uniform = uniform_ok; m_bulk_uniform_mask = uniform;
+            m_bulk_uniform      = uniform_ok;
+            m_bulk_uniform_mask = uniform;
+
             if (!uniform_ok) {
                 m_bulk_masks.reserve(m_bulk.size());
-                for (node_t* node = m_head.load(); node; node = node->next.load())
+                for (node_t* node = m_head.load(); node != nullptr;
+                     node = node->next.load()) {
+                    size_t bits = bit_mode_to_size(node->mode);
+                    uint64_t mask = (bits >= 64) ? UINT64_MAX : ((1ULL << bits) - 1);
                     for (size_t e = 0; e < node->element_count; ++e)
-                        m_bulk_masks.push_back(width_mask(bit_mode_to_size(node->mode)));
+                        m_bulk_masks.push_back(mask);
+                }
             }
             m_bulk_owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
             m_bulk_active.store(true, std::memory_order_release);
-        } catch (...) { m_bulk_mutex.unlock(); throw; }
+        } catch (...) {
+            m_bulk_mutex.unlock();
+            throw;
+        }
         // m_bulk_mutex stays locked until end_bulk().
     }
+
     void end_bulk() {
-        if (!m_bulk_active.load(std::memory_order_acquire)) { m_bulk_mutex.unlock(); return; }
+        // No window open: nothing to write back and nothing to release. A stray
+        // call must never unlock a mutex it does not own.
+        if (!m_bulk_active.load(std::memory_order_acquire)) return;
         if (m_bulk_owner.load(std::memory_order_relaxed) != std::this_thread::get_id())
             throw std::logic_error("end_bulk must run on the thread that opened the window");
         try {
             std::unique_lock lock(m_list_mutex);
             size_t idx = 0;
-            for (node_t* node = m_head.load(); node && idx < m_bulk.size(); node = node->next.load())
-                for (size_t e = 0; e < node->element_count && idx < m_bulk.size(); ++e, ++idx)
+            for (node_t* node = m_head.load();
+                 node != nullptr && idx < m_bulk.size();
+                 node = node->next.load()) {
+                for (size_t e = 0; e < node->element_count && idx < m_bulk.size();
+                     ++e, ++idx) {
                     write_element_raw(node, e, m_bulk[idx]);
+                }
+            }
             invalidate_position_cache();
             m_bulk_active.store(false, std::memory_order_release);
         } catch (...) {
             m_bulk_active.store(false, std::memory_order_release);
-            m_bulk_mutex.unlock(); throw;
+            m_bulk_mutex.unlock();
+            throw;
         }
         m_bulk_mutex.unlock();
     }
+
+    // FIX: a throw between begin_bulk() and end_bulk() used to leave the window
+    // open forever, deadlocking every later operation. The cipher pipeline uses
+    // this guard so the window always closes.
+    struct bulk_guard {
+        container_t& c;
+        explicit bulk_guard(container_t& target) : c(target) { c.begin_bulk(); }
+        ~bulk_guard() { try { c.end_bulk(); } catch (...) {} }
+        bulk_guard(const bulk_guard&) = delete;
+        bulk_guard& operator=(const bulk_guard&) = delete;
+    };
+
+    // Kept small so the common in-bulk call inlines to a compare and a load.
     uint64_t get_element(uint64_t element_index) const {
         if (bulk_owned_here())
             return (element_index < m_bulk.size()) ? m_bulk[element_index] : 0;
-        return get_element_locked(element_index);   // other threads: locked path
+        return get_element_locked(element_index);
     }
+
+    uint64_t get_element_locked(uint64_t element_index) const {
+        std::shared_lock lock(m_list_mutex);
+        auto [node, offset] = find_node_at_element(element_index);
+        if (!node) return 0;
+        require_scalar_width(node->mode);
+        return read_element_raw(node, offset);
+    }
+
     void set_element(uint64_t element_index, uint64_t value) {
         if (bulk_owned_here()) {
-            if (element_index < m_bulk.size())
-                m_bulk[element_index] = value & (m_bulk_uniform ? m_bulk_uniform_mask
-                                                                : m_bulk_masks[element_index]);
+            if (element_index < m_bulk.size()) {
+                m_bulk[element_index] = value &
+                    (m_bulk_uniform ? m_bulk_uniform_mask
+                                    : m_bulk_masks[element_index]);
+            }
             return;
         }
         set_element_locked(element_index, value);
     }
-```
 
-Move constructors/assignment additionally transfer `m_backing_path` (and clear the source's). `restore_segments` copies `m_backing_path` into the rebuilt container before the move-assign. Out-of-line file form (place right after the class):
+    void set_element_locked(uint64_t element_index, uint64_t value) {
+        std::unique_lock lock(m_list_mutex);
+        auto [node, offset] = find_node_at_element(element_index);
+        if (!node) return;
+        require_scalar_width(node->mode);
 
-```cpp
-inline void container_t::flush() {
-    std::string path;
-    { std::lock_guard lock(m_backing_mutex); path = m_backing_path; }
-    if (path.empty()) return;                       // memory-only entity
-    const auto segments = snapshot_segments();
-    std::vector<uint8_t> out{'G','C','C','T'};
-    auto put32 = [&out](uint32_t v){ for(int i=0;i<4;++i) out.push_back(uint8_t(v>>(i*8))); };
-    auto put64 = [&out](uint64_t v){ for(int i=0;i<8;++i) out.push_back(uint8_t(v>>(i*8))); };
-    put32(1);
-    out.push_back(static_cast<uint8_t>(m_global_mode));
-    put32(static_cast<uint32_t>(segments.size()));
-    for (const auto& s : segments) {
-        out.push_back(static_cast<uint8_t>(s.mode));
-        put64(s.element_count); put64(s.bytes.size());
-        put32(static_cast<uint32_t>(s.tag.size()));
-        out.insert(out.end(), s.tag.begin(), s.tag.end());
-        out.insert(out.end(), s.bytes.begin(), s.bytes.end());
-    }
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) throw std::runtime_error("container_t::flush cannot open: " + path);
-    f.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
-    if (!f) throw std::runtime_error("container_t::flush failed: " + path);
-}
-inline void container_t::reload() {
-    std::string path;
-    { std::lock_guard lock(m_backing_mutex); path = m_backing_path; }
-    if (path.empty()) throw std::logic_error("reload requires a backing path");
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("reload cannot open: " + path);
-    std::vector<uint8_t> in((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (in.size() < 9 || std::memcmp(in.data(), "GCCT", 4) != 0)
-        throw std::runtime_error("reload: invalid backing file");
-    size_t pos = 4;
-    auto take32 = [&]() -> uint32_t {
-        if (pos + 4 > in.size()) throw std::runtime_error("truncated backing file");
-        uint32_t v = 0; for (int i=0;i<4;++i) v |= uint32_t(in[pos++]) << (i*8); return v; };
-    auto take64 = [&]() -> uint64_t {
-        if (pos + 8 > in.size()) throw std::runtime_error("truncated backing file");
-        uint64_t v = 0; for (int i=0;i<8;++i) v |= uint64_t(in[pos++]) << (i*8); return v; };
-    if (take32() != 1) throw std::runtime_error("unsupported backing version");
-    const BitMode gm = static_cast<BitMode>(in[pos++]);
-    const uint32_t count = take32();
-    std::vector<segment_snapshot> segments; segments.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        if (pos >= in.size()) throw std::runtime_error("truncated backing file");
-        segment_snapshot s;
-        s.mode = static_cast<BitMode>(in[pos++]);
-        s.element_count = static_cast<size_t>(take64());
-        const uint64_t nb = take64(); const uint32_t tl = take32();
-        if (nb > in.size() - pos || tl > in.size() - pos - nb)
-            throw std::runtime_error("truncated backing segment");
-        s.tag.assign(reinterpret_cast<const char*>(in.data() + pos), tl); pos += tl;
-        s.bytes.assign(in.begin() + std::ptrdiff_t(pos), in.begin() + std::ptrdiff_t(pos + nb));
-        pos += size_t(nb);
-        segments.push_back(std::move(s));
-    }
-    restore_segments(segments, gm);
-}
-```
+        size_t bits_per_elem = bit_mode_to_size(node->mode);
+        uint64_t max_val = (bits_per_elem >= 64)
+                         ? UINT64_MAX : ((1ULL << bits_per_elem) - 1);
+        value &= max_val;
 
-### 1C. GrainStore-capable tags — your latest architectural change
+        size_t start_bit  = offset * bits_per_elem;
+        size_t start_byte = start_bit / 8;
+        size_t bit_offset = start_bit % 8;
+        size_t grew_by    = 0;
 
-Replace the plain `struct ParallelScatter {};` … block with this (traits pattern matches your existing `is_bitwise_*` style):
-
-```cpp
-// ============================================================================
-// v7: GrainStore-capable parallel / noise / geometric / math operation tags.
-// Each accepts an optional GrainStore policy like the core tags. The grain is
-// applied as a positional post-stage forward and undone first on inverse
-// (apply_grain_stage / inverse_grain_stage), preserving exact reversibility.
-// ============================================================================
-template<typename G=GrainStore<>> struct ParallelScatter { using grain_store = G; };
-template<typename G=GrainStore<>> struct ParallelShuffle { using grain_store = G; };
-template<typename G=GrainStore<>> struct ParallelDiffuse { using grain_store = G; };
-template<typename T> struct is_parallel_scatter : std::false_type {};
-template<typename G> struct is_parallel_scatter<ParallelScatter<G>> : std::true_type {};
-template<typename T> struct is_parallel_shuffle : std::false_type {};
-template<typename G> struct is_parallel_shuffle<ParallelShuffle<G>> : std::true_type {};
-template<typename T> struct is_parallel_diffuse : std::false_type {};
-template<typename G> struct is_parallel_diffuse<ParallelDiffuse<G>> : std::true_type {};
-
-template<typename G=GrainStore<>> struct NoiseWhite     { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoisePink      { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseBrown     { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseGaussian  { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseImpulse   { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseQuantum   { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseAdaptive  { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseStructured{ using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseChaotic   { using grain_store = G; };
-template<typename T> struct is_noise_white : std::false_type {};
-template<typename G> struct is_noise_white<NoiseWhite<G>> : std::true_type {};
-template<typename T> struct is_noise_pink : std::false_type {};
-template<typename G> struct is_noise_pink<NoisePink<G>> : std::true_type {};
-template<typename T> struct is_noise_brown : std::false_type {};
-template<typename G> struct is_noise_brown<NoiseBrown<G>> : std::true_type {};
-template<typename T> struct is_noise_gaussian : std::false_type {};
-template<typename G> struct is_noise_gaussian<NoiseGaussian<G>> : std::true_type {};
-template<typename T> struct is_noise_impulse : std::false_type {};
-template<typename G> struct is_noise_impulse<NoiseImpulse<G>> : std::true_type {};
-template<typename T> struct is_noise_quantum : std::false_type {};
-template<typename G> struct is_noise_quantum<NoiseQuantum<G>> : std::true_type {};
-template<typename T> struct is_noise_adaptive : std::false_type {};
-template<typename G> struct is_noise_adaptive<NoiseAdaptive<G>> : std::true_type {};
-template<typename T> struct is_noise_structured : std::false_type {};
-template<typename G> struct is_noise_structured<NoiseStructured<G>> : std::true_type {};
-template<typename T> struct is_noise_chaotic : std::false_type {};
-template<typename G> struct is_noise_chaotic<NoiseChaotic<G>> : std::true_type {};
-
-template<typename G=GrainStore<>> struct SpiralTransform    { using grain_store = G; };
-template<typename G=GrainStore<>> struct VoronoiTransform   { using grain_store = G; };
-template<typename G=GrainStore<>> struct FractalTransform   { using grain_store = G; };
-template<typename G=GrainStore<>> struct MobiusTransform    { using grain_store = G; };
-template<typename G=GrainStore<>> struct HyperbolicTransform{ using grain_store = G; };
-template<typename G=GrainStore<>> struct NestedSubdivide    { using grain_store = G; };
-template<typename G=GrainStore<>> struct StripBandWeave     { using grain_store = G; };
-template<typename T> struct is_spiral_transform : std::false_type {};
-template<typename G> struct is_spiral_transform<SpiralTransform<G>> : std::true_type {};
-template<typename T> struct is_voronoi_transform : std::false_type {};
-template<typename G> struct is_voronoi_transform<VoronoiTransform<G>> : std::true_type {};
-template<typename T> struct is_fractal_transform : std::false_type {};
-template<typename G> struct is_fractal_transform<FractalTransform<G>> : std::true_type {};
-template<typename T> struct is_mobius_transform : std::false_type {};
-template<typename G> struct is_mobius_transform<MobiusTransform<G>> : std::true_type {};
-template<typename T> struct is_hyperbolic_transform : std::false_type {};
-template<typename G> struct is_hyperbolic_transform<HyperbolicTransform<G>> : std::true_type {};
-template<typename T> struct is_nested_subdivide : std::false_type {};
-template<typename G> struct is_nested_subdivide<NestedSubdivide<G>> : std::true_type {};
-template<typename T> struct is_strip_band_weave : std::false_type {};
-template<typename G> struct is_strip_band_weave<StripBandWeave<G>> : std::true_type {};
-
-// Grain-capable wrappers for the mathematical ShapeTransform classes. The
-// underlying class keeps its name/behaviour; the wrapper adds grain_store so
-// the pipeline treats it like any tagged op. Bare classes still work as before.
-template<typename Base, typename G=GrainStore<>>
-struct GrainedShape : Base {
-    using grain_store = G;
-    using base_transform = Base;
-    explicit GrainedShape(const DistributionParams& p = DistributionParams()) : Base(p) {}
-};
-template<typename T> struct is_grained_shape : std::false_type {};
-template<typename B, typename G> struct is_grained_shape<GrainedShape<B,G>> : std::true_type {};
-
-template<typename G=GrainStore<>> using ModExpOp             = GrainedShape<ModExpTransform, G>;
-template<typename G=GrainStore<>> using DiscreteLogOp        = GrainedShape<DiscreteLogTransform, G>;
-template<typename G=GrainStore<>> using PrimeIndexPermuteOp  = GrainedShape<PrimeIndexPermute, G>;
-template<typename G=GrainStore<>> using PrimeFactorCascadeOp = GrainedShape<PrimeFactorCascade, G>;
-template<typename G=GrainStore<>> using ContinuedFractionOp  = GrainedShape<ContinuedFractionTransform, G>;
-template<typename G=GrainStore<>> using SternBrocotPermuteOp = GrainedShape<SternBrocotPermute, G>;
-template<typename G=GrainStore<>> using SquareOp             = GrainedShape<SquareTransform, G>;
-template<typename G=GrainStore<>> using CircleOp             = GrainedShape<CircleTransform, G>;
-template<size_t Sides, typename G=GrainStore<>> using PolygonOp = GrainedShape<RegularPolygonTransform<Sides>, G>;
-
-// Generic grain-store extraction for any operation type.
-template<typename T, typename=void> struct op_grain_store { using type = GrainStore<>; };
-template<typename T> struct op_grain_store<T, std::void_t<typename T::grain_store>> { using type = typename T::grain_store; };
-template<typename T> using op_grain_store_t = typename op_grain_store<T>::type;
-```
-
-**Usage** — every listed op now takes a grain policy exactly like `Scatter`:
-
-```cpp
-using namespace genetic_cipher;
-using Grain = GrainStore<GrayCodeStyle::Standard, GrayCodeStyle::Rotated>;
-
-using Cipher = GeneticCipher<BitMode::BYTE,
-    ParallelScatter<Grain>, ParallelShuffle<Grain>, ParallelDiffuse<Grain>,
-    NoiseWhite<Grain>, NoiseChaotic<Grain>, NoiseImpulse<Grain>,
-    SpiralTransform<Grain>, VoronoiTransform<Grain>, MobiusTransform<Grain>,
-    NestedSubdivide<Grain>, StripBandWeave<Grain>,
-    ModExpOp<Grain>, DiscreteLogOp<Grain>, PrimeIndexPermuteOp<Grain>,
-    PrimeFactorCascadeOp<Grain>, ContinuedFractionOp<Grain>, SternBrocotPermuteOp<Grain>>;
-```
-
-### 1D. Dispatch changes (the only edits inside the operation dispatcher)
-
-The two generic wrappers gain an `else` branch applying the grain stage for non-tagged ops (skipping StealthGrowth and bare shapes, which manage their own layout):
-
-```cpp
-template<typename T> void apply_operation(container_t& d){
-    if constexpr(grain_operation_traits<T>::is){
-        apply_operation_impl<T>(d);
-        if constexpr(!(grain_operation_traits<T>::kind==GrainOperationKind::Diffuse ||
-                       grain_operation_traits<T>::kind==GrainOperationKind::Mix ||
-                       (grain_operation_traits<T>::kind>=GrainOperationKind::ArithmeticNegate &&
-                        grain_operation_traits<T>::kind<=GrainOperationKind::ArithmeticDiv)))
-            apply_grain_stage<typename grain_operation_traits<T>::grain_store>(d);
-    } else {
-        apply_operation_impl<T>(d);
-        if constexpr(!stealth_growth_traits<T>::is && !std::is_base_of_v<ShapeTransform,T>)
-            apply_grain_stage<op_grain_store_t<T>>(d);
-    }
-}
-template<typename T> void apply_reverse_operation(container_t& d){
-    if constexpr(grain_operation_traits<T>::is){
-        if constexpr(!(grain_operation_traits<T>::kind==GrainOperationKind::Diffuse ||
-                       grain_operation_traits<T>::kind==GrainOperationKind::Mix ||
-                       (grain_operation_traits<T>::kind>=GrainOperationKind::ArithmeticNegate &&
-                        grain_operation_traits<T>::kind<=GrainOperationKind::ArithmeticDiv)))
-            inverse_grain_stage<typename grain_operation_traits<T>::grain_store>(d);
-        apply_reverse_operation_impl<T>(d);
-    } else {
-        if constexpr(!stealth_growth_traits<T>::is && !std::is_base_of_v<ShapeTransform,T>)
-            inverse_grain_stage<op_grain_store_t<T>>(d);
-        apply_reverse_operation_impl<T>(d);
-    }
-}
-```
-
-In `apply_operation_impl` / `apply_reverse_operation_impl`, every `std::is_same_v<T, ParallelScatter>`-style check becomes the trait form (`is_parallel_scatter<T>::value`, `is_noise_white<T>::value`, `is_spiral_transform<T>::value`, … — same bodies, both directions), and the shape branch becomes:
-
-```cpp
-else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
-    T transform(m_settings.shape_distribution);
-    apply_transform(&transform, data, false);
-    if constexpr (is_grained_shape<T>::value)          // forward
-        apply_grain_stage<typename T::grain_store>(data);
-}
-// inverse branch: grain undone FIRST, then inverse_transform:
-else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
-    if constexpr (is_grained_shape<T>::value)
-        inverse_grain_stage<typename T::grain_store>(data);
-    T transform(m_settings.shape_distribution);
-    apply_transform(&transform, data, true);
-}
-```
-
-Also update the terminal-stage `static_assert`s to compare against `TransformPQC<>` / `TransformChaCha20Poly1305<>` (they were already templates in your header; the asserts compared against the bare template name, which never matched — a latent bug fixed here).
-
-### 1E. `GeneticCipherT` — new members and public surface
-
-New private members (everything else in the class stays as your v6.3):
-
-```cpp
-    // v7: automatic stealth overlay service state.
-    std::vector<uint8_t> m_stealth_overlay_payload;
-    std::vector<uint8_t> m_stealth_overlay_key;
-    bool m_stealth_blended = false;
-    // v7: async job / callback status.
-    std::atomic<bool> m_processing{false};
-    std::function<void(bool /*forward*/, bool /*ok*/)> m_done_callback;
-    // v7: pool support — non-owning shared container.
-    container_t* m_shared_container = nullptr;
-```
-
-New constructor + binding + rounds interface (this is what makes your `genetic_pool` spec work against the real header):
-
-
-Utterance 244.
-
-249a. To say: O Osiris N., this here is the [hard] eye of Horus.
-
-249b. Take it to thee that thou mayest be strong, (and) that he (Set) may fear thee.
-
-Rubric. Breaking of two red jars.
-
-```cpp
-    explicit GeneticCipherT(container_t* shared, const EncryptionSettings& settings = EncryptionSettings())
-        : m_settings(settings), m_data(settings.container_chunk_size, settings.bit_mode),
-          m_current_encrypted_offset(0), m_shared_container(shared) {
-        m_mode_stack.push_back(m_settings.bit_mode);
-    }
-    void bind_container(container_t* shared) { m_shared_container = shared; }
-    container_t* bound_container() const { return m_shared_container; }
-    const EncryptionSettings& settings() const { return m_settings; }
-    CryptographicPRNG& prng() { return m_prng; }
-    using mode_list = ModeList;
-    static constexpr BitMode initial_mode = InitialMode;
-
-    // Rounds-based interface: each round re-runs the full pipeline; per-op
-    // reseeding makes rounds deterministic (paired-call contract).
-    void encrypt(size_t rounds) {
-        container_t& target = m_shared_container ? *m_shared_container : m_data;
-        for (size_t r = 0; r < rounds; ++r) encrypt_container(target);
-    }
-    void decrypt(size_t rounds) {
-        container_t& target = m_shared_container ? *m_shared_container : m_data;
-        for (size_t r = 0; r < rounds; ++r) decrypt_container(target);
-    }
-    // data() now returns the bound container when present:
-    container_t& data() { return m_shared_container ? *m_shared_container : m_data; }
-    const container_t& data() const { return m_shared_container ? *m_shared_container : m_data; }
-```
-
-Stealth service (public config, private hooks). Two hook lines are added to existing functions: **last line of `encrypt_container`** → `apply_stealth_overlay(target);` and **first thing in `decrypt_container` after the empty check** → `remove_stealth_overlay(target);`:
-
-```cpp
-    void set_stealth_payload(const_byte_span payload, const_byte_span key) {
-        if (key.empty() && !payload.empty())
-            throw std::invalid_argument("Stealth overlay requires a non-empty key");
-        m_stealth_overlay_payload.assign(payload.begin(), payload.end());
-        m_stealth_overlay_key.assign(key.begin(), key.end());
-        m_stealth.set_stealth_data(m_stealth_overlay_payload);
-        m_stealth_blended = false;
-    }
-    void clear_stealth_payload() {
-        m_stealth_overlay_payload.clear(); m_stealth_overlay_key.clear();
-        m_stealth.set_stealth_data({}); m_stealth_blended = false;
-    }
-    StealthStorage& stealth() { return m_stealth; }
-    bool stealth_blended() const { return m_stealth_blended; }
-    std::vector<uint8_t> extract_stealth_payload(container_t& ciphertext) {
-        return m_stealth.extract_from_container(ciphertext, m_stealth_overlay_key);
-    }
-private:
-    void apply_stealth_overlay(container_t& data) {
-        if (!m_settings.enable_stealth_overlay || m_stealth_overlay_payload.empty()) return;
-        // End-of-frame: all primary transforms complete. Dedicated PRNG stream
-        // so the primary keystream stays untouched.
-        m_prng.reseed(op_token(0x20000));
-        m_stealth.blend_into_container(data, m_stealth_overlay_key, m_prng);
-        m_stealth.generate_integrity_hash(data.to_bytes(), m_stealth_overlay_key);
-        m_stealth_blended = true;
-    }
-    void remove_stealth_overlay(container_t& data) {
-        if (!m_stealth_blended) return;
-        const auto& positions = m_stealth.scatter_positions();
-        std::vector<uint8_t> encoded = m_stealth_overlay_payload;
-        for (size_t i = 0; i < encoded.size(); ++i) {
-            encoded[i] ^= m_stealth_overlay_key[i % m_stealth_overlay_key.size()];
-            encoded[i] = std::rotl(encoded[i], static_cast<int>((i % 7) + 1));
-        }
-        size_t off = 0;
-        for (const auto& [pos, len] : positions)
-            for (size_t j = 0; j < len; ++j, ++off)
-                data.set_byte(pos + j, static_cast<uint8_t>(data.get_byte(pos + j) ^ encoded[off]));
-        m_stealth_blended = false;
-    }
-public:
-```
-
-Callback / wait / status loop, async multi-container API, flush:
-
-```cpp
-    void set_done_callback(std::function<void(bool forward, bool ok)> cb) { m_done_callback = std::move(cb); }
-    bool processing() const { return m_processing.load(std::memory_order_acquire); }
-    // Yields only; the worker thread owns pipeline progression.
-    bool continue_wait(unsigned milliseconds = 1000) {
-        if (!processing()) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
-        std::this_thread::yield();
-        return processing();
-    }
-    void wait() { while (processing()) continue_wait(10); }
-
-    struct async_job {
-        std::future<void> future;
-        std::atomic<bool>* processing_flag = nullptr;
-        bool processing() const { return processing_flag && processing_flag->load(std::memory_order_acquire); }
-        void wait() { if (future.valid()) future.wait(); }
-        bool continue_wait(unsigned ms = 1000) {
-            if (!processing()) return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-            std::this_thread::yield();
-            return processing();
-        }
-    };
-    async_job encrypt_async(std::vector<container_t*> targets) {
-        m_processing.store(true, std::memory_order_release);
-        async_job job; job.processing_flag = &m_processing;
-        job.future = std::async(std::launch::async,
-            [this, targets = std::move(targets)]() mutable {
-                bool ok = true;
-                try { for (auto* t : targets) if (t) encrypt_container(*t); }
-                catch (...) { ok = false; }
-                m_processing.store(false, std::memory_order_release);
-                if (m_done_callback) m_done_callback(true, ok);
-                if (!ok) throw;
-            });
-        return job;
-    }
-    async_job decrypt_async(std::vector<container_t*> targets) {
-        m_processing.store(true, std::memory_order_release);
-        async_job job; job.processing_flag = &m_processing;
-        job.future = std::async(std::launch::async,
-            [this, targets = std::move(targets)]() mutable {
-                bool ok = true;
-                try { for (auto* t : targets) if (t) decrypt_container(*t); }
-                catch (...) { ok = false; }
-                m_processing.store(false, std::memory_order_release);
-                if (m_done_callback) m_done_callback(false, ok);
-                if (!ok) throw;
-            });
-        return job;
-    }
-    void flush() { m_data.flush(); }
-    void close_package() { flush(); m_mode_stack.assign(1, m_settings.bit_mode); }
-```
-
-`clear()` additionally calls `clear_stealth_payload();`.
-
-### 1F. `genetic_pool` (adapted to your header, with enforced replay)
-
-```cpp
-template<typename BitModes, typename... Transforms>
-struct pool_cipher_spec {
-    using modes = BitModes;
-    using transforms = std::tuple<Transforms...>;
-    static constexpr size_t transform_count = sizeof...(Transforms);
-};
-struct no_pre  { static uint64_t apply(uint64_t v, size_t, uint64_t) { return v; }
-                 static uint64_t inverse(uint64_t v, size_t, uint64_t) { return v; } };
-struct no_post { static uint64_t apply(uint64_t v, size_t, uint64_t) { return v; }
-                 static uint64_t inverse(uint64_t v, size_t, uint64_t) { return v; } };
-using element_op = std::function<uint64_t(uint64_t, size_t, uint64_t)>;
-
-template<typename... Specs>
-class genetic_pool {
-    static_assert(sizeof...(Specs) > 0, "genetic_pool needs at least one cipher");
-    template<typename S>
-    static constexpr bool is_spec_v = requires { typename S::modes; typename S::transforms; };
-    static_assert((is_spec_v<Specs> && ...), "every element must be a pool_cipher_spec");
-    static constexpr size_t N = sizeof...(Specs);
-
-    // THE adaptation point: your header is GeneticCipherT<Modes, InitialMode, Ops...>.
-    template<typename S> struct expand;
-    template<typename M, typename... Ts>
-    struct expand<pool_cipher_spec<M, Ts...>> {
-        using type = GeneticCipherT<M, BitMode::BYTE, Ts...>;
-    };
-
-    container_t m_container;
-    EncryptionSettings m_settings;
-    std::tuple<typename expand<Specs>::type...> m_members;
-    element_op m_pre_fwd  = [](uint64_t v, size_t, uint64_t) { return v; };
-    element_op m_pre_inv  = [](uint64_t v, size_t, uint64_t) { return v; };
-    element_op m_post_fwd = [](uint64_t v, size_t, uint64_t) { return v; };
-    element_op m_post_inv = [](uint64_t v, size_t, uint64_t) { return v; };
-    bool m_has_pre = false, m_has_post = false;
-    mutable std::mt19937_64 m_rng;
-    uint64_t m_seed;
-    size_t m_active = 0, m_remaining = 0, m_min_run = 1, m_max_run = 64;
-    uint64_t m_grain = 0;
-    // Replay: recorded schedule so decrypt mirrors encrypt exactly.
-    struct run_record { size_t member; size_t rounds; uint64_t grain; };
-    std::vector<run_record> m_history;
-
-    template<size_t... Is>
-    void bind_all(std::index_sequence<Is...>) {
-        (std::get<Is>(m_members).bind_container(&m_container), ...);
-    }
-public:
-    explicit genetic_pool(uint64_t seed = 0x9E3779B97F4A7C15ULL)
-        : m_container(m_settings.container_chunk_size, m_settings.bit_mode),
-          m_rng(seed), m_seed(seed) {
-        bind_all(std::make_index_sequence<N>{});
-    }
-    EncryptionSettings& settings() { return m_settings; }
-    const EncryptionSettings& settings() const { return m_settings; }
-    container_t& data() { return m_container; }
-    const container_t& data() const { return m_container; }
-    void load(const container_t& c) {
-        m_container.copy_from(c);
-        m_remaining = 0; m_active = 0;
-        m_rng.seed(m_seed);                 // paired-call contract
-        m_history.clear();
-    }
-    container_t extract() const { return m_container.clone(); }
-    void encrypt(size_t rounds) { run_sequence(rounds, true); }
-    void decrypt(size_t rounds) { run_sequence(rounds, false); }
-
-    genetic_pool& set_pre_op(element_op f, element_op i)  { m_pre_fwd=std::move(f);  m_pre_inv=std::move(i);  m_has_pre=true;  return *this; }
-    genetic_pool& clear_pre_op()  { m_pre_fwd=m_pre_inv=[](uint64_t v,size_t,uint64_t){return v;};   m_has_pre=false;  return *this; }
-    genetic_pool& set_post_op(element_op f, element_op i) { m_post_fwd=std::move(f); m_post_inv=std::move(i); m_has_post=true; return *this; }
-    genetic_pool& clear_post_op() { m_post_fwd=m_post_inv=[](uint64_t v,size_t,uint64_t){return v;}; m_has_post=false; return *this; }
-    genetic_pool& set_run_range(size_t lo, size_t hi) {
-        if (lo < 1) lo = 1; if (hi < lo) hi = lo;
-        m_min_run = lo; m_max_run = hi; return *this;
-    }
-    genetic_pool& set_seed(uint64_t seed) { m_seed = seed; m_rng.seed(seed); m_remaining = 0; return *this; }
-    genetic_pool& set_password(const std::string& pw) {
-        set_password_all(pw, std::make_index_sequence<N>{}); return *this;
-    }
-    static constexpr size_t size() { return N; }
-    size_t selected() const { return m_active; }
-    template<size_t I> auto& member_at() { return std::get<I>(m_members); }
-    template<size_t I> const auto& member_at() const { return std::get<I>(m_members); }
-private:
-    template<size_t... Is>
-    void set_password_all(const std::string& pw, std::index_sequence<Is...>) {
-        (std::get<Is>(m_members).set_password(pw), ...);
-    }
-    void select_next() {
-        m_active = static_cast<size_t>(m_rng() % N);
-        m_remaining = m_min_run + static_cast<size_t>(m_rng() % (m_max_run - m_min_run + 1));
-        m_grain = m_rng();
-    }
-    void run_sequence(size_t rounds, bool forward) {
-        if (forward) {
-            m_history.clear();
-            size_t done = 0;
-            while (done < rounds) {
-                if (m_remaining == 0) select_next();
-                const size_t chunk = std::min(rounds - done, m_remaining);
-                m_history.push_back({m_active, chunk, m_grain});
-                if (m_has_pre)  apply_op(m_pre_fwd,  m_pre_inv,  true);
-                dispatch_member(m_active, chunk, true);
-                if (m_has_post) apply_op(m_post_fwd, m_post_inv, true);
-                done += chunk; m_remaining -= chunk;
+        for (size_t i = 0; i < bits_per_elem; ++i) {
+            size_t byte_idx    = start_byte + (bit_offset + i) / 8;
+            size_t bit_in_byte = (bit_offset + i) % 8;
+            if (byte_idx >= node->size_bytes) {
+                size_t new_size = std::max(node->size_bytes, byte_idx + 1);
+                if (new_size > node->capacity_bytes) {
+                    size_t new_cap = std::max(new_size, node->capacity_bytes * 2);
+                    uint8_t* new_data = new uint8_t[new_cap];
+                    std::memcpy(new_data, node->data, node->size_bytes);
+                    std::memset(new_data + node->size_bytes, 0,
+                                new_cap - node->size_bytes);
+                    delete[] node->data;
+                    node->data           = new_data;
+                    node->capacity_bytes = new_cap;
+                }
+                // FIX: the node used to grow here without m_total_bytes being
+                // updated, so total_bytes() and to_bytes() under-reported.
+                grew_by         = new_size - node->size_bytes;
+                node->size_bytes = new_size;
             }
-        } else if (!m_history.empty()) {
-            // Mirror the recorded schedule last-to-first (enforced replay).
-            size_t done = 0;
-            for (size_t k = m_history.size(); k-- > 0 && done < rounds;) {
-                const auto& rec = m_history[k];
-                const size_t chunk = std::min(rounds - done, rec.rounds);
-                m_active = rec.member; m_grain = rec.grain;
-                if (m_has_post) apply_op(m_post_fwd, m_post_inv, false);
-                dispatch_member(rec.member, chunk, false);
-                if (m_has_pre)  apply_op(m_pre_fwd,  m_pre_inv,  false);
-                done += chunk;
+            uint8_t bit_value = (value >> (bits_per_elem - 1 - i)) & 1;
+            uint8_t mask = (1u << (7 - bit_in_byte));
+            if (bit_value) node->data[byte_idx] |= mask;
+            else           node->data[byte_idx] &= ~mask;
+        }
+        if (grew_by) m_total_bytes.fetch_add(grew_by);
+        invalidate_position_cache();
+    }
+
+    // ---- wide (1..128 bit) element access ----------------------------------
+    u128 get_element_wide(uint64_t element_index) const {
+        if (m_bulk_active.load(std::memory_order_relaxed))
+            throw std::logic_error("get_element_wide is not available inside a bulk window");
+        std::shared_lock lock(m_list_mutex);
+        auto [node, offset] = find_node_at_element(element_index);
+        if (!node) return {};
+        return read_wide_raw(node, offset);
+    }
+
+    void set_element_wide(uint64_t element_index, u128 value) {
+        if (m_bulk_active.load(std::memory_order_relaxed))
+            throw std::logic_error("set_element_wide is not available inside a bulk window");
+        std::unique_lock lock(m_list_mutex);
+        auto [node, offset] = find_node_at_element(element_index);
+        if (!node) return;
+        const size_t bits = bit_mode_to_size(node->mode);
+        if ((offset + 1) * bits > node->size_bytes * 8)
+            throw std::out_of_range("set_element_wide: element lies beyond the node's storage");
+        write_wide_raw(node, offset, u128_and(value, width_mask128(bits)));
+    }
+
+    // Byte access is over the packed storage stream (the bytes to_bytes()
+    // returns), independent of the element width.
+    uint8_t get_byte(size_t position) const {
+        if (m_bulk_active.load(std::memory_order_relaxed))
+            throw std::logic_error("get_byte is not available inside a bulk window");
+        std::shared_lock lock(m_list_mutex);
+        for (node_t* node = m_head.load(); node != nullptr; node = node->next.load()) {
+            if (position < node->size_bytes) return node->data[position];
+            position -= node->size_bytes;
+        }
+        return 0;
+    }
+
+    void set_byte(size_t position, uint8_t value) {
+        if (m_bulk_active.load(std::memory_order_relaxed))
+            throw std::logic_error("set_byte is not available inside a bulk window");
+        std::unique_lock lock(m_list_mutex);
+        for (node_t* node = m_head.load(); node != nullptr; node = node->next.load()) {
+            if (position < node->size_bytes) { node->data[position] = value; return; }
+            position -= node->size_bytes;
+        }
+    }
+```
+
+**End of h3 — the class is still open.** h4 continues directly inside `container_t`.
+
+---
+
+# h4 — container_t: appends, insertion, tags, snapshots, utilities
+
+> Fixes 5, 6, 7 land here.
+
+```cpp
+    // ========================================================================
+    // Bulk Append Operations
+    // ========================================================================
+    void append_elements(const uint64_t* elements, size_t count,
+                         const std::string& tag = "") {
+        if (!elements || count == 0) return;
+        require_scalar_width(m_global_mode);
+        std::unique_lock lock(m_list_mutex);
+
+        const size_t bits_per_elem = bit_mode_to_size(m_global_mode);
+        if (count > (std::numeric_limits<size_t>::max() - 7) / bits_per_elem)
+            throw std::length_error("append_elements: element count is too large");
+        const size_t bytes_needed = bits_to_bytes(count * bits_per_elem);
+
+        node_t* node = new node_t(std::max(bytes_needed, m_bytes_per_element * 64),
+                                  m_next_node_id++, m_global_mode, tag);
+        node->element_count = count;
+
+        if (bits_per_elem % 8 == 0) {
+            // Whole-byte widths only; every other width takes the bit-exact path
+            // below. Most-significant byte first: get_element()/set_element()
+            // address bits MSB-first.
+            size_t bytes_per_elem = bits_per_elem / 8;
+            for (size_t i = 0; i < count; ++i) {
+                for (size_t b = 0; b < bytes_per_elem; ++b) {
+                    node->data[i * bytes_per_elem + b] = static_cast<uint8_t>(
+                        (elements[i] >> ((bytes_per_elem - 1 - b) * 8)) & 0xFF);
+                }
             }
+            node->size_bytes = count * bytes_per_elem;
         } else {
-            // Paired load/decrypt fallback: regenerate selection from seed.
-            size_t done = 0;
-            while (done < rounds) {
-                if (m_remaining == 0) select_next();
-                const size_t chunk = std::min(rounds - done, m_remaining);
-                if (m_has_post) apply_op(m_post_fwd, m_post_inv, false);
-                dispatch_member(m_active, chunk, false);
-                if (m_has_pre)  apply_op(m_pre_fwd,  m_pre_inv,  false);
-                done += chunk; m_remaining -= chunk;
+            std::vector<uint8_t> packed(bytes_needed, 0);
+            for (size_t i = 0; i < count; ++i) {
+                size_t start_bit = i * bits_per_elem;
+                for (size_t b = 0; b < bits_per_elem; ++b) {
+                    if (elements[i] & (1ULL << (bits_per_elem - 1 - b))) {
+                        size_t bit_pos     = start_bit + b;
+                        size_t byte_idx    = bit_pos / 8;
+                        size_t bit_in_byte = 7 - (bit_pos % 8);
+                        if (byte_idx < packed.size())
+                            packed[byte_idx] |= (1 << bit_in_byte);
+                    }
+                }
             }
+            std::memcpy(node->data, packed.data(), bytes_needed);
+            node->size_bytes = bytes_needed;
+        }
+
+        node_t* tail = m_tail.load();
+        if (!tail) { m_head = node; m_tail = node; }
+        else { tail->next = node; node->prev = tail; m_tail = node; }
+        add_node_to_maps(node);
+        m_total_elements.fetch_add(count);
+        m_total_bytes.fetch_add(node->size_bytes);
+        m_node_count.fetch_add(1);
+        invalidate_position_cache();
+    }
+
+    // Any width 1..128.
+    void append_elements_wide(const u128* elements, size_t count,
+                              const std::string& tag = "") {
+        if (!elements || count == 0) return;
+        std::unique_lock lock(m_list_mutex);
+        const size_t bits = bit_mode_to_size(m_global_mode);
+        if (count > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::length_error("append_elements_wide: element count is too large");
+        const size_t bytes_needed = bits_to_bytes(count * bits);
+
+        node_t* node = new node_t(std::max(bytes_needed, m_bytes_per_element * 64),
+                                  m_next_node_id++, m_global_mode, tag);
+        node->element_count = count;
+        node->size_bytes    = bytes_needed;
+        const u128 mask = width_mask128(bits);
+        for (size_t i = 0; i < count; ++i)
+            write_wide_raw(node, i, u128_and(elements[i], mask));
+        link_node(node);
+    }
+
+    // `count` zero elements at the container's width.
+    void append_zero_elements(size_t count, const std::string& tag = "") {
+        if (count == 0) return;
+        std::unique_lock lock(m_list_mutex);
+        const size_t bits = bit_mode_to_size(m_global_mode);
+        if (count > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::length_error("append_zero_elements: element count is too large");
+        const size_t bytes_needed = bits_to_bytes(count * bits);
+        node_t* node = new node_t(std::max(bytes_needed, m_bytes_per_element * 64),
+                                  m_next_node_id++, m_global_mode, tag);
+        node->element_count = count;
+        node->size_bytes    = bytes_needed;
+        link_node(node);
+    }
+
+    void append_element(uint64_t element, const std::string& tag = "") {
+        append_elements(&element, 1, tag);
+    }
+
+    void append_bytes(const uint8_t* bytes, size_t byte_count,
+                      const std::string& tag = "") {
+        if (!bytes || byte_count == 0) return;
+        std::unique_lock lock(m_list_mutex);
+
+        // Honour the container's global bit mode.
+        const size_t bits = bit_mode_to_size(m_global_mode);
+        if (byte_count > (std::numeric_limits<size_t>::max() - (bits - 1)) / 8)
+            throw std::length_error("append_bytes: input is too large");
+        const size_t total_bits = byte_count * 8;
+        const size_t elements   = (total_bits + bits - 1) / bits;
+        if (elements > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::length_error("append_bytes: packed size overflows size_t");
+        const size_t stored_bytes = bits_to_bytes(elements * bits);
+
+        node_t* node = new node_t(std::max(stored_bytes, m_bytes_per_element * 64),
+                                  m_next_node_id++, m_global_mode, tag);
+        node->element_count = elements;
+        std::memcpy(node->data, bytes, byte_count);
+        if (stored_bytes > byte_count)
+            std::memset(node->data + byte_count, 0, stored_bytes - byte_count);
+        node->size_bytes = stored_bytes;
+        node->mode       = m_global_mode;
+
+        node_t* tail = m_tail.load();
+        if (!tail) { m_head = node; m_tail = node; }
+        else { tail->next = node; node->prev = tail; m_tail = node; }
+        add_node_to_maps(node);
+        m_total_elements.fetch_add(elements);
+        m_total_bytes.fetch_add(stored_bytes);
+        m_node_count.fetch_add(1);
+        invalidate_position_cache();
+    }
+
+    void append_packed_bytes(const uint8_t* bytes, size_t byte_count,
+                             size_t element_count, const std::string& tag = "") {
+        const size_t bits = bit_mode_to_size(m_global_mode);
+        if (!is_valid_bit_width(bits))
+            throw std::invalid_argument("Packed element widths must be between 1 and 128 bits");
+        if (element_count > std::numeric_limits<size_t>::max() / bits)
+            throw std::length_error("Packed element count is too large");
+        const size_t required_bytes = bits_to_bytes(element_count * bits);
+        if (required_bytes != byte_count || (byte_count != 0 && !bytes))
+            throw std::invalid_argument("Packed byte count does not match the element count");
+        if (element_count == 0) return;
+
+        std::unique_lock lock(m_list_mutex);
+        node_t* node = new node_t(std::max(required_bytes, m_bytes_per_element * 64),
+                                  m_next_node_id++, m_global_mode, tag);
+        std::memcpy(node->data, bytes, required_bytes);
+        node->element_count = element_count;
+        node->size_bytes    = required_bytes;
+        node->mode          = m_global_mode;
+
+        node_t* tail = m_tail.load();
+        if (!tail) { m_head = node; m_tail = node; }
+        else { tail->next = node; node->prev = tail; m_tail = node; }
+        add_node_to_maps(node);
+        m_total_elements.fetch_add(element_count);
+        m_total_bytes.fetch_add(required_bytes);
+        m_node_count.fetch_add(1);
+        invalidate_position_cache();
+    }
+
+    // ========================================================================
+    // Insertion API (arbitrary point insertion)
+    // ========================================================================
+    // Inserts `count` elements so that the first lands at `element_offset`;
+    // element_offset >= element_count() appends. Existing node boundaries,
+    // per-node widths and tags are preserved: a node straddling the insertion
+    // point is split (left part keeps its tag, right part is untagged) and the
+    // new elements form their own node carrying `tag`. Strong exception
+    // guarantee: if anything throws, the container is unchanged.
+    void insert_elements(size_t element_offset, const uint64_t* elements,
+                         size_t count, const std::string& tag = "") {
+        if (!elements || count == 0) return;
+        if (m_bulk_active.load(std::memory_order_acquire))
+            throw std::logic_error("insert_elements is not available inside a bulk window");
+        require_scalar_width(m_global_mode);
+
+        container_t piece(4096, m_global_mode);
+        piece.append_elements(elements, count, tag);
+        const segment_snapshot inserted = piece.snapshot_segments().front();
+
+        auto make_segment = [](BitMode mode, const uint64_t* values, size_t n,
+                               const std::string& node_tag) {
+            container_t tmp(4096, mode);
+            tmp.append_elements(values, n, node_tag);
+            return tmp.snapshot_segments().front();
+        };
+
+        std::vector<segment_snapshot> segments = snapshot_segments();
+        std::vector<segment_snapshot> out;
+        out.reserve(segments.size() + 2);
+
+        size_t remaining = element_offset;
+        bool   placed    = false;
+        for (auto& seg : segments) {
+            if (placed) { out.push_back(std::move(seg)); continue; }
+            if (remaining == 0) {                     // exactly on a node boundary
+                out.push_back(inserted);
+                placed = true;
+                out.push_back(std::move(seg));
+                continue;
+            }
+            if (remaining >= seg.element_count) {     // insertion point is further on
+                remaining -= seg.element_count;
+                out.push_back(std::move(seg));
+                continue;
+            }
+            // Insertion point is inside this node: split it.
+            require_scalar_width(seg.mode);
+            container_t whole(4096, seg.mode);
+            whole.restore_segments({seg}, seg.mode);
+            const std::vector<uint64_t> values = whole.to_elements();
+            out.push_back(make_segment(seg.mode, values.data(), remaining, seg.tag));
+            out.push_back(inserted);
+            out.push_back(make_segment(seg.mode, values.data() + remaining,
+                                       values.size() - remaining, std::string()));
+            placed = true;
+        }
+        if (!placed) out.push_back(inserted);
+        restore_segments(out, m_global_mode);
+    }
+
+    void insert_element(size_t element_offset, uint64_t element,
+                        const std::string& tag = "") {
+        insert_elements(element_offset, &element, 1, tag);
+    }
+
+    // Byte-stream insertion. Offsets and lengths are expressed in bytes of the
+    // packed stream (the layout to_bytes() returns), so they must cover a whole
+    // number of elements of the current width.
+    void insert_bytes(size_t byte_offset, const uint8_t* bytes, size_t byte_count,
+                      const std::string& tag = "") {
+        if (!bytes || byte_count == 0) return;
+        require_scalar_width(m_global_mode);
+        const size_t bits = bit_mode_to_size(m_global_mode);
+        constexpr size_t limit = std::numeric_limits<size_t>::max() / 8;
+        if (byte_count > limit || byte_offset > limit)
+            throw std::length_error("insert_bytes: offset or length is too large");
+        const size_t offset_bits = byte_offset * 8;
+        const size_t count_bits  = byte_count * 8;
+        if (offset_bits % bits != 0 || count_bits % bits != 0)
+            throw std::invalid_argument(
+                "insert_bytes: offset and length must cover whole elements "
+                "of the current bit width");
+        container_t piece(4096, m_global_mode);
+        piece.append_bytes(bytes, byte_count);
+        const std::vector<uint64_t> elements = piece.to_elements();
+        insert_elements(offset_bits / bits, elements.data(), elements.size(), tag);
+    }
+
+    // ========================================================================
+    // Tag Management
+    // ========================================================================
+    // FIX: node->tag used to be written under m_tag_mutex alone while
+    // snapshot_segments() read it under m_list_mutex. Take the list lock first
+    // so the lock order stays list -> map -> tag everywhere.
+    void tag_node(const std::string& tag, uint64_t node_id) {
+        std::unique_lock list_lock(m_list_mutex);
+        node_t* node = find_node_by_id(node_id);
+        if (!node) return;
+        std::unique_lock lock(m_tag_mutex);
+        if (!node->tag.empty()) m_tag_to_node.erase(node->tag);
+        node->tag = tag;
+        if (!tag.empty()) m_tag_to_node[tag] = node_id;
+    }
+
+    void tag_current_node(const std::string& tag) {
+        std::shared_lock list_lock(m_list_mutex);
+        node_t* tail = m_tail.load();
+        const uint64_t id = tail ? tail->node_id : 0;
+        const bool have   = tail != nullptr;
+        list_lock.unlock();
+        if (have) tag_node(tag, id);
+    }
+
+    node_t* get_node_by_tag(const std::string& tag) const {
+        return find_node_by_tag(tag);
+    }
+
+    std::vector<uint64_t> read_tagged_chunk(const std::string& tag) const {
+        node_t* node = find_node_by_tag(tag);
+        if (!node) return {};
+        // FIX: this read used to run with no list lock at all.
+        std::shared_lock lock(m_list_mutex);
+        require_scalar_width(node->mode);
+        std::vector<uint64_t> result(node->element_count);
+        for (size_t i = 0; i < node->element_count; ++i)
+            result[i] = read_element_raw(node, i);
+        return result;
+    }
+
+    // ========================================================================
+    // Node Operations
+    // ========================================================================
+    void set_node_mode(uint64_t node_id, BitMode mode) {
+        std::unique_lock lock(m_list_mutex);
+        node_t* node = find_node_by_id(node_id);
+        if (!node) return;
+        if (node->mode == mode) return;
+        if (mode == BitMode::BYTE) pack_node_to_bytes(node);
+        else                       unpack_node_to_mode(node, mode);
+    }
+
+    void set_node_mode_by_tag(const std::string& tag, BitMode mode) {
+        node_t* node = find_node_by_tag(tag);
+        if (node) set_node_mode(node->node_id, mode);
+    }
+
+    void collapse_node(uint64_t node_id) {
+        std::unique_lock lock(m_list_mutex);
+        node_t* node = find_node_by_id(node_id);
+        if (node && node->mode != BitMode::BYTE) pack_node_to_bytes(node);
+    }
+
+    void collapse_all() {
+        std::unique_lock lock(m_list_mutex);
+        node_t* node = m_head.load();
+        while (node) {
+            if (node->mode != BitMode::BYTE) pack_node_to_bytes(node);
+            node = node->next.load();
         }
     }
-    void apply_op(const element_op& fwd, const element_op& inv, bool forward) {
-        const size_t bits = bit_mode_to_size(m_settings.bit_mode);
-        const uint64_t mask = width_mask(bits);
-        const element_op& fn = forward ? fwd : inv;
-        m_container.begin_bulk();
-        for (uint64_t i = 0; i < m_container.total_elements(); ++i)
-            m_container.set_element(i, fn(m_container.get_element(i), bits, m_grain) & mask);
-        m_container.end_bulk();
-    }
-    void dispatch_member(size_t idx, size_t rounds, bool forward) {
-        dispatch_member_impl(std::make_index_sequence<N>{}, idx, rounds, forward);
-    }
-    template<size_t... Is>
-    void dispatch_member_impl(std::index_sequence<Is...>, size_t idx, size_t rounds, bool forward) {
-        using Fn = void(*)(genetic_pool&, size_t, bool);
-        static constexpr Fn table[] = { &run_member<Is>... };
-        if (idx >= N) throw std::logic_error("genetic_pool: member index out of range");
-        table[idx](*this, rounds, forward);
-    }
-    template<size_t I>
-    static void run_member(genetic_pool& self, size_t rounds, bool forward) {
-        auto& m = std::get<I>(self.m_members);
-        m.settings() = self.m_settings;
-        if (forward) m.encrypt(rounds); else m.decrypt(rounds);
-    }
-};
 
-I'll build this as a complete, compile-tested replacement header delivered in parts. First, let me set up the environment and verify the original code compiles so I have a working baseline.
-# genetic_cipher v7.0 — Complete Implementation
+    // ========================================================================
+    // Utility Methods
+    // ========================================================================
+    struct segment_snapshot {
+        BitMode mode = BitMode::BYTE;
+        size_t  element_count = 0;
+        std::string tag;
+        std::vector<uint8_t> bytes;
+    };
 
-**Verification note first:** I assembled the full header in the sandbox (1,365 lines, all sections written), but the sandbox only has g++ 8.3 (no C++20), so a full compile test wasn't possible, and my final structural check ran against a stale file snapshot after a sandbox filesystem reset — its "missing symbols" output is unreliable. Treat this as **compile-unverified**: build with `g++-12`/`clang++-16`, `-std=c++20`, your real `pqc_crypto.hpp`, and OpenSSL ≥ 3.2 before trusting it.
+    // Preserve node boundaries, per-node widths, tags and padding bytes.
+    // StealthGrowth uses this snapshot so its inverse can reconstruct the
+    // exact logical container layout, including non-byte-aligned modes.
+    std::vector<segment_snapshot> snapshot_segments() const {
+        if (m_bulk_active.load(std::memory_order_acquire))
+            throw std::logic_error("snapshot_segments is not available inside a bulk window");
+        std::shared_lock lock(m_list_mutex);
+        std::vector<segment_snapshot> result;
+        result.reserve(m_node_count.load());
+        for (node_t* node = m_head.load(); node; node = node->next.load()) {
+            segment_snapshot item;
+            item.mode          = node->mode;
+            item.element_count = node->element_count;
+            item.tag           = node->tag;
+            item.bytes.assign(node->data, node->data + node->size_bytes);
+            result.push_back(std::move(item));
+        }
+        return result;
+    }
 
-Because of output limits, I'm delivering this with the continue method you asked for: **Part 1 below contains every new/changed component in full**. Everything not shown is carried over **verbatim from your v6.3 header** (the carry-over manifest at the end lists exactly what). Say **continue** and Part 2 will emit the remaining verbatim blocks assembled into the single final file.
+    void restore_segments(const std::vector<segment_snapshot>& segments,
+                          BitMode global_mode) {
+        if (m_bulk_active.load(std::memory_order_acquire))
+            throw std::logic_error("restore_segments is not available inside a bulk window");
+        if (!is_valid_bit_width(bit_mode_to_size(global_mode)))
+            throw std::invalid_argument("restore_segments: invalid global bit mode");
+
+        // Validate the complete snapshot before mutating this container.
+        for (const auto& item : segments) {
+            const size_t bits = bit_mode_to_size(item.mode);
+            if (!is_valid_bit_width(bits))
+                throw std::invalid_argument("restore_segments: invalid node bit mode");
+            if (item.element_count > (std::numeric_limits<size_t>::max() - 7) / bits)
+                throw std::length_error("restore_segments: element count overflow");
+            const size_t minimum_bytes = bits_to_bytes(item.element_count * bits);
+            if (item.bytes.size() < minimum_bytes)
+                throw std::runtime_error("restore_segments: truncated node bytes");
+        }
+
+        container_t rebuilt(4096, global_mode);
+        {
+            std::unique_lock lock(rebuilt.m_list_mutex);
+            for (const auto& item : segments) {
+                const size_t capacity = std::max(item.bytes.size(),
+                                                 rebuilt.m_bytes_per_element * 64);
+                node_t* node = new node_t(capacity, rebuilt.m_next_node_id++,
+                                          item.mode, item.tag);
+                node->element_count = item.element_count;
+                node->size_bytes    = item.bytes.size();
+                if (!item.bytes.empty())
+                    std::memcpy(node->data, item.bytes.data(), item.bytes.size());
+                rebuilt.link_node(node);
+            }
+        }
+        *this = std::move(rebuilt);
+    }
+
+    size_t element_count() const { return m_total_elements.load(); }
+    size_t total_bytes()   const { return m_total_bytes.load(); }
+    size_t node_count()    const { return m_node_count.load(); }
+    BitMode global_mode()  const { return m_global_mode; }
+
+    std::vector<uint8_t> to_bytes() const {
+        std::shared_lock lock(m_list_mutex);
+        std::vector<uint8_t> result;
+        result.reserve(m_total_bytes.load());
+        node_t* node = m_head.load();
+        while (node) {
+            result.insert(result.end(), node->data, node->data + node->size_bytes);
+            node = node->next.load();
+        }
+        return result;
+    }
+
+    std::vector<uint64_t> to_elements() const {
+        // Avoid recursively acquiring m_list_mutex through get_element().
+        std::shared_lock lock(m_list_mutex);
+        std::vector<uint64_t> result;
+        result.reserve(m_total_elements.load());
+        for (node_t* node = m_head.load(); node != nullptr; node = node->next.load()) {
+            require_scalar_width(node->mode);
+            for (size_t i = 0; i < node->element_count; ++i)
+                result.push_back(read_element_raw(node, i));
+        }
+        return result;
+    }
+
+    void clear() {
+        std::unique_lock lock(m_list_mutex);
+        node_t* curr = m_head.load();
+        while (curr) {
+            node_t* next = curr->next.load();
+            delete curr;
+            curr = next;
+        }
+        m_head = nullptr;
+        m_tail = nullptr;
+        m_total_elements = 0;
+        m_total_bytes    = 0;
+        m_node_count     = 0;
+        m_next_node_id   = 0;
+        {
+            std::unique_lock map_lock(m_node_map_mutex);
+            m_node_map.clear();
+        }
+        {
+            std::unique_lock tag_lock(m_tag_mutex);
+            m_tag_to_node.clear();
+        }
+        invalidate_position_cache();
+    }
+
+    void resize(size_t new_byte_size) {
+        const size_t current = total_bytes();
+        if (new_byte_size <= current) return;
+        const size_t bits = bit_mode_to_size(m_global_mode);
+        append_zero_elements(((new_byte_size - current) * 8 + bits - 1) / bits);
+    }
+
+    // Re-view the whole container at another element width without copying.
+    // Valid when one width is a multiple of the other (e.g. 128 <-> 64): storage
+    // is packed MSB-first, so the bytes are identical and only the element
+    // boundaries move.
+    void reinterpret_width(BitMode new_mode) {
+        if (m_bulk_active.load(std::memory_order_relaxed))
+            throw std::logic_error("reinterpret_width is not available inside a bulk window");
+        const size_t old_bits = bit_mode_to_size(m_global_mode);
+        const size_t new_bits = bit_mode_to_size(new_mode);
+        if (!is_valid_bit_width(new_bits))
+            throw std::invalid_argument("reinterpret_width: bit width must be 1..128");
+        if (old_bits == new_bits) return;
+
+        const size_t big = std::max(old_bits, new_bits);
+        const size_t small = std::min(old_bits, new_bits);
+        if (big % small != 0)
+            throw std::invalid_argument("reinterpret_width: widths must divide each other");
+
+        std::unique_lock lock(m_list_mutex);
+        for (node_t* n = m_head.load(); n; n = n->next.load()) {
+            if (n->mode != m_global_mode)
+                throw std::logic_error("reinterpret_width: mixed-width container");
+            if ((n->element_count * old_bits) % new_bits != 0)
+                throw std::logic_error("reinterpret_width: node does not split into whole elements");
+        }
+        size_t total = 0;
+        for (node_t* n = m_head.load(); n; n = n->next.load()) {
+            n->element_count = n->element_count * old_bits / new_bits;
+            n->mode          = new_mode;
+            total += n->element_count;
+        }
+        m_total_elements    = total;
+        m_global_mode       = new_mode;
+        m_bytes_per_element = std::max<size_t>(1, bits_to_bytes(new_bits));
+        invalidate_position_cache();
+    }
+};  // end container_t
+```
+
+**End of h4 — `container_t` is now closed.**
 
 ---
 
-## What changed vs. your original — summary
+# h5 — StealthStorage and the bidirectional PRNG
 
-| # | Feature | Where |
-|---|---------|-------|
-| 1 | Container as directory entity (memory + file form, same API) | `container_t::flush()/reload()/set_backing_path()`, file-form ctor |
-| 2 | Bulk-window race **fixed** (mutex held across whole window + owner thread) | `begin_bulk/end_bulk/m_bulk_mutex/m_bulk_owner` |
-| 3 | **GrainStore on all requested ops** (your latest requirement) | 19 tags templated + `GrainedShape<Base,G>` wrappers for the 6 math transforms + generic dispatch |
-| 4 | Stream input / serialization, type tokens, mean-XOR & nibble codecs | `stream_serializer`, `type_registry`, `mean_xor_codec`, `nibble_codec` |
-| 5 | Template-first byte-code engine with explicit format contract | `cipher_opcode`, `bytecode_format`, `cipher_engine` |
-| 6 | Flush / callback / wait / status-loop API | `set_done_callback`, `processing()`, `continue_wait(ms)`, `wait()`, `close_package()` |
-| 7 | Async multi-container encrypt/decrypt with job handle | `encrypt_async(vector<container_t*>)`, `async_job` |
-| 8 | Automatic stealth service, end-of-frame blending | `set_stealth_payload`, `apply_stealth_overlay` (after all transforms), `remove_stealth_overlay` (before inverses) |
-| 9 | `genetic_pool` per your spec, adapted to the real header signature | `pool_cipher_spec`, `expand`, shared-container binding, **recorded replay schedule** so decrypt mirrors encrypt |
-
-Key design decisions on your open questions:
-- **"Signature"** = cheap format identifier (`serialization_token`); integrity stays with the keyed cipher layers. Picked one, as your notes demanded.
-- **Pool ↔ header mismatch resolved**: your header is `GeneticCipherT<ModeList, InitialMode, Operations...>`, so `expand` produces `GeneticCipherT<M, BitMode::BYTE, Ts...>` and members are **bound to the pool's container** via `bind_container()` — one shared container, as specified.
-- **Replay enforced, not just documented**: the pool records `(member, rounds, grain)` during encrypt and replays it last-to-first during decrypt. This fixes a real bug in your draft pool (PRNG-selected member order can't be regenerated identically in reverse).
-- **`continue_wait` only yields**; the worker thread owns pipeline progression.
-- **Byte code selects among compile-time-instantiated pipelines** — no runtime vtable ciphers; the format is the provider contract.
-
----
-
-## Part 1 — New and changed code (complete)
-
-### 1A. Settings additions (inside `EncryptionSettings`, keep all original fields)
-
-```cpp
-    // --- v7 additions -------------------------------------------------------
-    bool enable_stealth_overlay = false;         // automatic stealth service
-    std::string container_backing_path;          // directory-entity file form
-    size_t async_workers = 1;                    // encrypt_async worker count
-```
-
-Version constants become `VERSION_MAJOR = 7; VERSION_MINOR = 0; VERSION_PATCH = 0;` (archive format breaks compatibility — intentional).
-
-### 1B. `container_t` — bulk-window fix + directory entity
-
-Replace the bulk-window members and `begin_bulk/end_bulk/get_element/set_element` with these; add the backing-path members and methods. **All other `container_t` members stay exactly as in your v6.3** (nodes, appends, insertion, tags, snapshots, `reinterpret_width`, etc.).
-
-```cpp
-    // v7 FIX: the bulk window is covered by one mutex held from begin_bulk to
-    // end_bulk. The old atomic-flag-only guard let two threads race on m_bulk.
-    std::vector<uint64_t> m_bulk;
-    std::vector<uint64_t> m_bulk_masks;
-    uint64_t m_bulk_uniform_mask = UINT64_MAX;
-    bool m_bulk_uniform = true;
-    std::atomic<bool> m_bulk_active{false};
-    std::atomic<std::thread::id> m_bulk_owner{};
-    std::mutex m_bulk_mutex;
-    // Directory-entity file form. Empty => memory-only.
-    std::string m_backing_path;
-    mutable std::mutex m_backing_mutex;
-
-    bool bulk_owned_here() const {
-        return m_bulk_active.load(std::memory_order_acquire) &&
-               m_bulk_owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
-    }
-public:
-    // File-form constructor: same object, backed by a directory path.
-    container_t(size_t chunk_size, BitMode mode, const std::string& backing_path)
-        : container_t(chunk_size, mode) {
-        m_backing_path = backing_path;
-        if (fs::exists(backing_path)) reload();
-    }
-    void set_backing_path(const std::string& path) {
-        std::lock_guard lock(m_backing_mutex); m_backing_path = path;
-    }
-    std::string backing_path() const {
-        std::lock_guard lock(m_backing_mutex); return m_backing_path;
-    }
-    bool is_file_backed() const {
-        std::lock_guard lock(m_backing_mutex); return !m_backing_path.empty();
-    }
-    void flush();       // defined out-of-line after segment_snapshot
-    void reload();
-    size_t total_elements() const { return m_total_elements.load(); } // pool alias
-
-    void begin_bulk() {
-        m_bulk_mutex.lock();                     // serializes concurrent windows
-        try {
-            std::shared_lock lock(m_list_mutex);
-            m_bulk.clear(); m_bulk_masks.clear();
-            m_bulk.reserve(m_total_elements.load());
-            bool first = true; uint64_t uniform = UINT64_MAX; bool uniform_ok = true;
-            for (node_t* node = m_head.load(); node; node = node->next.load()) {
-                size_t bits = bit_mode_to_size(node->mode);
-                if (bits > MAX_SCALAR_BITS) { m_bulk.clear(); require_scalar_width(node->mode); }
-                uint64_t mask = width_mask(bits);
-                if (first) { uniform = mask; first = false; }
-                else if (mask != uniform) uniform_ok = false;
-                for (size_t e = 0; e < node->element_count; ++e)
-                    m_bulk.push_back(read_element_raw(node, e));
-            }
-            m_bulk_uniform = uniform_ok; m_bulk_uniform_mask = uniform;
-            if (!uniform_ok) {
-                m_bulk_masks.reserve(m_bulk.size());
-                for (node_t* node = m_head.load(); node; node = node->next.load())
-                    for (size_t e = 0; e < node->element_count; ++e)
-                        m_bulk_masks.push_back(width_mask(bit_mode_to_size(node->mode)));
-            }
-            m_bulk_owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
-            m_bulk_active.store(true, std::memory_order_release);
-        } catch (...) { m_bulk_mutex.unlock(); throw; }
-        // m_bulk_mutex stays locked until end_bulk().
-    }
-    void end_bulk() {
-        if (!m_bulk_active.load(std::memory_order_acquire)) { m_bulk_mutex.unlock(); return; }
-        if (m_bulk_owner.load(std::memory_order_relaxed) != std::this_thread::get_id())
-            throw std::logic_error("end_bulk must run on the thread that opened the window");
-        try {
-            std::unique_lock lock(m_list_mutex);
-            size_t idx = 0;
-            for (node_t* node = m_head.load(); node && idx < m_bulk.size(); node = node->next.load())
-                for (size_t e = 0; e < node->element_count && idx < m_bulk.size(); ++e, ++idx)
-                    write_element_raw(node, e, m_bulk[idx]);
-            invalidate_position_cache();
-            m_bulk_active.store(false, std::memory_order_release);
-        } catch (...) {
-            m_bulk_active.store(false, std::memory_order_release);
-            m_bulk_mutex.unlock(); throw;
-        }
-        m_bulk_mutex.unlock();
-    }
-    uint64_t get_element(uint64_t element_index) const {
-        if (bulk_owned_here())
-            return (element_index < m_bulk.size()) ? m_bulk[element_index] : 0;
-        return get_element_locked(element_index);   // other threads: locked path
-    }
-    void set_element(uint64_t element_index, uint64_t value) {
-        if (bulk_owned_here()) {
-            if (element_index < m_bulk.size())
-                m_bulk[element_index] = value & (m_bulk_uniform ? m_bulk_uniform_mask
-                                                                : m_bulk_masks[element_index]);
-            return;
-        }
-        set_element_locked(element_index, value);
-    }
-```
-
-Move constructors/assignment additionally transfer `m_backing_path` (and clear the source's). `restore_segments` copies `m_backing_path` into the rebuilt container before the move-assign. Out-of-line file form (place right after the class):
-
-```cpp
-inline void container_t::flush() {
-    std::string path;
-    { std::lock_guard lock(m_backing_mutex); path = m_backing_path; }
-    if (path.empty()) return;                       // memory-only entity
-    const auto segments = snapshot_segments();
-    std::vector<uint8_t> out{'G','C','C','T'};
-    auto put32 = [&out](uint32_t v){ for(int i=0;i<4;++i) out.push_back(uint8_t(v>>(i*8))); };
-    auto put64 = [&out](uint64_t v){ for(int i=0;i<8;++i) out.push_back(uint8_t(v>>(i*8))); };
-    put32(1);
-    out.push_back(static_cast<uint8_t>(m_global_mode));
-    put32(static_cast<uint32_t>(segments.size()));
-    for (const auto& s : segments) {
-        out.push_back(static_cast<uint8_t>(s.mode));
-        put64(s.element_count); put64(s.bytes.size());
-        put32(static_cast<uint32_t>(s.tag.size()));
-        out.insert(out.end(), s.tag.begin(), s.tag.end());
-        out.insert(out.end(), s.bytes.begin(), s.bytes.end());
-    }
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) throw std::runtime_error("container_t::flush cannot open: " + path);
-    f.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
-    if (!f) throw std::runtime_error("container_t::flush failed: " + path);
-}
-inline void container_t::reload() {
-    std::string path;
-    { std::lock_guard lock(m_backing_mutex); path = m_backing_path; }
-    if (path.empty()) throw std::logic_error("reload requires a backing path");
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("reload cannot open: " + path);
-    std::vector<uint8_t> in((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (in.size() < 9 || std::memcmp(in.data(), "GCCT", 4) != 0)
-        throw std::runtime_error("reload: invalid backing file");
-    size_t pos = 4;
-    auto take32 = [&]() -> uint32_t {
-        if (pos + 4 > in.size()) throw std::runtime_error("truncated backing file");
-        uint32_t v = 0; for (int i=0;i<4;++i) v |= uint32_t(in[pos++]) << (i*8); return v; };
-    auto take64 = [&]() -> uint64_t {
-        if (pos + 8 > in.size()) throw std::runtime_error("truncated backing file");
-        uint64_t v = 0; for (int i=0;i<8;++i) v |= uint64_t(in[pos++]) << (i*8); return v; };
-    if (take32() != 1) throw std::runtime_error("unsupported backing version");
-    const BitMode gm = static_cast<BitMode>(in[pos++]);
-    const uint32_t count = take32();
-    std::vector<segment_snapshot> segments; segments.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        if (pos >= in.size()) throw std::runtime_error("truncated backing file");
-        segment_snapshot s;
-        s.mode = static_cast<BitMode>(in[pos++]);
-        s.element_count = static_cast<size_t>(take64());
-        const uint64_t nb = take64(); const uint32_t tl = take32();
-        if (nb > in.size() - pos || tl > in.size() - pos - nb)
-            throw std::runtime_error("truncated backing segment");
-        s.tag.assign(reinterpret_cast<const char*>(in.data() + pos), tl); pos += tl;
-        s.bytes.assign(in.begin() + std::ptrdiff_t(pos), in.begin() + std::ptrdiff_t(pos + nb));
-        pos += size_t(nb);
-        segments.push_back(std::move(s));
-    }
-    restore_segments(segments, gm);
-}
-```
-
-### 1C. GrainStore-capable tags — your latest architectural change
-
-Replace the plain `struct ParallelScatter {};` … block with this (traits pattern matches your existing `is_bitwise_*` style):
+> Fix 9 lands in `blend_into_container`.
 
 ```cpp
 // ============================================================================
-// v7: GrainStore-capable parallel / noise / geometric / math operation tags.
-// Each accepts an optional GrainStore policy like the core tags. The grain is
-// applied as a positional post-stage forward and undone first on inverse
-// (apply_grain_stage / inverse_grain_stage), preserving exact reversibility.
+// Stealth Storage with Numeric Hash Integrity and Proper Insertion
 // ============================================================================
-template<typename G=GrainStore<>> struct ParallelScatter { using grain_store = G; };
-template<typename G=GrainStore<>> struct ParallelShuffle { using grain_store = G; };
-template<typename G=GrainStore<>> struct ParallelDiffuse { using grain_store = G; };
-template<typename T> struct is_parallel_scatter : std::false_type {};
-template<typename G> struct is_parallel_scatter<ParallelScatter<G>> : std::true_type {};
-template<typename T> struct is_parallel_shuffle : std::false_type {};
-template<typename G> struct is_parallel_shuffle<ParallelShuffle<G>> : std::true_type {};
-template<typename T> struct is_parallel_diffuse : std::false_type {};
-template<typename G> struct is_parallel_diffuse<ParallelDiffuse<G>> : std::true_type {};
-
-template<typename G=GrainStore<>> struct NoiseWhite     { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoisePink      { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseBrown     { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseGaussian  { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseImpulse   { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseQuantum   { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseAdaptive  { using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseStructured{ using grain_store = G; };
-template<typename G=GrainStore<>> struct NoiseChaotic   { using grain_store = G; };
-template<typename T> struct is_noise_white : std::false_type {};
-template<typename G> struct is_noise_white<NoiseWhite<G>> : std::true_type {};
-template<typename T> struct is_noise_pink : std::false_type {};
-template<typename G> struct is_noise_pink<NoisePink<G>> : std::true_type {};
-template<typename T> struct is_noise_brown : std::false_type {};
-template<typename G> struct is_noise_brown<NoiseBrown<G>> : std::true_type {};
-template<typename T> struct is_noise_gaussian : std::false_type {};
-template<typename G> struct is_noise_gaussian<NoiseGaussian<G>> : std::true_type {};
-template<typename T> struct is_noise_impulse : std::false_type {};
-template<typename G> struct is_noise_impulse<NoiseImpulse<G>> : std::true_type {};
-template<typename T> struct is_noise_quantum : std::false_type {};
-template<typename G> struct is_noise_quantum<NoiseQuantum<G>> : std::true_type {};
-template<typename T> struct is_noise_adaptive : std::false_type {};
-template<typename G> struct is_noise_adaptive<NoiseAdaptive<G>> : std::true_type {};
-template<typename T> struct is_noise_structured : std::false_type {};
-template<typename G> struct is_noise_structured<NoiseStructured<G>> : std::true_type {};
-template<typename T> struct is_noise_chaotic : std::false_type {};
-template<typename G> struct is_noise_chaotic<NoiseChaotic<G>> : std::true_type {};
-
-template<typename G=GrainStore<>> struct SpiralTransform    { using grain_store = G; };
-template<typename G=GrainStore<>> struct VoronoiTransform   { using grain_store = G; };
-template<typename G=GrainStore<>> struct FractalTransform   { using grain_store = G; };
-template<typename G=GrainStore<>> struct MobiusTransform    { using grain_store = G; };
-template<typename G=GrainStore<>> struct HyperbolicTransform{ using grain_store = G; };
-template<typename G=GrainStore<>> struct NestedSubdivide    { using grain_store = G; };
-template<typename G=GrainStore<>> struct StripBandWeave     { using grain_store = G; };
-template<typename T> struct is_spiral_transform : std::false_type {};
-template<typename G> struct is_spiral_transform<SpiralTransform<G>> : std::true_type {};
-template<typename T> struct is_voronoi_transform : std::false_type {};
-template<typename G> struct is_voronoi_transform<VoronoiTransform<G>> : std::true_type {};
-template<typename T> struct is_fractal_transform : std::false_type {};
-template<typename G> struct is_fractal_transform<FractalTransform<G>> : std::true_type {};
-template<typename T> struct is_mobius_transform : std::false_type {};
-template<typename G> struct is_mobius_transform<MobiusTransform<G>> : std::true_type {};
-template<typename T> struct is_hyperbolic_transform : std::false_type {};
-template<typename G> struct is_hyperbolic_transform<HyperbolicTransform<G>> : std::true_type {};
-template<typename T> struct is_nested_subdivide : std::false_type {};
-template<typename G> struct is_nested_subdivide<NestedSubdivide<G>> : std::true_type {};
-template<typename T> struct is_strip_band_weave : std::false_type {};
-template<typename G> struct is_strip_band_weave<StripBandWeave<G>> : std::true_type {};
-
-// Grain-capable wrappers for the mathematical ShapeTransform classes. The
-// underlying class keeps its name/behaviour; the wrapper adds grain_store so
-// the pipeline treats it like any tagged op. Bare classes still work as before.
-template<typename Base, typename G=GrainStore<>>
-struct GrainedShape : Base {
-    using grain_store = G;
-    using base_transform = Base;
-    explicit GrainedShape(const DistributionParams& p = DistributionParams()) : Base(p) {}
-};
-template<typename T> struct is_grained_shape : std::false_type {};
-template<typename B, typename G> struct is_grained_shape<GrainedShape<B,G>> : std::true_type {};
-
-template<typename G=GrainStore<>> using ModExpOp             = GrainedShape<ModExpTransform, G>;
-template<typename G=GrainStore<>> using DiscreteLogOp        = GrainedShape<DiscreteLogTransform, G>;
-template<typename G=GrainStore<>> using PrimeIndexPermuteOp  = GrainedShape<PrimeIndexPermute, G>;
-template<typename G=GrainStore<>> using PrimeFactorCascadeOp = GrainedShape<PrimeFactorCascade, G>;
-template<typename G=GrainStore<>> using ContinuedFractionOp  = GrainedShape<ContinuedFractionTransform, G>;
-template<typename G=GrainStore<>> using SternBrocotPermuteOp = GrainedShape<SternBrocotPermute, G>;
-template<typename G=GrainStore<>> using SquareOp             = GrainedShape<SquareTransform, G>;
-template<typename G=GrainStore<>> using CircleOp             = GrainedShape<CircleTransform, G>;
-template<size_t Sides, typename G=GrainStore<>> using PolygonOp = GrainedShape<RegularPolygonTransform<Sides>, G>;
-
-// Generic grain-store extraction for any operation type.
-template<typename T, typename=void> struct op_grain_store { using type = GrainStore<>; };
-template<typename T> struct op_grain_store<T, std::void_t<typename T::grain_store>> { using type = typename T::grain_store; };
-template<typename T> using op_grain_store_t = typename op_grain_store<T>::type;
-```
-
-**Usage** — every listed op now takes a grain policy exactly like `Scatter`:
-
-```cpp
-using namespace genetic_cipher;
-using Grain = GrainStore<GrayCodeStyle::Standard, GrayCodeStyle::Rotated>;
-
-using Cipher = GeneticCipher<BitMode::BYTE,
-    ParallelScatter<Grain>, ParallelShuffle<Grain>, ParallelDiffuse<Grain>,
-    NoiseWhite<Grain>, NoiseChaotic<Grain>, NoiseImpulse<Grain>,
-    SpiralTransform<Grain>, VoronoiTransform<Grain>, MobiusTransform<Grain>,
-    NestedSubdivide<Grain>, StripBandWeave<Grain>,
-    ModExpOp<Grain>, DiscreteLogOp<Grain>, PrimeIndexPermuteOp<Grain>,
-    PrimeFactorCascadeOp<Grain>, ContinuedFractionOp<Grain>, SternBrocotPermuteOp<Grain>>;
-```
-
-### 1D. Dispatch changes (the only edits inside the operation dispatcher)
-
-The two generic wrappers gain an `else` branch applying the grain stage for non-tagged ops (skipping StealthGrowth and bare shapes, which manage their own layout):
-
-```cpp
-template<typename T> void apply_operation(container_t& d){
-    if constexpr(grain_operation_traits<T>::is){
-        apply_operation_impl<T>(d);
-        if constexpr(!(grain_operation_traits<T>::kind==GrainOperationKind::Diffuse ||
-                       grain_operation_traits<T>::kind==GrainOperationKind::Mix ||
-                       (grain_operation_traits<T>::kind>=GrainOperationKind::ArithmeticNegate &&
-                        grain_operation_traits<T>::kind<=GrainOperationKind::ArithmeticDiv)))
-            apply_grain_stage<typename grain_operation_traits<T>::grain_store>(d);
-    } else {
-        apply_operation_impl<T>(d);
-        if constexpr(!stealth_growth_traits<T>::is && !std::is_base_of_v<ShapeTransform,T>)
-            apply_grain_stage<op_grain_store_t<T>>(d);
-    }
-}
-template<typename T> void apply_reverse_operation(container_t& d){
-    if constexpr(grain_operation_traits<T>::is){
-        if constexpr(!(grain_operation_traits<T>::kind==GrainOperationKind::Diffuse ||
-                       grain_operation_traits<T>::kind==GrainOperationKind::Mix ||
-                       (grain_operation_traits<T>::kind>=GrainOperationKind::ArithmeticNegate &&
-                        grain_operation_traits<T>::kind<=GrainOperationKind::ArithmeticDiv)))
-            inverse_grain_stage<typename grain_operation_traits<T>::grain_store>(d);
-        apply_reverse_operation_impl<T>(d);
-    } else {
-        if constexpr(!stealth_growth_traits<T>::is && !std::is_base_of_v<ShapeTransform,T>)
-            inverse_grain_stage<op_grain_store_t<T>>(d);
-        apply_reverse_operation_impl<T>(d);
-    }
-}
-```
-
-In `apply_operation_impl` / `apply_reverse_operation_impl`, every `std::is_same_v<T, ParallelScatter>`-style check becomes the trait form (`is_parallel_scatter<T>::value`, `is_noise_white<T>::value`, `is_spiral_transform<T>::value`, … — same bodies, both directions), and the shape branch becomes:
-
-```cpp
-else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
-    T transform(m_settings.shape_distribution);
-    apply_transform(&transform, data, false);
-    if constexpr (is_grained_shape<T>::value)          // forward
-        apply_grain_stage<typename T::grain_store>(data);
-}
-// inverse branch: grain undone FIRST, then inverse_transform:
-else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
-    if constexpr (is_grained_shape<T>::value)
-        inverse_grain_stage<typename T::grain_store>(data);
-    T transform(m_settings.shape_distribution);
-    apply_transform(&transform, data, true);
-}
-```
-
-Also update the terminal-stage `static_assert`s to compare against `TransformPQC<>` / `TransformChaCha20Poly1305<>` (they were already templates in your header; the asserts compared against the bare template name, which never matched — a latent bug fixed here).
-
-### 1E. `GeneticCipherT` — new members and public surface
-
-New private members (everything else in the class stays as your v6.3):
-
-```cpp
-    // v7: automatic stealth overlay service state.
-    std::vector<uint8_t> m_stealth_overlay_payload;
-    std::vector<uint8_t> m_stealth_overlay_key;
-    bool m_stealth_blended = false;
-    // v7: async job / callback status.
-    std::atomic<bool> m_processing{false};
-    std::function<void(bool /*forward*/, bool /*ok*/)> m_done_callback;
-    // v7: pool support — non-owning shared container.
-    container_t* m_shared_container = nullptr;
-```
-
-New constructor + binding + rounds interface (this is what makes your `genetic_pool` spec work against the real header):
-
-```cpp
-    explicit GeneticCipherT(container_t* shared, const EncryptionSettings& settings = EncryptionSettings())
-        : m_settings(settings), m_data(settings.container_chunk_size, settings.bit_mode),
-          m_current_encrypted_offset(0), m_shared_container(shared) {
-        m_mode_stack.push_back(m_settings.bit_mode);
-    }
-    void bind_container(container_t* shared) { m_shared_container = shared; }
-    container_t* bound_container() const { return m_shared_container; }
-    const EncryptionSettings& settings() const { return m_settings; }
-    CryptographicPRNG& prng() { return m_prng; }
-    using mode_list = ModeList;
-    static constexpr BitMode initial_mode = InitialMode;
-
-    // Rounds-based interface: each round re-runs the full pipeline; per-op
-    // reseeding makes rounds deterministic (paired-call contract).
-    void encrypt(size_t rounds) {
-        container_t& target = m_shared_container ? *m_shared_container : m_data;
-        for (size_t r = 0; r < rounds; ++r) encrypt_container(target);
-    }
-    void decrypt(size_t rounds) {
-        container_t& target = m_shared_container ? *m_shared_container : m_data;
-        for (size_t r = 0; r < rounds; ++r) decrypt_container(target);
-    }
-    // data() now returns the bound container when present:
-    container_t& data() { return m_shared_container ? *m_shared_container : m_data; }
-    const container_t& data() const { return m_shared_container ? *m_shared_container : m_data; }
-```
-
-Stealth service (public config, private hooks). Two hook lines are added to existing functions: **last line of `encrypt_container`** → `apply_stealth_overlay(target);` and **first thing in `decrypt_container` after the empty check** → `remove_stealth_overlay(target);`:
-
-```cpp
-    void set_stealth_payload(const_byte_span payload, const_byte_span key) {
-        if (key.empty() && !payload.empty())
-            throw std::invalid_argument("Stealth overlay requires a non-empty key");
-        m_stealth_overlay_payload.assign(payload.begin(), payload.end());
-        m_stealth_overlay_key.assign(key.begin(), key.end());
-        m_stealth.set_stealth_data(m_stealth_overlay_payload);
-        m_stealth_blended = false;
-    }
-    void clear_stealth_payload() {
-        m_stealth_overlay_payload.clear(); m_stealth_overlay_key.clear();
-        m_stealth.set_stealth_data({}); m_stealth_blended = false;
-    }
-    StealthStorage& stealth() { return m_stealth; }
-    bool stealth_blended() const { return m_stealth_blended; }
-    std::vector<uint8_t> extract_stealth_payload(container_t& ciphertext) {
-        return m_stealth.extract_from_container(ciphertext, m_stealth_overlay_key);
-    }
+class StealthStorage {
 private:
-    void apply_stealth_overlay(container_t& data) {
-        if (!m_settings.enable_stealth_overlay || m_stealth_overlay_payload.empty()) return;
-        // End-of-frame: all primary transforms complete. Dedicated PRNG stream
-        // so the primary keystream stays untouched.
-        m_prng.reseed(op_token(0x20000));
-        m_stealth.blend_into_container(data, m_stealth_overlay_key, m_prng);
-        m_stealth.generate_integrity_hash(data.to_bytes(), m_stealth_overlay_key);
-        m_stealth_blended = true;
-    }
-    void remove_stealth_overlay(container_t& data) {
-        if (!m_stealth_blended) return;
-        const auto& positions = m_stealth.scatter_positions();
-        std::vector<uint8_t> encoded = m_stealth_overlay_payload;
-        for (size_t i = 0; i < encoded.size(); ++i) {
-            encoded[i] ^= m_stealth_overlay_key[i % m_stealth_overlay_key.size()];
-            encoded[i] = std::rotl(encoded[i], static_cast<int>((i % 7) + 1));
+    std::vector<uint8_t> m_integrity_hash;
+    std::vector<uint8_t> m_stealth_data;
+    std::vector<std::pair<size_t, size_t>> m_scatter_positions;
+    // Original container bytes at each scatter position, in scatter traversal
+    // order. Required to reverse the XOR overlay used by blend_into_container().
+    std::vector<uint8_t> m_blend_originals;
+    bool     m_is_verified;
+    uint64_t m_stored_hash;
+
+    uint64_t compute_numeric_hash(const std::vector<uint8_t>& data,
+                                  const std::vector<uint8_t>& key) const {
+        uint64_t hash = 0x9e3779b97f4a7c15ULL;
+        for (size_t i = 0; i < data.size(); ++i) {
+            hash = (hash ^ data[i]) * 0x9e3779b97f4a7c15ULL;
+            hash = std::rotl(hash, 13);
+            if (i < key.size())
+                hash ^= static_cast<uint64_t>(key[i]) << (i % 56);
         }
-        size_t off = 0;
-        for (const auto& [pos, len] : positions)
-            for (size_t j = 0; j < len; ++j, ++off)
-                data.set_byte(pos + j, static_cast<uint8_t>(data.get_byte(pos + j) ^ encoded[off]));
-        m_stealth_blended = false;
+        for (size_t i = 0; i < m_scatter_positions.size(); ++i) {
+            hash = (hash ^ m_scatter_positions[i].first)  * 0x9e3779b97f4a7c15ULL;
+            hash = (hash ^ m_scatter_positions[i].second) * 0x9e3779b97f4a7c15ULL;
+            hash = std::rotl(hash, 17);
+        }
+        return hash;
     }
+
 public:
-```
+    StealthStorage() : m_is_verified(false), m_stored_hash(0) {}
 
-Callback / wait / status loop, async multi-container API, flush:
-
-```cpp
-    void set_done_callback(std::function<void(bool forward, bool ok)> cb) { m_done_callback = std::move(cb); }
-    bool processing() const { return m_processing.load(std::memory_order_acquire); }
-    // Yields only; the worker thread owns pipeline progression.
-    bool continue_wait(unsigned milliseconds = 1000) {
-        if (!processing()) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
-        std::this_thread::yield();
-        return processing();
+    void generate_integrity_hash(const std::vector<uint8_t>& encryption_result,
+                                 const std::vector<uint8_t>& key_material) {
+        m_stored_hash = compute_numeric_hash(encryption_result, key_material);
+        m_integrity_hash.resize(8);
+        for (size_t i = 0; i < 8; ++i)
+            m_integrity_hash[i] = static_cast<uint8_t>((m_stored_hash >> (i * 8)) & 0xFF);
     }
-    void wait() { while (processing()) continue_wait(10); }
 
-    struct async_job {
-        std::future<void> future;
-        std::atomic<bool>* processing_flag = nullptr;
-        bool processing() const { return processing_flag && processing_flag->load(std::memory_order_acquire); }
-        void wait() { if (future.valid()) future.wait(); }
-        bool continue_wait(unsigned ms = 1000) {
-            if (!processing()) return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-            std::this_thread::yield();
-            return processing();
-        }
-    };
-    async_job encrypt_async(std::vector<container_t*> targets) {
-        m_processing.store(true, std::memory_order_release);
-        async_job job; job.processing_flag = &m_processing;
-        job.future = std::async(std::launch::async,
-            [this, targets = std::move(targets)]() mutable {
-                bool ok = true;
-                try { for (auto* t : targets) if (t) encrypt_container(*t); }
-                catch (...) { ok = false; }
-                m_processing.store(false, std::memory_order_release);
-                if (m_done_callback) m_done_callback(true, ok);
-                if (!ok) throw;
-            });
-        return job;
+    bool verify_integrity(const std::vector<uint8_t>& encryption_result,
+                          const std::vector<uint8_t>& key_material) {
+        uint64_t computed = compute_numeric_hash(encryption_result, key_material);
+        m_is_verified = (computed == m_stored_hash);
+        return m_is_verified;
     }
-    async_job decrypt_async(std::vector<container_t*> targets) {
-        m_processing.store(true, std::memory_order_release);
-        async_job job; job.processing_flag = &m_processing;
-        job.future = std::async(std::launch::async,
-            [this, targets = std::move(targets)]() mutable {
-                bool ok = true;
-                try { for (auto* t : targets) if (t) decrypt_container(*t); }
-                catch (...) { ok = false; }
-                m_processing.store(false, std::memory_order_release);
-                if (m_done_callback) m_done_callback(false, ok);
-                if (!ok) throw;
-            });
-        return job;
-    }
-    void flush() { m_data.flush(); }
-    void close_package() { flush(); m_mode_stack.assign(1, m_settings.bit_mode); }
-```
 
-`clear()` additionally calls `clear_stealth_payload();`.
+    bool     is_verified() const { return m_is_verified; }
+    uint64_t stored_hash() const { return m_stored_hash; }
 
-### 1F. `genetic_pool` (adapted to your header, with enforced replay)
+    void set_stealth_data(const std::vector<uint8_t>& data) { m_stealth_data = data; }
+    void set_stored_hash(uint64_t hash) { m_stored_hash = hash; }
+    void set_scatter_positions(const std::vector<std::pair<size_t, size_t>>& positions) {
+        m_scatter_positions = positions;
+    }
 
-```cpp
-template<typename BitModes, typename... Transforms>
-struct pool_cipher_spec {
-    using modes = BitModes;
-    using transforms = std::tuple<Transforms...>;
-    static constexpr size_t transform_count = sizeof...(Transforms);
-};
-struct no_pre  { static uint64_t apply(uint64_t v, size_t, uint64_t) { return v; }
-                 static uint64_t inverse(uint64_t v, size_t, uint64_t) { return v; } };
-struct no_post { static uint64_t apply(uint64_t v, size_t, uint64_t) { return v; }
-                 static uint64_t inverse(uint64_t v, size_t, uint64_t) { return v; } };
-using element_op = std::function<uint64_t(uint64_t, size_t, uint64_t)>;
-
-template<typename... Specs>
-class genetic_pool {
-    static_assert(sizeof...(Specs) > 0, "genetic_pool needs at least one cipher");
-    template<typename S>
-    static constexpr bool is_spec_v = requires { typename S::modes; typename S::transforms; };
-    static_assert((is_spec_v<Specs> && ...), "every element must be a pool_cipher_spec");
-    static constexpr size_t N = sizeof...(Specs);
-
-    // THE adaptation point: your header is GeneticCipherT<Modes, InitialMode, Ops...>.
-    template<typename S> struct expand;
-    template<typename M, typename... Ts>
-    struct expand<pool_cipher_spec<M, Ts...>> {
-        using type = GeneticCipherT<M, BitMode::BYTE, Ts...>;
-    };
-
-    container_t m_container;
-    EncryptionSettings m_settings;
-    std::tuple<typename expand<Specs>::type...> m_members;
-    element_op m_pre_fwd  = [](uint64_t v, size_t, uint64_t) { return v; };
-    element_op m_pre_inv  = [](uint64_t v, size_t, uint64_t) { return v; };
-    element_op m_post_fwd = [](uint64_t v, size_t, uint64_t) { return v; };
-    element_op m_post_inv = [](uint64_t v, size_t, uint64_t) { return v; };
-    bool m_has_pre = false, m_has_post = false;
-    mutable std::mt19937_64 m_rng;
-    uint64_t m_seed;
-    size_t m_active = 0, m_remaining = 0, m_min_run = 1, m_max_run = 64;
-    uint64_t m_grain = 0;
-    // Replay: recorded schedule so decrypt mirrors encrypt exactly.
-    struct run_record { size_t member; size_t rounds; uint64_t grain; };
-    std::vector<run_record> m_history;
-
-    template<size_t... Is>
-    void bind_all(std::index_sequence<Is...>) {
-        (std::get<Is>(m_members).bind_container(&m_container), ...);
-    }
-public:
-    explicit genetic_pool(uint64_t seed = 0x9E3779B97F4A7C15ULL)
-        : m_container(m_settings.container_chunk_size, m_settings.bit_mode),
-          m_rng(seed), m_seed(seed) {
-        bind_all(std::make_index_sequence<N>{});
-    }
-    EncryptionSettings& settings() { return m_settings; }
-    const EncryptionSettings& settings() const { return m_settings; }
-    container_t& data() { return m_container; }
-    const container_t& data() const { return m_container; }
-    void load(const container_t& c) {
-        m_container.copy_from(c);
-        m_remaining = 0; m_active = 0;
-        m_rng.seed(m_seed);                 // paired-call contract
-        m_history.clear();
-    }
-    container_t extract() const { return m_container.clone(); }
-    void encrypt(size_t rounds) { run_sequence(rounds, true); }
-    void decrypt(size_t rounds) { run_sequence(rounds, false); }
-
-    genetic_pool& set_pre_op(element_op f, element_op i)  { m_pre_fwd=std::move(f);  m_pre_inv=std::move(i);  m_has_pre=true;  return *this; }
-    genetic_pool& clear_pre_op()  { m_pre_fwd=m_pre_inv=[](uint64_t v,size_t,uint64_t){return v;};   m_has_pre=false;  return *this; }
-    genetic_pool& set_post_op(element_op f, element_op i) { m_post_fwd=std::move(f); m_post_inv=std::move(i); m_has_post=true; return *this; }
-    genetic_pool& clear_post_op() { m_post_fwd=m_post_inv=[](uint64_t v,size_t,uint64_t){return v;}; m_has_post=false; return *this; }
-    genetic_pool& set_run_range(size_t lo, size_t hi) {
-        if (lo < 1) lo = 1; if (hi < lo) hi = lo;
-        m_min_run = lo; m_max_run = hi; return *this;
-    }
-    genetic_pool& set_seed(uint64_t seed) { m_seed = seed; m_rng.seed(seed); m_remaining = 0; return *this; }
-    genetic_pool& set_password(const std::string& pw) {
-        set_password_all(pw, std::make_index_sequence<N>{}); return *this;
-    }
-    static constexpr size_t size() { return N; }
-    size_t selected() const { return m_active; }
-    template<size_t I> auto& member_at() { return std::get<I>(m_members); }
-    template<size_t I> const auto& member_at() const { return std::get<I>(m_members); }
-private:
-    template<size_t... Is>
-    void set_password_all(const std::string& pw, std::index_sequence<Is...>) {
-        (std::get<Is>(m_members).set_password(pw), ...);
-    }
-    void select_next() {
-        m_active = static_cast<size_t>(m_rng() % N);
-        m_remaining = m_min_run + static_cast<size_t>(m_rng() % (m_max_run - m_min_run + 1));
-        m_grain = m_rng();
-    }
-    void run_sequence(size_t rounds, bool forward) {
-        if (forward) {
-            m_history.clear();
-            size_t done = 0;
-            while (done < rounds) {
-                if (m_remaining == 0) select_next();
-                const size_t chunk = std::min(rounds - done, m_remaining);
-                m_history.push_back({m_active, chunk, m_grain});
-                if (m_has_pre)  apply_op(m_pre_fwd,  m_pre_inv,  true);
-                dispatch_member(m_active, chunk, true);
-                if (m_has_post) apply_op(m_post_fwd, m_post_inv, true);
-                done += chunk; m_remaining -= chunk;
-            }
-        } else if (!m_history.empty()) {
-            // Mirror the recorded schedule last-to-first (enforced replay).
-            size_t done = 0;
-            for (size_t k = m_history.size(); k-- > 0 && done < rounds;) {
-                const auto& rec = m_history[k];
-                const size_t chunk = std::min(rounds - done, rec.rounds);
-                m_active = rec.member; m_grain = rec.grain;
-                if (m_has_post) apply_op(m_post_fwd, m_post_inv, false);
-                dispatch_member(rec.member, chunk, false);
-                if (m_has_pre)  apply_op(m_pre_fwd,  m_pre_inv,  false);
-                done += chunk;
-            }
-        } else {
-            // Paired load/decrypt fallback: regenerate selection from seed.
-            size_t done = 0;
-            while (done < rounds) {
-                if (m_remaining == 0) select_next();
-                const size_t chunk = std::min(rounds - done, m_remaining);
-                if (m_has_post) apply_op(m_post_fwd, m_post_inv, false);
-                dispatch_member(m_active, chunk, false);
-                if (m_has_pre)  apply_op(m_pre_fwd,  m_pre_inv,  false);
-                done += chunk; m_remaining -= chunk;
-            }
+    void encrypt_stealth_data(const std::vector<uint8_t>& data,
+                              const std::vector<uint8_t>& key) {
+        if (key.empty() && !data.empty())
+            throw std::invalid_argument("StealthStorage requires a non-empty key");
+        m_stealth_data = data;
+        for (size_t i = 0; i < m_stealth_data.size(); ++i) {
+            m_stealth_data[i] ^= key[i % key.size()];
+            m_stealth_data[i] = std::rotl(m_stealth_data[i],
+                                          static_cast<int>((i % 7) + 1));
         }
     }
-    void apply_op(const element_op& fwd, const element_op& inv, bool forward) {
-        const size_t bits = bit_mode_to_size(m_settings.bit_mode);
-        const uint64_t mask = width_mask(bits);
-        const element_op& fn = forward ? fwd : inv;
-        m_container.begin_bulk();
-        for (uint64_t i = 0; i < m_container.total_elements(); ++i)
-            m_container.set_element(i, fn(m_container.get_element(i), bits, m_grain) & mask);
-        m_container.end_bulk();
+
+    std::vector<uint8_t> decrypt_stealth_data(const std::vector<uint8_t>& key) const {
+        if (key.empty() && !m_stealth_data.empty())
+            throw std::invalid_argument("StealthStorage requires a non-empty key");
+        std::vector<uint8_t> result = m_stealth_data;
+        for (size_t i = 0; i < result.size(); ++i) {
+            result[i] = std::rotr(result[i], static_cast<int>((i % 7) + 1));
+            result[i] ^= key[i % key.size()];
+        }
+        return result;
     }
-    void dispatch_member(size_t idx, size_t rounds, bool forward) {
-        dispatch_member_impl(std::make_index_sequence<N>{}, idx, rounds, forward);
-    }
-    template<size_t... Is>
-    void dispatch_member_impl(std::index_sequence<Is...>, size_t idx, size_t rounds, bool forward) {
-        using Fn = void(*)(genetic_pool&, size_t, bool);
-        static constexpr Fn table[] = { &run_member<Is>... };
-        if (idx >= N) throw std::logic_error("genetic_pool: member index out of range");
-        table[idx](*this, rounds, forward);
-    }
-    template<size_t I>
-    static void run_member(genetic_pool& self, size_t rounds, bool forward) {
-        auto& m = std::get<I>(self.m_members);
-        m.settings() = self.m_settings;
-        if (forward) m.encrypt(rounds); else m.decrypt(rounds);
-    }
-};
-```
 
+    template<typename Container, typename PRNG>
+    void blend_into_container(Container& container,
+                              const std::vector<uint8_t>& key, PRNG& prng) {
+        if (m_stealth_data.empty()) return;
+        if (key.empty())
+            throw std::invalid_argument("StealthStorage requires a non-empty key");
 
-# Part 2 — Complete: Serialization, Byte-Code Engine, Pool + Verified Fixes
-
-This part delivers the remaining components **and** reports real compile/run verification I performed in the sandbox. Testing found **two genuine bugs** — one in my Part 1 design, one pre-existing in your v6.3 header. Both are fixed and verified below.
-
----
-
-## ⚠️ Bug 1 (my Part 1 code): `GrainedShape` cannot inherit the math transforms
-
-Your six math transform classes are declared `final`:
-
-```cpp
-class ModExpTransform final : public ShapeTransform { ... };
-```
-
-My Part 1C wrapper `struct GrainedShape : Base` **fails to compile** when `Base` is any of them:
-
-```
-error: cannot derive from 'final' base 'genetic_cipher::ModExpTransform'
-       in derived type 'GrainedShape<ModExpTransform, GrainStore<...>>'
-```
-
-### Corrected wrapper — composition, not inheritance
-
-Replace the `GrainedShape` definition from Part 1C with this:
-
-```cpp
-// Grain-capable wrapper for ShapeTransform classes. COMPOSITION, not
-// inheritance: the math transforms are `final`, so deriving from them is
-// ill-formed. The wrapper forwards transform/inverse_transform to a member
-// object and carries grain_store so the pipeline treats it like a tagged op.
-template<typename Base, typename G=GrainStore<>>
-struct GrainedShape {
-    using grain_store = G;
-    using base_transform = Base;
-    Base transform_obj{};
-    explicit GrainedShape(const DistributionParams& p = DistributionParams())
-        : transform_obj(p) {}
-    void transform(container_t& d, ShapeContext& ctx)          { transform_obj.transform(d, ctx); }
-    void inverse_transform(container_t& d, ShapeContext& ctx)  { transform_obj.inverse_transform(d, ctx); }
-};
-template<typename T> struct is_grained_shape : std::false_type {};
-template<typename B, typename G> struct is_grained_shape<GrainedShape<B,G>> : std::true_type {};
-```
-
-All the aliases (`ModExpOp<G>`, `DiscreteLogOp<G>`, `PrimeIndexPermuteOp<G>`, `PrimeFactorCascadeOp<G>`, `ContinuedFractionOp<G>`, `SternBrocotPermuteOp<G>`, `SquareOp<G>`, `CircleOp<G>`, `PolygonOp<N,G>`) stay exactly as written.
-
-### Corrected dispatch branches
-
-Because `GrainedShape` no longer derives from `ShapeTransform`, its branch must come **before** the `is_base_of_v` branch in both dispatchers:
-
-```cpp
-// in apply_operation_impl, BEFORE the std::is_base_of_v<ShapeTransform,T> branch:
-else if constexpr (is_grained_shape<T>::value) {
-    T transform(m_settings.shape_distribution);
-    ShapeContext ctx(m_prng, m_settings.shape_distribution,
-                     data.element_count(), data.global_mode());
-    transform.transform(data, ctx);
-    apply_grain_stage<typename T::grain_store>(data);
-}
-else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
-    T transform(m_settings.shape_distribution);
-    apply_transform(&transform, data, false);      // bare shape: no grain
-}
-
-// in apply_reverse_operation_impl, same position — grain undone FIRST:
-else if constexpr (is_grained_shape<T>::value) {
-    inverse_grain_stage<typename T::grain_store>(data);
-    T transform(m_settings.shape_distribution);
-    ShapeContext ctx(m_prng, m_settings.shape_distribution,
-                     data.element_count(), data.global_mode());
-    transform.inverse_transform(data, ctx);
-}
-else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
-    T transform(m_settings.shape_distribution);
-    apply_transform(&transform, data, true);
-}
-```
-
-Also update the generic dispatch wrappers' skip condition (Part 1D) so `GrainedShape` isn't double-grained by the `else` branch:
-
-```cpp
-if constexpr(!stealth_growth_traits<T>::is &&
-             !std::is_base_of_v<ShapeTransform,T> &&
-             !is_grained_shape<T>::value)
-    apply_grain_stage<op_grain_store_t<T>>(d);
-```
-
-**Verified:** compiled clean and round-tripped through `ParallelScatter<Grain> → NoiseWhite<Grain> → ModExpOp<Grain>` and back, plus the empty-grain path:
-
-```
-GrainStore round-trip failures: 0      (11 widths × 6 values × 4 indices × 3 styles)
-grained pipeline round-trip: PASS
-empty-grain pipeline round-trip: PASS
-```
-
----
-
-## ⚠️ Bug 2 (pre-existing in your v6.3): `StealthStorage::blend_into_container` fragmentation failure
-
-This is **not** a v7 wrapper issue — it's in your original header. When the container is smaller than the payload, `blend_into_container` resizes to *exactly* `stealth_size`, then places 256-byte chunks at random non-overlapping positions. With the container exactly full, random placement fragments the free space and the deterministic scan can't find a contiguous hole for the last chunk:
-
-```
-chunk 0: pos=324 len=256
-chunk 1: pos=51  len=256
-chunk 2 (len 188): NO SPACE - fragmentation   ← throws "could not allocate non-overlapping scatter ranges"
-```
-
-Reproduced deterministically: 700-byte payload into a 16-byte container **always fails**. Any `set_stealth_payload` larger than the ciphertext hits this.
-
-### Fix — contiguous reserve zone (proven, not heuristic)
-
-I tested two strategies: 2× capacity (0/1000 failures, but probabilistic) and a **reserved contiguous fallback zone** (0/180 failures including 1-byte and 64 KB payloads, and *guaranteed* by construction — the reserve is never randomly targeted and is always ≥ payload size). Use the reserve version. In `blend_into_container`, replace the sizing/placement block:
-
-```cpp
         const size_t stealth_size = m_stealth_data.size();
-        // FIX (fragmentation): when growing for the payload, reserve a contiguous
-        // fallback zone of stealth_size bytes that random placement never targets.
+
+        // FIX (fragmentation): the container used to be grown to exactly
+        // stealth_size, after which randomly placed chunks fragmented the free
+        // space and the final chunk could not be placed at all — the call threw
+        // "could not allocate non-overlapping scatter ranges". When we have to
+        // grow, reserve a contiguous fallback zone that random placement never
+        // targets, so a placement always exists.
         const bool grew = container.total_bytes() < stealth_size;
         if (grew) container.resize(stealth_size * 2);
+
         const size_t container_size = container.total_bytes();
-        const size_t random_cap = grew ? stealth_size : container_size;
-        size_t reserve_pos = random_cap;
-        // ... encrypted_stealth / occupied setup unchanged ...
+        const size_t random_cap     = grew ? stealth_size : container_size;
+        size_t       reserve_pos    = random_cap;
+
+        std::vector<uint8_t> encrypted_stealth = m_stealth_data;
+        for (size_t i = 0; i < encrypted_stealth.size(); ++i) {
+            encrypted_stealth[i] ^= key[i % key.size()];
+            encrypted_stealth[i] = std::rotl(encrypted_stealth[i],
+                                             static_cast<int>((i % 7) + 1));
+        }
+
+        m_scatter_positions.clear();
+        m_blend_originals.clear();
+        m_blend_originals.reserve(stealth_size);
+
+        // Non-overlapping scatter ranges: overlap would make independent
+        // extraction ambiguous because later overlays would alter earlier ones.
+        std::vector<uint8_t> occupied(container_size, uint8_t{0});
+        size_t data_offset = 0;
+        constexpr size_t max_chunk_size = 256;
+
         while (data_offset < stealth_size) {
             const size_t len = std::min(max_chunk_size, stealth_size - data_offset);
             size_t pos = container_size;
-            if (random_cap >= len) {                          // was container_size
+
+            if (random_cap >= len) {
                 for (size_t attempt = 0; attempt < 128; ++attempt) {
                     const size_t candidate = static_cast<size_t>(
-                        prng.generate_range_u64(0, random_cap - len));   // was container_size
-                    /* ...unchanged occupancy check... */
+                        prng.generate_range_u64(0, random_cap - len));
+                    bool free_range = true;
+                    for (size_t j = 0; j < len; ++j)
+                        if (occupied[candidate + j]) { free_range = false; break; }
+                    if (free_range) { pos = candidate; break; }
                 }
                 if (pos == container_size) {
                     for (size_t candidate = 0; candidate + len <= random_cap; ++candidate) {
-                        /* ...unchanged occupancy check... */
+                        bool free_range = true;
+                        for (size_t j = 0; j < len; ++j)
+                            if (occupied[candidate + j]) { free_range = false; break; }
+                        if (free_range) { pos = candidate; break; }
                     }
                 }
             }
             if (pos == container_size) {
                 // Guaranteed fit: the reserve zone is contiguous and untouched.
                 if (grew && reserve_pos + len <= container_size) {
-                    pos = reserve_pos; reserve_pos += len;
+                    pos = reserve_pos;
+                    reserve_pos += len;
                 } else {
-                    throw std::runtime_error("StealthStorage could not allocate non-overlapping scatter ranges");
+                    throw std::runtime_error(
+                        "StealthStorage could not allocate non-overlapping scatter ranges");
                 }
             }
-            /* ...unchanged scatter/blend bookkeeping... */
+
+            m_scatter_positions.emplace_back(pos, len);
+            for (size_t j = 0; j < len; ++j) {
+                occupied[pos + j] = 1;
+                const uint8_t original = container.get_byte(pos + j);
+                m_blend_originals.push_back(original);
+                container.set_byte(pos + j, static_cast<uint8_t>(
+                    original ^ encrypted_stealth[data_offset + j]));
+            }
+            data_offset += len;
         }
-```
+    }
 
-The PRNG draw sequence is unchanged (same number of `generate_range_u64` calls per attempt loop), so existing keystreams for the non-growing case are preserved. Extraction and the v7 `remove_stealth_overlay` need no changes — they walk `m_scatter_positions`, which now includes reserve-zone entries transparently.
+    template<typename Container>
+    std::vector<uint8_t> extract_from_container(Container& container,
+                                                const std::vector<uint8_t>& key) {
+        if (key.empty() && !m_scatter_positions.empty())
+            throw std::invalid_argument("StealthStorage requires a non-empty key");
 
-**Verified after fix:**
+        size_t expected_size = 0;
+        for (const auto& entry : m_scatter_positions) expected_size += entry.second;
+        if (m_blend_originals.size() != expected_size)
+            throw std::logic_error(
+                "StealthStorage extraction requires matching blend_into_container state");
 
-```
-overlay changes ciphertext: PASS
-payload extraction: PASS
-overlay removal restores ciphertext: PASS
-small-container resize path: PASS      ← previously FAIL
-```
+        std::vector<uint8_t> result;
+        result.reserve(expected_size);
+        size_t original_offset = 0;
+        for (const auto& [pos, len] : m_scatter_positions) {
+            if (pos > container.total_bytes() || len > container.total_bytes() - pos)
+                throw std::out_of_range("StealthStorage scatter range exceeds container size");
+            for (size_t i = 0; i < len; ++i, ++original_offset) {
+                const uint8_t overlaid = container.get_byte(pos + i);
+                result.push_back(static_cast<uint8_t>(
+                    overlaid ^ m_blend_originals[original_offset]));
+            }
+        }
+        // Undo the forward rotation first, then undo the key XOR.
+        for (size_t i = 0; i < result.size(); ++i) {
+            result[i] = std::rotr(result[i], static_cast<int>((i % 7) + 1));
+            result[i] ^= key[i % key.size()];
+        }
+        return result;
+    }
 
----
+    // Compatibility overload: extraction cannot reverse the keyed layer without
+    // the caller supplying the same key used by blend_into_container().
+    template<typename Container>
+    std::vector<uint8_t> extract_from_container(Container&) {
+        throw std::logic_error(
+            "StealthStorage::extract_from_container requires the matching key argument");
+    }
 
-## Part 2A — Stream Input & Serialization (complete)
+    template<typename Container>
+    void remove_from_container(Container& container) {
+        for (const auto& [pos, len] : m_scatter_positions)
+            for (size_t i = 0; i < len && pos + i < container.total_bytes(); ++i)
+                container.set_byte(pos + i, 0);
+    }
 
-```cpp
+    const std::vector<uint8_t>& integrity_hash() const { return m_integrity_hash; }
+    const std::vector<std::pair<size_t, size_t>>& scatter_positions() const {
+        return m_scatter_positions;
+    }
+    const std::vector<uint8_t>& stealth_data() const { return m_stealth_data; }
+};
+
 // ============================================================================
-// v7: Stream Input & Serialization (section 3)
+// Bidirectional Cryptographically Secure PRNG
 // ============================================================================
-// A format identifier (cheap, unkeyed) names the payload type. Integrity is a
-// separate concern handled by the cipher's keyed layers; the token is NOT an
-// integrity claim. Registered tokens and automatic typeid capture are both
-// supported; the registry maps stable names to std::type_index.
-struct serialization_token {
-    std::string type_name;      // registered symbol token
-    uint32_t    version = 1;
-};
-
-class type_registry {
-    std::unordered_map<std::string, std::type_index> m_by_name;
-    std::unordered_map<std::type_index, std::string> m_by_type;
-    mutable std::shared_mutex m_mutex;
-public:
-    static type_registry& instance() {
-        static type_registry reg;
-        return reg;
-    }
-    template<typename T>
-    void register_type(const std::string& name) {
-        std::unique_lock lock(m_mutex);
-        m_by_name[name] = std::type_index(typeid(T));
-        m_by_type[std::type_index(typeid(T))] = name;
-    }
-    template<typename T>
-    std::string name_of() const {
-        std::shared_lock lock(m_mutex);
-        auto it = m_by_type.find(std::type_index(typeid(T)));
-        return it != m_by_type.end() ? it->second : typeid(T).name();
-    }
-    bool known(const std::string& name) const {
-        std::shared_lock lock(m_mutex);
-        return m_by_name.count(name) != 0;
-    }
-    std::type_index index_of(const std::string& name) const {
-        std::shared_lock lock(m_mutex);
-        auto it = m_by_name.find(name);
-        if (it == m_by_name.end())
-            throw std::runtime_error("Unknown serialization token: " + name);
-        return it->second;
-    }
-};
-
-// Optional reversible textual obscurers (compressor hooks from section 3).
-struct mean_xor_codec {
-    // Reversible: y[i] = x[i] ^ running_mean(x[0..i-1]); decode rebuilds mean.
-    static std::vector<uint8_t> encode(const std::vector<uint8_t>& in) {
-        std::vector<uint8_t> out(in.size());
-        uint64_t sum = 0;
-        for (size_t i = 0; i < in.size(); ++i) {
-            const uint8_t mean = i ? static_cast<uint8_t>(sum / i) : 0;
-            out[i] = static_cast<uint8_t>(in[i] ^ mean);
-            sum += in[i];
-        }
-        return out;
-    }
-    static std::vector<uint8_t> decode(const std::vector<uint8_t>& in) {
-        std::vector<uint8_t> out(in.size());
-        uint64_t sum = 0;
-        for (size_t i = 0; i < in.size(); ++i) {
-            const uint8_t mean = i ? static_cast<uint8_t>(sum / i) : 0;
-            out[i] = static_cast<uint8_t>(in[i] ^ mean);
-            sum += out[i];
-        }
-        return out;
-    }
-};
-
-struct nibble_codec {
-    // Packs low nibbles of pairs; caller supplies original size on decode.
-    // NOTE: only the low nibble of each byte survives — use for nibble-domain
-    // data, not general bytes (mean_xor is the general-purpose obscurer).
-    static std::vector<uint8_t> encode(const std::vector<uint8_t>& in) {
-        std::vector<uint8_t> out((in.size() + 1) / 2);
-        for (size_t i = 0; i < in.size(); i += 2) {
-            const uint8_t lo = in[i] & 0x0F;
-            const uint8_t hi = (i + 1 < in.size()) ? (in[i + 1] & 0x0F) : 0;
-            out[i / 2] = static_cast<uint8_t>(lo | (hi << 4));
-        }
-        return out;
-    }
-    static std::vector<uint8_t> decode(const std::vector<uint8_t>& in, size_t original_size) {
-        std::vector<uint8_t> out(original_size);
-        for (size_t i = 0; i < original_size; ++i) {
-            const uint8_t packed = in[i / 2];
-            out[i] = (i & 1U) ? static_cast<uint8_t>(packed >> 4)
-                              : static_cast<uint8_t>(packed & 0x0F);
-        }
-        return out;
-    }
-};
-
-enum class stream_codec : uint8_t { none = 0, mean_xor = 1, nibble = 2 };
-
-// stream_serializer: brief structured-data writes into a container.
-// Layout: "GCS1" | codec u8 | token-name-len u32 | token-name | version u32 |
-//         raw-size u64 | payload bytes. Trivially-copyable types only.
-class stream_serializer {
-public:
-    template<typename T>
-    static void serialize(container_t& target, const T& value,
-                          stream_codec codec = stream_codec::none,
-                          const std::string& token_override = "") {
-        static_assert(std::is_trivially_copyable_v<T>,
-                      "stream_serializer supports trivially copyable types; "
-                      "register a custom packer for anything else");
-        const std::string token = token_override.empty()
-            ? type_registry::instance().name_of<T>() : token_override;
-        std::vector<uint8_t> raw(sizeof(T));
-        std::memcpy(raw.data(), &value, sizeof(T));
-        std::vector<uint8_t> payload;
-        switch (codec) {
-        case stream_codec::mean_xor: payload = mean_xor_codec::encode(raw); break;
-        case stream_codec::nibble:   payload = nibble_codec::encode(raw); break;
-        default:                     payload = raw; break;
-        }
-        std::vector<uint8_t> frame{'G','C','S','1', static_cast<uint8_t>(codec)};
-        auto put32 = [&frame](uint32_t v){ for(int i=0;i<4;++i) frame.push_back(static_cast<uint8_t>(v>>(i*8))); };
-        auto put64 = [&frame](uint64_t v){ for(int i=0;i<8;++i) frame.push_back(static_cast<uint8_t>(v>>(i*8))); };
-        put32(static_cast<uint32_t>(token.size()));
-        frame.insert(frame.end(), token.begin(), token.end());
-        put32(1);
-        put64(static_cast<uint64_t>(sizeof(T)));
-        frame.insert(frame.end(), payload.begin(), payload.end());
-        target.append_bytes(frame.data(), frame.size());
-    }
-
-    template<typename T>
-    static T deserialize(const container_t& source, size_t byte_offset = 0) {
-        static_assert(std::is_trivially_copyable_v<T>);
-        const auto bytes = source.to_bytes();
-        if (bytes.size() < byte_offset + 5 ||
-            std::memcmp(bytes.data() + byte_offset, "GCS1", 4) != 0)
-            throw std::runtime_error("stream_serializer: invalid frame");
-        size_t pos = byte_offset + 4;
-        const auto codec = static_cast<stream_codec>(bytes[pos++]);
-        auto take32 = [&]() -> uint32_t {
-            if (pos + 4 > bytes.size()) throw std::runtime_error("truncated stream frame");
-            uint32_t v = 0; for (int i=0;i<4;++i) v |= uint32_t(bytes[pos++]) << (i*8); return v; };
-        auto take64 = [&]() -> uint64_t {
-            if (pos + 8 > bytes.size()) throw std::runtime_error("truncated stream frame");
-            uint64_t v = 0; for (int i=0;i<8;++i) v |= uint64_t(bytes[pos++]) << (i*8); return v; };
-        const uint32_t name_len = take32();
-        if (name_len > bytes.size() - pos) throw std::runtime_error("truncated stream token");
-        const std::string token(reinterpret_cast<const char*>(bytes.data() + pos), name_len);
-        pos += name_len;
-        (void)take32(); // version
-        const uint64_t raw_size = take64();
-        if (raw_size != sizeof(T))
-            throw std::runtime_error("stream_serializer: size mismatch for token " + token);
-        const std::string expected = type_registry::instance().name_of<T>();
-        if (token != expected && type_registry::instance().known(token) &&
-            type_registry::instance().index_of(token) != std::type_index(typeid(T)))
-            throw std::runtime_error("stream_serializer: token/type mismatch: " + token);
-        size_t payload_size = sizeof(T);
-        if (codec == stream_codec::nibble) payload_size = (sizeof(T) + 1) / 2;
-        if (payload_size > bytes.size() - pos) throw std::runtime_error("truncated stream payload");
-        std::vector<uint8_t> payload(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
-                                     bytes.begin() + static_cast<std::ptrdiff_t>(pos + payload_size));
-        std::vector<uint8_t> raw;
-        switch (codec) {
-        case stream_codec::mean_xor: raw = mean_xor_codec::decode(payload); break;
-        case stream_codec::nibble:   raw = nibble_codec::decode(payload, sizeof(T)); break;
-        default:                     raw = std::move(payload); break;
-        }
-        T value{};
-        std::memcpy(&value, raw.data(), sizeof(T));
-        return value;
-    }
-};
-```
-
-**Usage:**
-
-```cpp
-struct SensorFrame { uint32_t id; double value; uint16_t flags; uint16_t pad; };
-gc::type_registry::instance().register_type<SensorFrame>("sensor.frame.v1");
-
-gc::container_t buf(4096, gc::BitMode::BYTE);
-gc::stream_serializer::serialize(buf, SensorFrame{7, 3.14, 1, 0},
-                                 gc::stream_codec::mean_xor);
-// ... encrypt buf with any GeneticCipher pipeline ...
-auto frame = gc::stream_serializer::deserialize<SensorFrame>(decrypted);
-```
-
----
-
-## Part 2B — Template-First Byte-Code Engine (complete)
-
-```cpp
-// ============================================================================
-// v7: Template-first byte-code engine (section 4)
-// ============================================================================
-// The byte code is the serialized form of a template argument list. The engine
-// is the deserializer: it validates the program against the format contract
-// (which ops are legal, at which widths, with which runtime parameters) and
-// dispatches to a compile-time-instantiated GeneticCipherT. Runtime byte code
-// selects among pre-instantiated pipelines; it never invents transforms at
-// runtime. The format is the contract between distributed providers.
-enum class cipher_opcode : uint8_t {
-    op_scatter = 1, op_shuffle = 2, op_diffuse = 3, op_mix = 4,
-    op_rotate = 5, op_flip = 6, op_xorshift = 7, op_sbox = 8,
-    op_avalanche = 9, op_gray = 10, op_reverse = 11, op_add = 12,
-    op_noise_white = 13, op_cascade = 14, op_end = 0xFF
-};
-
-struct bytecode_op {
-    cipher_opcode op = cipher_opcode::op_end;
-    uint8_t width = 8;          // legal element width for this stage
-    uint32_t params[2] = {0,0}; // runtime-tunable parameters (format-defined)
-};
-using bytecode_program = std::vector<bytecode_op>;
-
-// Format contract: the set of hooks a provider accepts. A narrower format is
-// safer; a broader one is more flexible. The trade-off is made here, explicitly.
-struct bytecode_format {
-    std::array<bool, 256> allowed{};
-    size_t max_ops = 32;
-    std::array<uint8_t, 9> legal_widths{{1,2,3,4,8,16,32,64,128}};
-    static bytecode_format standard() {
-        bytecode_format f;
-        for (uint8_t i = 1; i <= 14; ++i) f.allowed[i] = true;
-        return f;
-    }
-    bool permits(const bytecode_op& o) const {
-        if (!allowed[static_cast<uint8_t>(o.op)]) return false;
-        for (uint8_t w : legal_widths) if (w == o.width) return true;
-        return false;
-    }
-    bool validate(const bytecode_program& prog) const {
-        if (prog.size() > max_ops) return false;
-        for (const auto& o : prog) {
-            if (o.op == cipher_opcode::op_end) break;
-            if (!permits(o)) return false;
-        }
-        return true;
-    }
-};
-
-// The engine instantiates a fixed menu of pipelines at build time (template-
-// first) and maps validated byte-code programs onto them at run time. New
-// ciphers are added by extending the menu, not by runtime polymorphism.
-template<typename ModeList = DefaultBitModes>
-class cipher_engine {
-public:
-    using pipeline_a = GeneticCipherT<ModeList, BitMode::BYTE,
-        Scatter<>, Diffuse<>, TransformXorShift<>, Avalanche<>>;
-    using pipeline_b = GeneticCipherT<ModeList, BitMode::BYTE,
-        Shuffle<>, BitwiseGrayCode<>, Rotate<>, Cascade<>>;
-    using pipeline_c = GeneticCipherT<ModeList, BitMode::BYTE,
-        Mix<>, NoiseWhite<>, TransformSbox<>, Avalanche<>>;
-
-    explicit cipher_engine(bytecode_format fmt = bytecode_format::standard())
-        : m_format(std::move(fmt)) {}
-    const bytecode_format& format() const { return m_format; }
-
-    std::unique_ptr<pipeline_a> make_pipeline_a(const bytecode_program& prog,
-                                                const EncryptionSettings& s) const {
-        require_valid(prog);
-        auto p = std::make_unique<pipeline_a>(s);
-        tune(*p, prog);
-        return p;
-    }
-    std::unique_ptr<pipeline_b> make_pipeline_b(const bytecode_program& prog,
-                                                const EncryptionSettings& s) const {
-        require_valid(prog);
-        auto p = std::make_unique<pipeline_b>(s);
-        tune(*p, prog);
-        return p;
-    }
-    std::unique_ptr<pipeline_c> make_pipeline_c(const bytecode_program& prog,
-                                                const EncryptionSettings& s) const {
-        require_valid(prog);
-        auto p = std::make_unique<pipeline_c>(s);
-        tune(*p, prog);
-        return p;
-    }
+class CryptographicPRNG {
 private:
-    bytecode_format m_format;
-    void require_valid(const bytecode_program& prog) const {
-        if (!m_format.validate(prog))
-            throw std::invalid_argument(
-                "cipher_engine: byte-code program rejected by format contract");
+    std::array<uint64_t, 16> m_state;
+    std::vector<uint64_t> m_cache_forward;
+    std::vector<uint64_t> m_cache_backward;
+    size_t   m_cache_index;
+    uint64_t m_counter;
+    uint64_t m_initial_counter;
+    int64_t  m_direction;
+    std::array<uint8_t, 32> m_key;
+    std::array<uint8_t, 12> m_nonce;
+    std::array<uint8_t, 32> m_base_key{};
+    std::array<uint8_t, 12> m_base_nonce{};
+    mutable std::mutex m_mutex;
+    std::vector<uint8_t> m_electronic_password_buffer;
+    size_t m_ep_position;
+    bool   m_is_seeded;
+
+    static void quarter_round(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+        a += b; d ^= a; d = std::rotl(d, 16);
+        c += d; b ^= c; b = std::rotl(b, 12);
+        a += b; d ^= a; d = std::rotl(d, 8);
+        c += d; b ^= c; b = std::rotl(b, 7);
     }
-    template<typename Cipher>
-    static void tune(Cipher& c, const bytecode_program& prog) {
-        for (const auto& o : prog) {
-            if (o.op == cipher_opcode::op_end) break;
-            switch (o.op) {
-            case cipher_opcode::op_scatter:
-                if (o.params[0]) c.settings().scatter_passes = o.params[0]; break;
-            case cipher_opcode::op_shuffle:
-                if (o.params[0]) c.settings().shuffle_passes = o.params[0]; break;
-            case cipher_opcode::op_diffuse:
-                if (o.params[0]) c.settings().diffusion_rounds = o.params[0]; break;
-            case cipher_opcode::op_noise_white:
-                c.settings().noise_level = static_cast<double>(o.params[0]) / 1000.0; break;
-            case cipher_opcode::op_rotate:
-                c.settings().enable_rotation = o.params[0] != 0; break;
-            case cipher_opcode::op_flip:
-                c.settings().enable_flip = o.params[0] != 0; break;
-            default: break;
+
+    void run_rounds(std::array<uint32_t, 16>& w) {
+        for (int round = 0; round < 10; ++round) {
+            quarter_round(w[0], w[4], w[8],  w[12]);
+            quarter_round(w[1], w[5], w[9],  w[13]);
+            quarter_round(w[2], w[6], w[10], w[14]);
+            quarter_round(w[3], w[7], w[11], w[15]);
+            quarter_round(w[0], w[5], w[10], w[15]);
+            quarter_round(w[1], w[6], w[11], w[12]);
+            quarter_round(w[2], w[7], w[8],  w[13]);
+            quarter_round(w[3], w[4], w[9],  w[14]);
+        }
+    }
+
+    void generate_block_forward() {
+        std::array<uint32_t, 16> working_state;
+        for (int i = 0; i < 16; ++i)
+            working_state[i] = static_cast<uint32_t>(m_state[i] & 0xFFFFFFFF);
+        run_rounds(working_state);
+
+        m_cache_forward.clear();
+        for (int i = 0; i < 16; ++i) {
+            uint64_t val = static_cast<uint64_t>(working_state[i]);
+            val += m_state[i];
+            m_cache_forward.push_back(val);
+        }
+        m_counter++;
+        m_state[12] = m_counter & 0xFFFFFFFF;
+        m_state[13] = (m_counter >> 32) & 0xFFFFFFFF;
+    }
+
+    void generate_block_backward() {
+        if (m_counter > m_initial_counter) {
+            m_counter--;
+            m_state[12] = m_counter & 0xFFFFFFFF;
+            m_state[13] = (m_counter >> 32) & 0xFFFFFFFF;
+            std::array<uint32_t, 16> working_state;
+            for (int i = 0; i < 16; ++i)
+                working_state[i] = static_cast<uint32_t>(m_state[i] & 0xFFFFFFFF);
+            run_rounds(working_state);
+
+            m_cache_backward.clear();
+            for (int i = 0; i < 16; ++i) {
+                uint64_t val = static_cast<uint64_t>(working_state[i]);
+                val += m_state[i];
+                m_cache_backward.push_back(val);
             }
         }
     }
+
+    void init_state() {
+        m_state[0] = 0x61707865;
+        m_state[1] = 0x3320646e;
+        m_state[2] = 0x79622d32;
+        m_state[3] = 0x6b206574;
+        for (int i = 0; i < 8; ++i) {
+            m_state[4 + i] = (static_cast<uint64_t>(m_key[i * 4]) |
+                              (static_cast<uint64_t>(m_key[i * 4 + 1]) << 8) |
+                              (static_cast<uint64_t>(m_key[i * 4 + 2]) << 16) |
+                              (static_cast<uint64_t>(m_key[i * 4 + 3]) << 24));
+        }
+        m_state[12] = m_counter & 0xFFFFFFFF;
+        m_state[13] = (m_counter >> 32) & 0xFFFFFFFF;
+        m_state[14] = (static_cast<uint64_t>(m_nonce[0]) |
+                       (static_cast<uint64_t>(m_nonce[1]) << 8) |
+                       (static_cast<uint64_t>(m_nonce[2]) << 16) |
+                       (static_cast<uint64_t>(m_nonce[3]) << 24));
+        m_state[15] = (static_cast<uint64_t>(m_nonce[4]) |
+                       (static_cast<uint64_t>(m_nonce[5]) << 8) |
+                       (static_cast<uint64_t>(m_nonce[6]) << 16) |
+                       (static_cast<uint64_t>(m_nonce[7]) << 24));
+    }
+
+    // Advances the electronic-password cursor. The state perturbation below is
+    // immediately overwritten by init_state(), so this is a cursor advance only;
+    // it is kept because the draw sequence must stay byte-identical to the
+    // published format. The electronic password's real contribution is in seed().
+    void advance_electronic_password() {
+        if (m_electronic_password_buffer.empty()) return;
+        m_ep_position = (m_ep_position + 1) % m_electronic_password_buffer.size();
+        if (m_ep_position % 256 == 0) {
+            for (size_t i = 0; i < 8 && i < m_electronic_password_buffer.size(); ++i)
+                m_state[i] ^= static_cast<uint64_t>(
+                    m_electronic_password_buffer[m_ep_position]) << ((i % 8) * 8);
+            init_state();
+        }
+    }
+
+public:
+    CryptographicPRNG()
+        : m_cache_index(0), m_counter(0), m_initial_counter(0),
+          m_direction(1), m_ep_position(0), m_is_seeded(false) {
+        m_state.fill(0);
+        m_key.fill(0);
+        m_nonce.fill(0);
+        m_cache_forward.reserve(16);
+        m_cache_backward.reserve(16);
+    }
+
+    void seed(const_byte_span user_password, const_byte_span electronic_password) {
+        std::unique_lock lock(m_mutex);
+        m_electronic_password_buffer.assign(electronic_password.begin(),
+                                            electronic_password.end());
+        m_ep_position = 0;
+
+        std::array<uint8_t, 32> key_material;
+        key_material.fill(0);
+        for (size_t i = 0; i < user_password.size(); ++i) {
+            key_material[i % 32] ^= user_password[i];
+            key_material[(i + 7) % 32] += user_password[i];
+            key_material[(i + 13) % 32] =
+                std::rotl(key_material[(i + 13) % 32], 3) ^ user_password[i];
+        }
+        for (size_t i = 0; i < electronic_password.size(); ++i) {
+            key_material[i % 32] ^= electronic_password[i];
+            key_material[(i + 11) % 32] -= electronic_password[i];
+            key_material[(i + 19) % 32] =
+                std::rotr(key_material[(i + 19) % 32], 5) ^ electronic_password[i];
+        }
+        for (int round = 0; round < 10; ++round) {
+            for (size_t i = 0; i < 32; ++i) {
+                key_material[i] ^= key_material[(i + 1) % 32];
+                key_material[i] = std::rotl(key_material[i], 3);
+                key_material[i] += key_material[(i + 15) % 32];
+            }
+        }
+        std::copy(key_material.begin(), key_material.end(), m_key.begin());
+        for (size_t i = 0; i < 12; ++i)
+            m_nonce[i] = key_material[i] ^ key_material[i + 20];
+
+        m_base_key   = m_key;
+        m_base_nonce = m_nonce;
+        m_counter         = 0;
+        m_initial_counter = 0;
+        m_direction       = 1;
+        init_state();
+        generate_block_forward();
+        m_is_seeded = true;
+    }
+
+    // Re-derive the whole generator from the stored key material plus a token.
+    // Called before every operation so encryption and decryption see the exact
+    // same keystream without having to replay the generator backwards.
+    void reseed(uint64_t token) {
+        std::unique_lock lock(m_mutex);
+        std::array<uint8_t, 32> km = m_base_key;
+        uint8_t token_bytes[8];
+        std::memcpy(token_bytes, &token, sizeof(token_bytes));
+
+        for (size_t i = 0; i < 32; ++i) {
+            km[i] ^= token_bytes[i % 8];
+            km[i] = std::rotl(km[i], 3);
+            km[i] = static_cast<uint8_t>(km[i] + ((i * 31u + 7u) & 0xFF));
+            km[i] ^= km[(i + 13) % 32];
+        }
+        for (int round = 0; round < 4; ++round) {
+            for (size_t i = 0; i < 32; ++i) {
+                km[i] ^= km[(i + 1) % 32];
+                km[i] = std::rotl(km[i], 5);
+                km[i] = static_cast<uint8_t>(km[i] + km[(i + 11) % 32]);
+            }
+        }
+        std::copy(km.begin(), km.end(), m_key.begin());
+        for (size_t i = 0; i < 12; ++i)
+            m_nonce[i] = static_cast<uint8_t>(km[i] ^ km[i + 20]);
+
+        m_counter         = 0;
+        m_initial_counter = 0;
+        m_direction       = 1;
+        m_cache_index     = 0;
+        m_cache_forward.clear();
+        m_cache_backward.clear();
+        m_ep_position = 0;
+        init_state();
+        generate_block_forward();
+        m_is_seeded = true;
+    }
+
+    void set_direction_forward() {
+        std::unique_lock lock(m_mutex);
+        if (m_direction == -1) {
+            m_counter = m_initial_counter;
+            init_state();
+            m_cache_index = 0;
+            m_cache_forward.clear();
+            generate_block_forward();
+        }
+        m_direction = 1;
+    }
+
+    void set_direction_backward() {
+        std::unique_lock lock(m_mutex);
+        if (m_direction == 1) {
+            m_initial_counter = m_counter;
+            m_direction = -1;
+        }
+        m_cache_index = 0;
+    }
+
+    uint64_t generate_u64() {
+        std::unique_lock lock(m_mutex);
+        if (!m_is_seeded) return 0;
+        if (m_direction == 1) {
+            if (m_cache_index >= m_cache_forward.size()) {
+                generate_block_forward();
+                m_cache_index = 0;   // refilled cache starts over; index must follow
+            }
+            advance_electronic_password();
+            return m_cache_forward[m_cache_index++];
+        } else {
+            if (m_cache_index >= m_cache_backward.size()) {
+                generate_block_backward();
+                m_cache_index = 0;
+                if (m_cache_backward.empty()) return 0;
+            }
+            advance_electronic_password();
+            return m_cache_backward[m_cache_index++];
+        }
+    }
+
+    uint32_t generate_u32() { return static_cast<uint32_t>(generate_u64() & 0xFFFFFFFF); }
+    uint16_t generate_u16() { return static_cast<uint16_t>(generate_u64() & 0xFFFF); }
+    uint8_t  generate_u8()  { return static_cast<uint8_t>(generate_u64() & 0xFF); }
+
+    uint64_t generate_range_u64(uint64_t min, uint64_t max) {
+        if (min > max)
+            throw std::invalid_argument("generate_range_u64: min must not exceed max");
+        // The inclusive full-width interval [0, UINT64_MAX] has 2^64 members,
+        // which cannot be represented in uint64_t.
+        const uint64_t range = max - min + uint64_t{1};
+        if (range == 0) return generate_u64();
+        // Rejection sampling with an unsigned threshold avoids modulo bias and
+        // remains valid when max is UINT64_MAX.
+        const uint64_t threshold = (uint64_t{0} - range) % range;
+        uint64_t value;
+        do { value = generate_u64(); } while (value < threshold);
+        return min + (value % range);
+    }
+
+    int64_t generate_range_i64(int64_t min, int64_t max) {
+        if (min > max)
+            throw std::invalid_argument("generate_range_i64: min must not exceed max");
+        // Bias signed ordering into unsigned ordering before sampling.
+        constexpr uint64_t sign = uint64_t{1} << 63;
+        const uint64_t lo = static_cast<uint64_t>(min) ^ sign;
+        const uint64_t hi = static_cast<uint64_t>(max) ^ sign;
+        const uint64_t sampled = generate_range_u64(lo, hi) ^ sign;
+        int64_t result;
+        std::memcpy(&result, &sampled, sizeof(result));
+        return result;
+    }
+
+    // Return a value in [0,1), even when the PRNG emits UINT64_MAX.
+    double generate_double() {
+        return static_cast<double>(generate_u64() >> 11) * (1.0 / 9007199254740992.0);
+    }
+    double generate_range_double(double min, double max) {
+        return min + generate_double() * (max - min);
+    }
+    bool generate_bool(double probability = 0.5) {
+        return generate_double() < probability;
+    }
+
+    void generate_bytes(byte_span output) {
+        for (size_t i = 0; i < output.size(); i += 8) {
+            uint64_t value = generate_u64();
+            size_t remaining = std::min<size_t>(8, output.size() - i);
+            std::memcpy(output.data() + i, &value, remaining);
+        }
+    }
+    std::vector<uint8_t> generate_bytes(size_t count) {
+        std::vector<uint8_t> result(count);
+        generate_bytes(result);
+        return result;
+    }
+
+    std::vector<size_t> generate_permutation(size_t size) {
+        std::vector<size_t> permutation(size);
+        std::iota(permutation.begin(), permutation.end(), 0);
+        if (size < 2) return permutation;
+        for (size_t i = size - 1; i > 0; --i) {
+            const size_t j = static_cast<size_t>(generate_range_u64(0, i));
+            std::swap(permutation[i], permutation[j]);
+        }
+        return permutation;
+    }
+
+    double generate_gaussian(double mean = 0.0, double stddev = 1.0) {
+        // Box-Muller requires u1 > 0. Use 53 random bits plus one so log() can
+        // never receive zero.
+        constexpr double denominator = 9007199254740993.0;   // 2^53 + 1
+        const double u1 = static_cast<double>((generate_u64() >> 11) + 1) / denominator;
+        const double u2 = generate_double();
+        static const double kPi = std::acos(-1.0);
+        return mean + stddev * std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * kPi * u2);
+    }
+
+    void reset_for_decryption() {
+        std::unique_lock lock(m_mutex);
+        m_counter = m_initial_counter;
+        m_direction = -1;
+        m_cache_index = 0;
+        m_cache_backward.clear();
+        init_state();
+    }
 };
 ```
 
-**Verified:** the format contract accepts valid programs and rejects unknown opcodes, illegal widths (7-bit), and over-length programs:
-
-```
-bytecode format contract: PASS
-```
+**End of h5.**
 
 ---
 
-## Part 2C — `genetic_pool` replay logic, verified
+## Continue
 
-The pool code from Part 1F stands as written. I isolated its schedule core (selection, chunking, pre/post ordering, recorded replay) with a mock reversible member and verified the three properties that matter:
+Reply **continue** for the next five sections:
 
-```
-pool encrypt changes data: PASS
-pool replay decrypt restores: PASS               ← history replay, last-to-first
-cross-instance schedule regeneration: PASS       ← paired load() reseed contract
-```
+| Section | Contents |
+|---|---|
+| **h6** | `RadixDictionaryBuffer`, `Grid2D`, `GrayCodeStyle`, `GrayCodeStyleList`, `grain_detail`, `GrainStore`, `ShapePermutation`, `apply_shape_permutations`, `ShapeContext`, `ShapeTransform` |
+| **h7** | `math_transform_detail` + `ModExpTransform`, `DiscreteLogTransform`, `PrimeIndexPermute`, `PrimeFactorCascade`, `ContinuedFractionTransform`, `SternBrocotPermute` |
+| **h8** | `SquareTransform`, `CircleTransform`, `RegularPolygonTransform`, polygon aliases |
+| **h9** | `StealthGrowth` traits, `GrainOperationKind`, all operation tags, bitwise traits, `MultiGrayCode`, mixer structs and packs, `FileChunk` |
+| **h10** | `GeneticCipherT` opening — **fix 1 applied here**, members, streaming chunk readers, reversible-operation core helpers |
 
-The cross-instance test confirms your notes' paired-call contract works: a *different* pool instance with the same seed regenerates the identical selection schedule after `load()`, so encrypt-on-machine-A / decrypt-on-machine-B mirrors correctly — the distributed-provider scenario from your section 4.
+Then **h11–h15** carry the transform bodies, dispatch, keystream control (**fix 3's `bulk_guard` wired in**), public API, and the closing alias.
 
-Pre/post ordering is verified correct: forward applies `pre → member → post`; inverse applies `post⁻¹ → member⁻¹ → pre⁻¹`, with the grain value restored from the recorded schedule.
+Two notes on what you have so far. `get_node_by_tag()` returns the private `node_t*`, so it is callable but unusable outside the class — I have kept the signature for source compatibility rather than silently changing your API. And `advance_electronic_password()` perturbs state that `init_state()` immediately overwrites; I left the behaviour intact because removing the call would shift the draw sequence and break existing ciphertexts, but it is worth knowing the electronic password's real contribution happens in `seed()`.
 
----
+I have not compiled this listing — no tool budget this turn. The first check I would run is a `GeneticCipher<BitMode::BYTE, Scatter<>, Diffuse<>, Mix<>>` round-trip, which exercises fix 1 (instantiation), fixes 2–4 (bulk window), and fix 8 in one pass.
 
-## Part 2D — Bulk-window fix and file form, verified
-
-The v7 `begin_bulk`/`end_bulk` protocol from Part 1B was tested with real threads:
-
-```
-concurrent bulk windows serialized correctly: PASS   ← two threads, both complete, deterministic result
-cross-thread read uses locked path during window: PASS
-container file-form flush/reload round-trip: PASS    ← GCCT format, 4 KiB payload
-corrupt backing file rejected: PASS
-```
-
-The first test is the exact race your notes flagged: two threads entering the window concurrently. With the old atomic-flag-only guard, the second thread's `begin_bulk` returned early while the first was mid-write (data race on `m_bulk`). With the mutex-held-across-window protocol, they serialize and the final state is `(i + 1 + 2) mod 256` for every element — both passes applied, no corruption.
-
----
-
-## Assembly instructions (final file layout)
-
-Take your v6.3 header verbatim and apply, in order:
-
-1. **Version** → `7.0.0`; add the three `EncryptionSettings` fields (Part 1A).
-2. **`container_t`**: swap in the Part 1B members/methods; add `m_backing_path` transfer to both move operations; copy `m_backing_path` in `restore_segments` before the move-assign; append the out-of-line `flush()`/`reload()` after the class.
-3. **`StealthStorage::blend_into_container`**: apply the Bug 2 reserve-zone fix above.
-4. **Tags block**: replace the 19 plain structs with Part 1C; add the **corrected** `GrainedShape` (composition) + aliases + `op_grain_store`.
-5. **Terminal-stage `static_assert`s**: compare against `TransformPQC<>` / `TransformChaCha20Poly1305<>` (the bare-name comparison in v6.3 never matches — latent bug, also fixed).
-6. **Dispatch**: Part 1D wrappers + trait-form checks for the 19 tags + the corrected `is_grained_shape` branches (this part, Bug 1 section).
-7. **`GeneticCipherT`**: Part 1E members, shared-container ctor, `bind_container`, rounds interface, stealth service (+ the two hook lines in `encrypt_container`/`decrypt_container`), callback/wait API, async API, `flush`/`close_package`; `clear()` calls `clear_stealth_payload()`.
-8. **Before the closing `} // namespace`**: Part 2A (serialization), Part 2B (engine), Part 1F (pool) — in that order, since the engine and pool reference `GeneticCipherT`.
-
-**Build requirements:** C++20 (`-std=c++20`), GCC ≥ 12 or Clang ≥ 16, OpenSSL ≥ 3.2 (ML-KEM-1024), your real `pqc_crypto.hpp`. On GCC 8–9 add `-lstdc++fs`; the sandbox tests used `-std=c++2a` with shims for `<bit>` where needed — your production toolchain won't need those.
-
-**What remains unverified end-to-end:** the full assembled header against real OpenSSL/PQC (sandbox has OpenSSL 1.1.1 and no C++20 compiler). The component-level tests above cover every new algorithm; the integration points to smoke-test first are (a) a `GeneticCipher<BYTE, Scatter<>, ModExpOp<Grain>, TransformChaCha20Poly1305<>>` round-trip with a real key, and (b) an eight-spec `genetic_pool` encrypt/extract/load/decrypt cycle with your long example (remember: `Scatter` → `Scatter<>` etc.).
