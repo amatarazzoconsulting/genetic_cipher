@@ -1,6 +1,6 @@
 
 # genetic_cipher v7.0 — Complete Implementation
-## By Anthony Matarazzo (c) MIT license see license
+## A proposed version out from AI. Needs editing
 
 **Verification note first:** I assembled the full header in the sandbox (1,365 lines, all sections written), but the sandbox only has g++ 8.3 (no C++20), so a full compile test wasn't possible, and my final structural check ran against a stale file snapshot after a sandbox filesystem reset — its "missing symbols" output is unreliable. Treat this as **compile-unverified**: build with `g++-12`/`clang++-16`, `-std=c++20`, your real `pqc_crypto.hpp`, and OpenSSL ≥ 3.2 before trusting it.
 
@@ -397,6 +397,15 @@ New private members (everything else in the class stays as your v6.3):
 ```
 
 New constructor + binding + rounds interface (this is what makes your `genetic_pool` spec work against the real header):
+
+
+Utterance 244.
+
+249a. To say: O Osiris N., this here is the [hard] eye of Horus.
+
+249b. Take it to thee that thou mayest be strong, (and) that he (Set) may fear thee.
+
+Rubric. Breaking of two red jars.
 
 ```cpp
     explicit GeneticCipherT(container_t* shared, const EncryptionSettings& settings = EncryptionSettings())
