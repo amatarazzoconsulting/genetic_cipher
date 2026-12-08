@@ -4718,3 +4718,2790 @@ Two notes on this batch. The `is_pqc_terminal` / `is_chacha_terminal` traits in 
 
 Still uncompiled — no tool budget. When you assemble h1–h15, the first check worth running is a `GeneticCipher<BitMode::BYTE, Scatter<>, Diffuse<>, Mix<>>` round-trip: it exercises fix 1 (instantiation at all), fixes 2–4 (bulk window), and fix 8 in a single pass.
 
+Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT`, which was left open at the end of h10.
+
+**Scope adjustment:** my earlier table put dispatch and the public API inside h15. That would have made it ~1,300 lines, so I've split it: h15 now ends after StealthGrowth, and **h16–h17** carry dispatch/keystream control and the public API. **Fix 7 lands in h11.**
+
+---
+
+# h11 — Geometric permutations, permutation helpers (fix 7), GF(2⁸) tables
+
+```cpp
+    std::vector<size_t> make_spiral_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        if (n < 16) return perm;
+        const size_t side = static_cast<size_t>(std::sqrt(static_cast<double>(n)));
+        const size_t stride = std::max(size_t(2), side / 4);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t ring = i / stride;
+            const size_t offset = (ring * 5 + i) % n;
+            std::swap(perm[i], perm[offset]);
+        }
+        return perm;
+    }
+
+    std::vector<size_t> make_voronoi_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        if (n < 32) return perm;
+        const size_t seed_count = std::max(size_t(4), n / 32);
+        std::vector<size_t> seeds(seed_count);
+        for (size_t& seed : seeds) seed = m_prng.generate_range_u64(0, n - 1);
+
+        std::vector<std::vector<size_t>> clusters(seed_count);
+        for (size_t i = 0; i < n; ++i) {
+            size_t closest = 0;
+            size_t closest_distance = n;
+            for (size_t s = 0; s < seed_count; ++s) {
+                const size_t distance = i >= seeds[s] ? i - seeds[s] : seeds[s] - i;
+                if (distance < closest_distance) {
+                    closest_distance = distance;
+                    closest = s;
+                }
+            }
+            clusters[closest].push_back(i);
+        }
+        for (auto& cluster : clusters) {
+            for (size_t i = cluster.size(); i > 1; --i) {
+                const size_t j = m_prng.generate_range_u64(0, i - 1);
+                std::swap(cluster[i - 1], cluster[j]);
+            }
+        }
+        size_t dest = 0;
+        for (auto& cluster : clusters)
+            for (size_t source : cluster) perm[dest++] = source;
+        return perm;
+    }
+
+    std::vector<size_t> make_fractal_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        for (size_t i = n; i > 1; --i) {
+            size_t j = m_prng.generate_range_u64(0, i - 1);
+            std::swap(perm[i - 1], perm[j]);
+        }
+        return perm;
+    }
+
+    std::vector<size_t> make_mobius_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        for (size_t i = 0; i < n; ++i)
+            perm[i] = (i % 2 == 0) ? i / 2 : n - 1 - i / 2;
+        return perm;
+    }
+
+    std::vector<size_t> make_hyperbolic_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        if (n < 8) return perm;
+        const double center = static_cast<double>(n) / 2.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double distance = std::abs(static_cast<double>(i) - center) / center;
+            const size_t reach = static_cast<size_t>(std::tanh(distance * 3.0) *
+                                 m_prng.generate_range_u64(1, n));
+            const size_t j = (i + reach) % n;
+            std::swap(perm[i], perm[j]);
+        }
+        return perm;
+    }
+
+    std::vector<size_t> make_strip_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        if (n < 16) return perm;
+        const size_t width  = static_cast<size_t>(std::sqrt(static_cast<double>(n))) + 1;
+        const size_t height = n / width;
+        if (height == 0) return perm;
+
+        const size_t strip_width = m_prng.generate_range_u64(2, 8);
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width && y * width + x < n; x += strip_width) {
+                const size_t dest_x = (x + y * strip_width) % width;
+                for (size_t sx = x; sx < std::min(width, x + strip_width); ++sx) {
+                    const size_t src = y * width + sx;
+                    if (src >= n) break;
+                    const size_t dest = y * width + ((dest_x + sx - x) % width);
+                    if (dest < n) std::swap(perm[src], perm[dest]);
+                }
+            }
+        }
+        const size_t band_height = m_prng.generate_range_u64(2, 8);
+        for (size_t x = 0; x < width; ++x) {
+            for (size_t y = 0; y < height; y += band_height) {
+                const size_t src = y * width + x;
+                if (src >= n) break;
+                const size_t dest = ((y + x % band_height) % height) * width + x;
+                if (dest < n) std::swap(perm[src], perm[dest]);
+            }
+        }
+        return perm;
+    }
+
+    void apply_permutation(container_t& data, const std::vector<size_t>& perm) {
+        std::vector<uint64_t> temp(data.element_count());
+        for (size_t i = 0; i < temp.size(); ++i)
+            temp[i] = data.get_element(i < perm.size() ? perm[i] : i);
+        for (size_t i = 0; i < temp.size(); ++i) data.set_element(i, temp[i]);
+    }
+
+    // FIX 7: the inverse vector used to be zero-initialised. apply_permutation()
+    // treats positions beyond perm.size() as identity, so a short perm left those
+    // slots pointing at element 0 - several sources collapsed onto one slot and
+    // data was lost. Identity-initialising matches apply_permutation's contract:
+    // a short perm permutes only the prefix [0, perm.size()), and the tail is
+    // left alone. Every make_*_permutation returns a full-length permutation, so
+    // this is defensive hardening rather than a change to existing behaviour.
+    void unapply_permutation(container_t& data, const std::vector<size_t>& perm) {
+        const size_t n = data.element_count();
+        std::vector<size_t> inverse(n);
+        std::iota(inverse.begin(), inverse.end(), size_t{0});
+        const size_t covered = std::min(perm.size(), n);
+        for (size_t i = 0; i < covered; ++i) inverse[perm[i]] = i;
+        apply_permutation(data, inverse);
+    }
+
+    void apply_spiral_transform(container_t& data) {
+        apply_permutation(data, make_spiral_permutation(data.element_count()));
+    }
+    void unapply_spiral_transform(container_t& data) {
+        unapply_permutation(data, make_spiral_permutation(data.element_count()));
+    }
+
+    void apply_voronoi_transform(container_t& data) {
+        apply_permutation(data, make_voronoi_permutation(data.element_count()));
+    }
+    void unapply_voronoi_transform(container_t& data) {
+        unapply_permutation(data, make_voronoi_permutation(data.element_count()));
+    }
+
+    void apply_fractal_transform(container_t& data) {
+        apply_permutation(data, make_fractal_permutation(data.element_count()));
+    }
+    void unapply_fractal_transform(container_t& data) {
+        unapply_permutation(data, make_fractal_permutation(data.element_count()));
+    }
+
+    void apply_mobius_transform(container_t& data) {
+        const size_t n = data.element_count();
+        const auto perm = make_mobius_permutation(n);
+        std::vector<uint64_t> temp(n);
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned rotation = static_cast<unsigned>(m_prng.generate_range_u64(1, 63));
+            temp[i] = rotl_within(data.get_element(perm[i]), rotation,
+                                  bit_mode_to_size(data.global_mode()));
+        }
+        for (size_t i = 0; i < n; ++i) data.set_element(i, temp[i]);
+    }
+
+    void unapply_mobius_transform(container_t& data) {
+        const size_t n = data.element_count();
+        const auto perm = make_mobius_permutation(n);
+        std::vector<unsigned> rotations(n);
+        for (size_t i = 0; i < n; ++i)
+            rotations[i] = static_cast<unsigned>(m_prng.generate_range_u64(1, 63));
+        std::vector<uint64_t> temp(n);
+        for (size_t i = 0; i < n; ++i)
+            temp[perm[i]] = rotr_within(data.get_element(i), rotations[i],
+                                        bit_mode_to_size(data.global_mode()));
+        for (size_t i = 0; i < n; ++i) data.set_element(i, temp[i]);
+    }
+
+    void apply_hyperbolic_transform(container_t& data) {
+        apply_permutation(data, make_hyperbolic_permutation(data.element_count()));
+    }
+    void unapply_hyperbolic_transform(container_t& data) {
+        unapply_permutation(data, make_hyperbolic_permutation(data.element_count()));
+    }
+
+    void apply_nested_subdivide(container_t& data) {
+        const size_t n = data.element_count();
+        if (n == 0) return;
+        const size_t min_size =
+            std::max(size_t(1), m_settings.shape_distribution.min_subdivision_size);
+        const size_t max_depth = m_settings.shape_distribution.recursion_depth;
+        std::function<void(size_t, size_t, size_t)> recurse =
+            [&](size_t start, size_t end, size_t depth) {
+            const size_t len = end - start;
+            if (len <= min_size || depth >= max_depth) {
+                for (size_t i = start; i < end; ++i) {
+                    data.set_element(i, data.get_element(i) ^
+                        m_prng.generate_range_u64(1, UINT64_MAX));
+                }
+                return;
+            }
+            const size_t mid = start + len / 2;
+            recurse(start, mid, depth + 1);
+            recurse(mid, end, depth + 1);
+        };
+        recurse(0, n, 0);
+    }
+
+    void unapply_nested_subdivide(container_t& data) {
+        const size_t n = data.element_count();
+        if (n == 0) return;
+        const size_t min_size =
+            std::max(size_t(1), m_settings.shape_distribution.min_subdivision_size);
+        const size_t max_depth = m_settings.shape_distribution.recursion_depth;
+        std::function<void(size_t, size_t, size_t)> unmask_and_uncross =
+            [&](size_t start, size_t end, size_t depth) {
+            const size_t len = end - start;
+            if (len <= min_size || depth >= max_depth) {
+                for (size_t i = start; i < end; ++i) {
+                    data.set_element(i, data.get_element(i) ^
+                        m_prng.generate_range_u64(1, UINT64_MAX));
+                }
+                return;
+            }
+            const size_t mid = start + len / 2;
+            unmask_and_uncross(start, mid, depth + 1);
+            unmask_and_uncross(mid, end, depth + 1);
+        };
+        unmask_and_uncross(0, n, 0);
+    }
+
+    void apply_strip_band_weave(container_t& data) {
+        const size_t n = data.element_count();
+        const auto perm = make_strip_permutation(n);
+        std::vector<uint64_t> temp(n);
+        std::vector<uint64_t> masks(n);
+        for (size_t i = 0; i < n; ++i)
+            masks[i] = m_prng.generate_range_u64(1, 255);
+        for (size_t i = 0; i < temp.size(); ++i)
+            temp[i] = data.get_element(perm[i]);
+        for (size_t i = 0; i < temp.size(); ++i)
+            data.set_element(i, temp[i] ^ masks[i]);
+    }
+
+    void unapply_strip_band_weave(container_t& data) {
+        const size_t n = data.element_count();
+        const auto perm = make_strip_permutation(n);
+        std::vector<size_t> inverse(n);
+        for (size_t i = 0; i < n; ++i) inverse[perm[i]] = i;
+        std::vector<uint64_t> masks(n);
+        for (size_t i = 0; i < n; ++i)
+            masks[i] = m_prng.generate_range_u64(1, 255);
+        std::vector<uint64_t> temp(n);
+        for (size_t source = 0; source < n; ++source) {
+            const size_t dest = inverse[source];
+            temp[source] = data.get_element(dest) ^ masks[dest];
+        }
+        for (size_t i = 0; i < n; ++i) data.set_element(i, temp[i]);
+    }
+
+    static uint8_t gf_mul(uint8_t a, uint8_t b) {
+        uint8_t p = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (b & 1) p ^= a;
+            uint8_t hi = static_cast<uint8_t>(a & 0x80);
+            a = static_cast<uint8_t>(a << 1);
+            if (hi) a ^= 0x1B;
+            b = static_cast<uint8_t>(b >> 1);
+        }
+        return p;
+    }
+
+    static uint8_t gf_pow(uint8_t a, uint8_t e) {
+        uint8_t r = 1;
+        while (e) {
+            if (e & 1) r = gf_mul(r, a);
+            a = gf_mul(a, a);
+            e = static_cast<uint8_t>(e >> 1);
+        }
+        return r;
+    }
+
+    static const std::array<uint8_t, 256>& aes_sbox() {
+        static const std::array<uint8_t, 256> box = []() {
+            std::array<uint8_t, 256> s{};
+            for (int i = 0; i < 256; ++i) {
+                uint8_t inv = (i == 0) ? uint8_t(0) : gf_pow(static_cast<uint8_t>(i), 254);
+                uint8_t y = 0x63;
+                for (int b = 0; b < 5; ++b) {
+                    uint8_t rot = static_cast<uint8_t>(((inv << b) | (inv >> (8 - b))) & 0xFF);
+                    y ^= rot;
+                }
+                s[i] = y;
+            }
+            return s;
+        }();
+        return box;
+    }
+
+    static const std::array<uint8_t, 256>& aes_inv_sbox() {
+        static const std::array<uint8_t, 256> inv = []() {
+            std::array<uint8_t, 256> r{};
+            const auto& s = aes_sbox();
+            for (int i = 0; i < 256; ++i) r[s[i]] = static_cast<uint8_t>(i);
+            return r;
+        }();
+        return inv;
+    }
+```
+
+**End of h11.**
+
+---
+
+# h12 — Core mixing, HashChainMixer, positional ops, bitwise family
+
+```cpp
+    void apply_scatter(container_t& data) {
+        for (size_t pass = 0; pass < m_settings.scatter_passes; ++pass) {
+            size_t n = data.element_count();
+            if (n < 2) return;
+            perm_apply(data, m_prng.generate_permutation(n));
+        }
+    }
+
+    void unapply_scatter(container_t& data) {
+        std::vector<std::vector<uint64_t>> perms;
+        for (size_t pass = 0; pass < m_settings.scatter_passes; ++pass) {
+            size_t n = data.element_count();
+            if (n < 2) return;
+            perms.push_back(m_prng.generate_permutation(n));
+        }
+        for (size_t k = perms.size(); k-- > 0;) perm_unapply(data, perms[k]);
+    }
+
+    void apply_shuffle(container_t& data) {
+        for (size_t pass = 0; pass < m_settings.shuffle_passes; ++pass) {
+            size_t n = data.element_count();
+            if (n < 2) return;
+            perm_apply(data, fisher_yates(n));
+        }
+    }
+
+    void unapply_shuffle(container_t& data) {
+        std::vector<std::vector<uint64_t>> perms;
+        for (size_t pass = 0; pass < m_settings.shuffle_passes; ++pass) {
+            size_t n = data.element_count();
+            if (n < 2) return;
+            perms.push_back(fisher_yates(n));
+        }
+        for (size_t k = perms.size(); k-- > 0;) perm_unapply(data, perms[k]);
+    }
+
+    // Reversible neighbor mixing uses modular carries to spread changes between
+    // bit positions as well as across elements.
+    template<typename GP>
+    static uint64_t grain_apply_value(uint64_t v, size_t bits, size_t i) {
+        if constexpr (GP::count) return GP::apply_at(v, bits, i);
+        return v & element_mask(bits);
+    }
+    template<typename GP>
+    static uint64_t grain_inverse_value(uint64_t v, size_t bits, size_t i) {
+        if constexpr (GP::count) return GP::inverse_at(v, bits, i);
+        return v & element_mask(bits);
+    }
+
+    template<typename GP = GrainStore<>>
+    void apply_diffuse(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t round = 0; round < m_settings.diffusion_rounds; ++round) {
+            for (size_t i = 1; i < n; ++i) {
+                const uint64_t feedback = rotl_within(data.get_element(i - 1), 1, bits);
+                data.set_element(i, grain_apply_value<GP>(
+                    (data.get_element(i) + feedback) & mask, bits, i));
+            }
+            for (size_t i = n - 1; i-- > 0;) {
+                const uint64_t feedback = rotl_within(data.get_element(i + 1), 1, bits);
+                data.set_element(i, grain_apply_value<GP>(
+                    (data.get_element(i) + feedback) & mask, bits, i));
+            }
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void unapply_diffuse(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t round = m_settings.diffusion_rounds; round-- > 0;) {
+            for (size_t i = 0; i + 1 < n; ++i) {
+                const uint64_t feedback = rotl_within(data.get_element(i + 1), 1, bits);
+                const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+                data.set_element(i, (value - feedback) & mask);
+            }
+            for (size_t i = n; i-- > 1;) {
+                const uint64_t feedback = rotl_within(data.get_element(i - 1), 1, bits);
+                const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+                data.set_element(i, (value - feedback) & mask);
+            }
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void apply_mix(container_t& data) {
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            data.set_element(i, grain_apply_value<GP>(
+                data.get_element(i) ^ m_prng.generate_u64(),
+                bit_mode_to_size(data.global_mode()), i));
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void unapply_mix(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+            data.set_element(i, (value ^ m_prng.generate_u64()) & element_mask(bits));
+        }
+    }
+
+    // Draw order is fixed per element: rotation amount, then width-limited XOR mask.
+    void apply_mix_rotate_xor(container_t& data, bool forward) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::logic_error("MixRotateXor supports element widths of 1..64 bits");
+        if (bits < 2) return;
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const unsigned amount = static_cast<unsigned>(
+                m_prng.generate_range_u64(1, bits - 1));
+            const uint64_t xor_mask = m_prng.generate_u64() & mask;
+            const uint64_t value = data.get_element(i) & mask;
+            if (forward) {
+                data.set_element(i, (rotl_within(value, amount, bits) ^ xor_mask) & mask);
+            } else {
+                data.set_element(i, rotr_within((value ^ xor_mask) & mask, amount, bits));
+            }
+        }
+    }
+
+    // HashChainMixer: a reversible sequential mixer. Each output element is a
+    // width-bounded permutation of the input element and the previous output.
+    // All per-operation state is drawn in a fixed order from m_prng, which is
+    // reseeded by run_forward/run_inverse using the operation's compile-time index.
+    static uint64_t hash_chain_next(uint64_t& state) noexcept {
+        state += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+
+    static void build_hash_chain_sbox(std::array<uint8_t, 256>& sbox,
+                                      std::array<uint8_t, 256>& inverse,
+                                      size_t bits, uint64_t seed, uint64_t key) {
+        const size_t count = bits < 8 ? (size_t{1} << bits) : size_t{256};
+        for (size_t i = 0; i < count; ++i) sbox[i] = static_cast<uint8_t>(i);
+        uint64_t state = seed ^ std::rotl(key, 23) ^ 0xD1B54A32D192ED03ULL;
+        for (size_t i = count; i > 1; --i) {
+            const size_t j = static_cast<size_t>(hash_chain_next(state) % i);
+            std::swap(sbox[i - 1], sbox[j]);
+        }
+        for (size_t i = 0; i < count; ++i) inverse[sbox[i]] = static_cast<uint8_t>(i);
+    }
+
+    void apply_hash_chain_mixer(container_t& data, bool forward) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::logic_error("HashChainMixer supports element widths of 1..64 bits");
+        const uint64_t mask = element_mask(bits);
+
+        // Keep this draw order identical in both directions.
+        const uint64_t scatter_seed = m_prng.generate_u64();
+        const uint64_t key          = m_prng.generate_u64();
+        uint64_t chain              = m_prng.generate_u64() & mask;
+
+        std::array<uint8_t, 256> sbox{};
+        std::array<uint8_t, 256> inverse_sbox{};
+        build_hash_chain_sbox(sbox, inverse_sbox, bits, scatter_seed, key);
+
+        const size_t count = data.element_count();
+        for (size_t i = 0; i < count; ++i) {
+            const unsigned raw = static_cast<unsigned>((key >> ((i % 8) * 8)) & 0xFFu);
+            unsigned rotation = bits > 1 ? raw % static_cast<unsigned>(bits) : 0u;
+            if (bits > 1 && rotation == 0) rotation = 1;
+            const uint64_t odd = (key ^
+                (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL)) | 1ULL;
+            const uint64_t odd_width  = odd & mask;
+            const uint64_t multiplier = odd_width | uint64_t{1};
+            const uint64_t chain_feedback = rotl_within(chain, rotation, bits);
+
+            if (forward) {
+                const uint64_t input    = data.get_element(i) & mask;
+                const uint64_t injected = (input ^ chain_feedback) & mask;
+                const uint64_t product  = (injected * multiplier) & mask;
+                uint64_t mixed = rotl_within(product, rotation, bits);
+                if (bits < 8) {
+                    mixed = sbox[static_cast<size_t>(mixed)];
+                } else {
+                    mixed = (mixed & ~uint64_t{0xFF}) |
+                            static_cast<uint64_t>(sbox[mixed & 0xFF]);
+                }
+                chain = mixed & mask;
+                data.set_element(i, chain);
+            } else {
+                const uint64_t output = data.get_element(i) & mask;
+                uint64_t unsboxed = output;
+                if (bits < 8) {
+                    unsboxed = inverse_sbox[static_cast<size_t>(output)];
+                } else {
+                    unsboxed = (output & ~uint64_t{0xFF}) |
+                               static_cast<uint64_t>(inverse_sbox[output & 0xFF]);
+                }
+                const uint64_t unrotated = rotr_within(unsboxed, rotation, bits);
+                const uint64_t inverse_multiplier = mod_inverse_odd(multiplier) & mask;
+                const uint64_t unmultiplied = (unrotated * inverse_multiplier) & mask;
+                const uint64_t original = (unmultiplied ^ chain_feedback) & mask;
+                data.set_element(i, original);
+                // The next element was chained from this ciphertext element.
+                chain = output;
+            }
+        }
+    }
+
+    void apply_permute(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        size_t block = std::max<size_t>(2, n / 16);
+        for (size_t b = 0; b < n; b += block) {
+            size_t len = std::min(block, n - b);
+            if (len < 2) continue;
+            auto perm = fisher_yates(len);
+            std::vector<uint64_t> vals(len);
+            for (size_t i = 0; i < len; ++i) vals[perm[i]] = data.get_element(b + i);
+            for (size_t i = 0; i < len; ++i) data.set_element(b + i, vals[i]);
+        }
+    }
+
+    void unapply_permute(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        size_t block = std::max<size_t>(2, n / 16);
+        for (size_t b = 0; b < n; b += block) {
+            size_t len = std::min(block, n - b);
+            if (len < 2) continue;
+            auto perm = fisher_yates(len);
+            std::vector<uint64_t> vals(len);
+            for (size_t i = 0; i < len; ++i) vals[i] = data.get_element(b + perm[i]);
+            for (size_t i = 0; i < len; ++i) data.set_element(b + i, vals[i]);
+        }
+    }
+
+    void apply_rotate(container_t& data) {
+        if (!m_settings.enable_rotation) return;
+        size_t n = data.element_count();
+        if (n < 2) return;
+        size_t shift = m_prng.generate_range_u64(1, n - 1);
+        std::vector<uint64_t> values(n);
+        for (size_t i = 0; i < n; ++i) values[(i + shift) % n] = data.get_element(i);
+        for (size_t i = 0; i < n; ++i) data.set_element(i, values[i]);
+    }
+
+    void unapply_rotate(container_t& data) {
+        if (!m_settings.enable_rotation) return;
+        size_t n = data.element_count();
+        if (n < 2) return;
+        size_t shift = m_prng.generate_range_u64(1, n - 1);
+        size_t inv_shift = (n - shift) % n;
+        std::vector<uint64_t> values(n);
+        for (size_t i = 0; i < n; ++i) values[(i + inv_shift) % n] = data.get_element(i);
+        for (size_t i = 0; i < n; ++i) data.set_element(i, values[i]);
+    }
+
+    void apply_flip(container_t& data) {
+        if (!m_settings.enable_flip) return;
+        size_t n = data.element_count();
+        for (size_t i = 0; i < n / 2; ++i) {
+            size_t j = n - 1 - i;
+            uint64_t vi = data.get_element(i);
+            uint64_t vj = data.get_element(j);
+            data.set_element(i, vj);
+            data.set_element(j, vi);
+        }
+    }
+
+    void apply_swap(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        size_t block_size = std::max<size_t>(1, n / 8);
+        for (size_t i = 0; i + block_size * 2 <= n; i += block_size * 2) {
+            for (size_t j = 0; j < block_size; ++j) {
+                size_t a = i + j, b = i + block_size + j;
+                uint64_t va = data.get_element(a);
+                uint64_t vb = data.get_element(b);
+                data.set_element(a, vb);
+                data.set_element(b, va);
+            }
+        }
+    }
+
+    // ========================================================================
+    // Bitwise operations
+    // ========================================================================
+    // Every transform takes a GrainStore list. The grain is applied to each
+    // element inside the same set_element call that stores the transformed value
+    // (random style chosen from m_prng). An inverse draws the transform's own
+    // randomness first, then the grain's, in the same order as the forward pass,
+    // then undoes the grain and finally the transform.
+    template<typename GrainPolicy>
+    static void require_grain_width(size_t bits) {
+        if constexpr (GrainPolicy::count != 0) {
+            if (bits == 0 || bits > 64)
+                throw std::invalid_argument("GrainStore requires 1..64-bit elements");
+        } else {
+            (void)bits;
+        }
+    }
+
+    static uint64_t reverse_bits_within(uint64_t val, size_t bits) {
+        uint64_t rev = 0;
+        for (size_t b = 0; b < bits; ++b)
+            if (val & (1ULL << b)) rev |= (1ULL << (bits - 1 - b));
+        return rev;
+    }
+
+    static uint64_t swap_nibbles_forward(uint64_t val, size_t bits) {
+        if (bits >= 8) {
+            const uint64_t whole = element_mask((bits / 8) * 8);
+            const uint64_t body  = val & whole;
+            return ((((body & 0x0F0F0F0F0F0F0F0FULL) << 4) |
+                      ((body & 0xF0F0F0F0F0F0F0F0ULL) >> 4)) & whole)
+                   | (val & ~whole);
+        }
+        // Rotating by half the width is only an involution for even widths,
+        // so narrow modes have an explicit inverse.
+        return rotl_within(val, static_cast<unsigned>(bits / 2), bits);
+    }
+
+    static uint64_t swap_nibbles_inverse(uint64_t val, size_t bits) {
+        if (bits >= 8) return swap_nibbles_forward(val, bits);
+        return rotr_within(val, static_cast<unsigned>(bits / 2), bits);
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void apply_bitwise_not(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        require_grain_width<GrainPolicy>(bits);
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i)
+            data.set_element(i, GrainPolicy::apply(~data.get_element(i) & mask, bits, m_prng));
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void unapply_bitwise_not(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        require_grain_width<GrainPolicy>(bits);
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i)
+            data.set_element(i, ~GrainPolicy::inverse(data.get_element(i), bits, m_prng) & mask);
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void apply_bitwise_rotl(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 2) return;
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const unsigned rot = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+            data.set_element(i, GrainPolicy::apply(
+                rotl_within(data.get_element(i), rot, bits), bits, m_prng));
+        }
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void unapply_bitwise_rotl(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 2) return;
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const unsigned rot = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+            data.set_element(i, rotr_within(
+                GrainPolicy::inverse(data.get_element(i), bits, m_prng), rot, bits));
+        }
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void apply_bitwise_rotr(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 2) return;
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const unsigned rot = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+            data.set_element(i, GrainPolicy::apply(
+                rotr_within(data.get_element(i), rot, bits), bits, m_prng));
+        }
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void unapply_bitwise_rotr(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 2) return;
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const unsigned rot = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+            data.set_element(i, rotl_within(
+                GrainPolicy::inverse(data.get_element(i), bits, m_prng), rot, bits));
+        }
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void apply_bitwise_reverse(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i)
+            data.set_element(i, GrainPolicy::apply(
+                reverse_bits_within(data.get_element(i), bits), bits, m_prng));
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void unapply_bitwise_reverse(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i)
+            data.set_element(i, reverse_bits_within(
+                GrainPolicy::inverse(data.get_element(i), bits, m_prng), bits));
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void apply_bitwise_swap_nibbles(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 2) return;
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i)
+            data.set_element(i, GrainPolicy::apply(
+                swap_nibbles_forward(data.get_element(i), bits), bits, m_prng));
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void unapply_bitwise_swap_nibbles(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 2) return;
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i)
+            data.set_element(i, swap_nibbles_inverse(
+                GrainPolicy::inverse(data.get_element(i), bits, m_prng), bits));
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void apply_bitwise_gray_code(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t val = data.get_element(i);
+            data.set_element(i, GrainPolicy::apply(val ^ (val >> 1), bits, m_prng));
+        }
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void unapply_bitwise_gray_code(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t x = GrainPolicy::inverse(data.get_element(i), bits, m_prng);
+            for (size_t s = 1; s < bits; s <<= 1) x ^= (x >> s);
+            data.set_element(i, x);
+        }
+    }
+
+    // ========================================================================
+    // Multi-style Gray-code transform
+    // ========================================================================
+    template<typename StyleList, bool UsePRNG, typename GrainPolicy>
+    void apply_multi_gray_code(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 2) return;
+        require_grain_width<GrainPolicy>(bits);
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t val = data.get_element(i) & mask;
+            // Style and style parameters are consumed in a fixed order. The inverse
+            // regenerates the same parameters from the operation PRNG.
+            const GrayCodeStyle style = UsePRNG
+                ? StyleList::at(m_prng.generate_u64())
+                : StyleList::at(static_cast<uint64_t>(i));
+            uint64_t result = val;
+            switch (style) {
+            case GrayCodeStyle::Standard:
+                result = val ^ (val >> 1);
+                break;
+            case GrayCodeStyle::Shifted: {
+                const unsigned k = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                result = val ^ (val >> k);
+                break;
+            }
+            case GrayCodeStyle::Left: {
+                const unsigned k = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                result = (val ^ (val << k)) & mask;
+                break;
+            }
+            case GrayCodeStyle::Split: {
+                const size_t low_bits = bits / 2;
+                const uint64_t low_mask = element_mask(low_bits);
+                const uint64_t low = (val & low_mask) ^ ((val & low_mask) >> 1);
+                const uint64_t high_value = val >> low_bits;
+                const uint64_t high = high_value ^ (high_value >> 1);
+                result = ((high << low_bits) | low) & mask;
+                break;
+            }
+            case GrayCodeStyle::Rotated: {
+                const unsigned r = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                const uint64_t rotated = rotl_within(val, r, bits);
+                result = rotr_within(rotated ^ (rotated >> 1), r, bits);
+                break;
+            }
+            default:
+                throw std::logic_error("MultiGrayCode: invalid GrayCodeStyle");
+            }
+            data.set_element(i, GrainPolicy::apply(result & mask, bits, m_prng));
+        }
+    }
+
+    template<typename StyleList, bool UsePRNG, typename GrainPolicy>
+    void unapply_multi_gray_code(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 2) return;
+        require_grain_width<GrainPolicy>(bits);
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i) & mask;
+            const GrayCodeStyle style = UsePRNG
+                ? StyleList::at(m_prng.generate_u64())
+                : StyleList::at(static_cast<uint64_t>(i));
+            // Consume style parameters in the same order as the forward pass; retain
+            // them for the inverse formula.
+            unsigned style_parameter = 0;
+            if (style == GrayCodeStyle::Shifted || style == GrayCodeStyle::Left ||
+                style == GrayCodeStyle::Rotated) {
+                style_parameter = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+            }
+            // The grain was applied after the Gray code, so it is undone first (its
+            // random draws follow the Gray code's, exactly as in the forward pass).
+            val = GrainPolicy::inverse(val, bits, m_prng);
+            uint64_t result = val;
+            switch (style) {
+            case GrayCodeStyle::Standard:
+                for (size_t shift = 1; shift < bits; shift <<= 1) val ^= (val >> shift);
+                result = val;
+                break;
+            case GrayCodeStyle::Shifted: {
+                const unsigned k = style_parameter;
+                for (size_t shift = k; shift < bits; shift <<= 1) val ^= (val >> shift);
+                result = val;
+                break;
+            }
+            case GrayCodeStyle::Left: {
+                const unsigned k = style_parameter;
+                for (size_t shift = k; shift < bits; shift <<= 1)
+                    val = (val ^ (val << shift)) & mask;
+                result = val;
+                break;
+            }
+            case GrayCodeStyle::Split: {
+                const size_t low_bits  = bits / 2;
+                const size_t high_bits = bits - low_bits;
+                uint64_t low  = val & element_mask(low_bits);
+                uint64_t high = (val >> low_bits) & element_mask(high_bits);
+                for (size_t shift = 1; shift < low_bits; shift <<= 1) low ^= (low >> shift);
+                for (size_t shift = 1; shift < high_bits; shift <<= 1) high ^= (high >> shift);
+                result = ((high << low_bits) | low) & mask;
+                break;
+            }
+            case GrayCodeStyle::Rotated: {
+                const unsigned r = style_parameter;
+                uint64_t rotated = rotl_within(val, r, bits);
+                for (size_t shift = 1; shift < bits; shift <<= 1) rotated ^= (rotated >> shift);
+                result = rotr_within(rotated, r, bits);
+                break;
+            }
+            default:
+                throw std::logic_error("MultiGrayCode: invalid GrayCodeStyle");
+            }
+            data.set_element(i, result & mask);
+        }
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void apply_bitwise_xor(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t key = m_prng.generate_u64();
+            data.set_element(i, GrainPolicy::apply(data.get_element(i) ^ key, bits, m_prng));
+        }
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void unapply_bitwise_xor(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t key = m_prng.generate_u64();
+            data.set_element(i, GrainPolicy::inverse(data.get_element(i), bits, m_prng) ^ key);
+        }
+    }
+
+    // Invertible bit-mixing stand-in for AND (multiplication by an odd constant is
+    // a bijection modulo 2^bits).
+    template<typename GrainPolicy = GrainStore<>>
+    void apply_bitwise_and(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        require_grain_width<GrainPolicy>(bits);
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t k = (m_prng.generate_u64() | 1ULL) & mask;
+            if (k == 0) k = 1;
+            data.set_element(i, GrainPolicy::apply((data.get_element(i) * k) & mask, bits, m_prng));
+        }
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void unapply_bitwise_and(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        require_grain_width<GrainPolicy>(bits);
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t k = (m_prng.generate_u64() | 1ULL) & mask;
+            if (k == 0) k = 1;
+            data.set_element(i, (GrainPolicy::inverse(data.get_element(i), bits, m_prng)
+                                 * mod_inverse_odd(k)) & mask);
+        }
+    }
+
+    // Invertible bit-mixing stand-in for OR (position-rotated keystream XOR).
+    template<typename GrainPolicy = GrainStore<>>
+    void apply_bitwise_or(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 1) return;
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const unsigned rot = static_cast<unsigned>(i % bits);
+            const uint64_t k = rotl_within(m_prng.generate_u64(), rot, bits);
+            data.set_element(i, GrainPolicy::apply(data.get_element(i) ^ k, bits, m_prng));
+        }
+    }
+
+    template<typename GrainPolicy = GrainStore<>>
+    void unapply_bitwise_or(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 1) return;
+        require_grain_width<GrainPolicy>(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const unsigned rot = static_cast<unsigned>(i % bits);
+            const uint64_t k = rotl_within(m_prng.generate_u64(), rot, bits);
+            data.set_element(i, GrainPolicy::inverse(data.get_element(i), bits, m_prng) ^ k);
+        }
+    }
+```
+
+**End of h12.**
+
+---
+
+# h13 — Buffer transforms, radix, arithmetic, byte/word, transform ops
+
+```cpp
+    void apply_buffer_bitwise_transform(container_t& data, bool inverse) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("BufferBitwiseTransform requires a 1..64-bit scalar mode");
+        const uint64_t mask = element_mask(bits);
+        auto shift_for = [this](size_t width) -> unsigned {
+            return width <= 1 ? 1U
+                              : static_cast<unsigned>(m_prng.generate_range_u64(1, width - 1));
+        };
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t value = data.get_element(i) & mask;
+            const uint64_t operation = m_prng.generate_range_u64(1, 12);
+            const uint64_t key = m_prng.generate_u64() & mask;
+            const unsigned shift = shift_for(bits);
+            const size_t low_bits  = bits / 2;
+            const size_t high_bits = bits - low_bits;
+            const unsigned low_rot  = shift_for(low_bits);
+            const unsigned high_rot = shift_for(high_bits);
+
+            switch (operation) {
+            case 1: value = ~value & mask; break;
+            case 2: value = inverse ? rotr_within(value, shift, bits)
+                                    : rotl_within(value, shift, bits); break;
+            case 3: value = inverse ? rotl_within(value, shift, bits)
+                                    : rotr_within(value, shift, bits); break;
+            case 4: value ^= key; break;
+            case 5: value = (inverse ? value - key : value + key) & mask; break;
+            case 6: {
+                uint64_t odd = (key | 1ULL) & mask;
+                if (bits == 1) odd = 1;
+                if (inverse) odd = mod_inverse_odd(odd) & mask;
+                value = (value * odd) & mask;
+                break;
+            }
+            case 7: value = reverse_bits_width(value, bits); break;
+            case 8: value = inverse ? gray_decode_width(value, bits)
+                                    : ((value ^ (value >> 1)) & mask); break;
+            case 9: value = inverse ? undo_xorshift_left_width(value, shift, bits)
+                                    : ((value ^ ((value << shift) & mask)) & mask); break;
+            case 10: value = inverse ? undo_xorshift_right_width(value, shift, bits)
+                                     : ((value ^ (value >> shift)) & mask); break;
+            case 11: {
+                uint64_t swapped = 0;
+                for (size_t b = 0; b + 1 < bits; b += 2) {
+                    swapped |= ((value >> b) & 1ULL) << (b + 1);
+                    swapped |= ((value >> (b + 1)) & 1ULL) << b;
+                }
+                if (bits & 1U) swapped |= value & (uint64_t{1} << (bits - 1));
+                value = swapped & mask;
+                break;
+            }
+            case 12: {
+                const uint64_t low_mask = element_mask(low_bits);
+                const uint64_t low  = value & low_mask;
+                const uint64_t high = value >> low_bits;
+                const uint64_t l = low_bits <= 1 ? low :
+                    (inverse ? rotr_within(low, low_rot, low_bits)
+                             : rotl_within(low, low_rot, low_bits));
+                const uint64_t h = high_bits <= 1 ? high :
+                    (inverse ? rotr_within(high, high_rot, high_bits)
+                             : rotl_within(high, high_rot, high_bits));
+                value = ((h << low_bits) | l) & mask;
+                break;
+            }
+            }
+            data.set_element(i, value);
+        }
+    }
+
+    // A 128-bit transform works on adjacent high/low WORD64 lanes. BLOCK mode is
+    // temporarily viewed as WORD64 by run_on_limbs(), so this preserves the true
+    // 128-bit element grouping without relying on compiler-specific __int128.
+    void apply_buffer_bitwise_transform128(container_t& data, bool inverse) {
+        if (bit_mode_to_size(data.global_mode()) != 64 || (data.element_count() & 1U))
+            throw std::invalid_argument(
+                "BufferBitwiseTransform128 requires complete pairs of 64-bit lanes");
+        const modular128_t mod(128);
+        auto random128 = [this]() -> u128 {
+            return {m_prng.generate_u64(), m_prng.generate_u64()};
+        };
+        for (size_t i = 0; i < data.element_count(); i += 2) {
+            u128 value{data.get_element(i), data.get_element(i + 1)};
+            const uint64_t op = m_prng.generate_range_u64(1, 10);
+            const u128 key = random128();
+            const unsigned shift = static_cast<unsigned>(m_prng.generate_range_u64(1, 127));
+            switch (op) {
+            case 1: value = u128_xor(value, mod.mask); break;
+            case 2: value = inverse ? mod.rotr(value, shift) : mod.rotl(value, shift); break;
+            case 3: value = inverse ? mod.rotl(value, shift) : mod.rotr(value, shift); break;
+            case 4: value = u128_xor(value, key); break;
+            case 5: value = inverse ? mod.sub(value, key) : mod.add(value, key); break;
+            case 6: {
+                u128 odd = u128_or(key, u128{0, 1});
+                value = mod.mul(value, inverse ? mod.inverse_odd(odd) : odd);
+                break;
+            }
+            case 7: value = reverse_bits_128(value); break;
+            case 8: {
+                if (!inverse) value = u128_xor(value, u128_shr(value, 1));
+                else {
+                    u128 decoded = value;
+                    for (unsigned sh = 1; sh < 128; sh <<= 1)
+                        decoded = u128_xor(decoded, u128_shr(decoded, sh));
+                    value = decoded;
+                }
+                break;
+            }
+            case 9: {
+                if (!inverse) value = u128_xor(value, u128_shl(value, shift));
+                else {
+                    u128 decoded = value;
+                    for (unsigned sh = shift; sh < 128; sh <<= 1)
+                        decoded = u128_xor(decoded, u128_shl(decoded, sh));
+                    value = decoded;
+                }
+                break;
+            }
+            case 10: {
+                if (!inverse) value = u128_xor(value, u128_shr(value, shift));
+                else {
+                    u128 decoded = value;
+                    for (unsigned sh = shift; sh < 128; sh <<= 1)
+                        decoded = u128_xor(decoded, u128_shr(decoded, sh));
+                    value = decoded;
+                }
+                break;
+            }
+            }
+            data.set_element(i, value.hi);
+            data.set_element(i + 1, value.lo);
+        }
+    }
+
+    void apply_radix_dictionary_transform(container_t& data, bool inverse) {
+        RadixDictionaryBuffer buffer(data);
+        buffer.transform(m_prng, inverse);
+        buffer.write_back(data);
+    }
+
+    // ========================================================================
+    // Arithmetic Operations (modulo 2^bits, odd multipliers keep them invertible)
+    // ========================================================================
+    template<typename GP = GrainStore<>>
+    void unapply_arithmetic_negate(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+            data.set_element(i, (uint64_t(0) - value) & mask);
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void unapply_arithmetic_add(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t k = random_element_value(m_prng, bits, true);
+            const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+            data.set_element(i, (value - k) & mask);
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void unapply_arithmetic_sub(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t k = random_element_value(m_prng, bits, true);
+            const uint64_t value = grain_inverse_value<GP>(data.get_element(i), bits, i);
+            data.set_element(i, (value + k) & mask);
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void apply_arithmetic_negate(container_t& data) {
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            data.set_element(i, grain_apply_value<GP>(
+                static_cast<uint64_t>(0) - data.get_element(i),
+                bit_mode_to_size(data.global_mode()), i));
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void apply_arithmetic_add(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t k = random_element_value(m_prng, bits, true);
+            data.set_element(i, grain_apply_value<GP>(
+                (data.get_element(i) + k) & mask, bits, i));
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void apply_arithmetic_sub(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t k = random_element_value(m_prng, bits, true);
+            data.set_element(i, grain_apply_value<GP>(
+                (data.get_element(i) - k) & mask, bits, i));
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void apply_arithmetic_mul(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t k = random_odd_element_value(m_prng, bits);
+            data.set_element(i, grain_apply_value<GP>(
+                (data.get_element(i) * k) & mask, bits, i));
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void unapply_arithmetic_mul(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t k = random_odd_element_value(m_prng, bits);
+            data.set_element(i, (grain_inverse_value<GP>(data.get_element(i), bits, i)
+                                 * mod_inverse_odd(k)) & mask);
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void apply_arithmetic_div(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t k = random_odd_element_value(m_prng, bits);
+            data.set_element(i, grain_apply_value<GP>(
+                (data.get_element(i) * mod_inverse_odd(k)) & mask, bits, i));
+        }
+    }
+
+    template<typename GP = GrainStore<>>
+    void unapply_arithmetic_div(container_t& data) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t k = random_odd_element_value(m_prng, bits);
+            data.set_element(i, (grain_inverse_value<GP>(data.get_element(i), bits, i) * k) & mask);
+        }
+    }
+
+    // ========================================================================
+    // Byte / Word Operations
+    // ========================================================================
+    // Byte-oriented operations act on the whole bytes of the element and leave any
+    // bits above them untouched, so they stay bijections for widths such as 9, 12
+    // or 20. For multiples of 8 the behaviour is unchanged.
+    static uint64_t whole_byte_mask(size_t bits) { return element_mask((bits / 8) * 8); }
+
+    void apply_byte_swap(container_t& data) {
+        const size_t bits  = bit_mode_to_size(data.global_mode());
+        const size_t bytes = bits / 8;
+        if (bytes < 2) return;
+        const uint64_t whole = whole_byte_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i);
+            uint64_t swapped = 0;
+            for (size_t b = 0; b < bytes; ++b) {
+                uint8_t byte_val = static_cast<uint8_t>((val >> (b * 8)) & 0xFF);
+                swapped |= static_cast<uint64_t>(byte_val) << ((bytes - 1 - b) * 8);
+            }
+            data.set_element(i, swapped | (val & ~whole));
+        }
+    }
+
+    void apply_byte_reverse(container_t& data) {
+        const size_t bits  = bit_mode_to_size(data.global_mode());
+        const size_t bytes = bits / 8;
+        if (bytes < 1) return;
+        const uint64_t whole = whole_byte_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i);
+            uint64_t rev = 0;
+            for (size_t b = 0; b < bytes; ++b) {
+                uint8_t byte_val = static_cast<uint8_t>((val >> (b * 8)) & 0xFF);
+                uint8_t rev_byte = 0;
+                for (int bit = 0; bit < 8; ++bit) {
+                    if (byte_val & (1 << bit))
+                        rev_byte = static_cast<uint8_t>(rev_byte | (1 << (7 - bit)));
+                }
+                rev |= static_cast<uint64_t>(rev_byte) << (b * 8);
+            }
+            data.set_element(i, rev | (val & ~whole));
+        }
+    }
+
+    void apply_byte_rotate(container_t& data) {
+        const size_t bits  = bit_mode_to_size(data.global_mode());
+        const size_t bytes = bits / 8;
+        if (bytes < 2) return;
+        const uint64_t whole = whole_byte_mask(bits);
+        unsigned rot = static_cast<unsigned>(m_prng.generate_range_u64(1, bytes - 1));
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i);
+            uint64_t rotated = 0;
+            for (size_t b = 0; b < bytes; ++b) {
+                size_t src = (b + bytes - rot) % bytes;
+                uint8_t byte_val = static_cast<uint8_t>((val >> (src * 8)) & 0xFF);
+                rotated |= static_cast<uint64_t>(byte_val) << (b * 8);
+            }
+            data.set_element(i, rotated | (val & ~whole));
+        }
+    }
+
+    void unapply_byte_rotate(container_t& data) {
+        const size_t bits  = bit_mode_to_size(data.global_mode());
+        const size_t bytes = bits / 8;
+        if (bytes < 2) return;
+        const uint64_t whole = whole_byte_mask(bits);
+        unsigned rot = static_cast<unsigned>(m_prng.generate_range_u64(1, bytes - 1));
+        unsigned inv_rot = static_cast<unsigned>((bytes - rot) % bytes);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i);
+            uint64_t rotated = 0;
+            for (size_t b = 0; b < bytes; ++b) {
+                size_t src = (b + bytes - inv_rot) % bytes;
+                uint8_t byte_val = static_cast<uint8_t>((val >> (src * 8)) & 0xFF);
+                rotated |= static_cast<uint64_t>(byte_val) << (b * 8);
+            }
+            data.set_element(i, rotated | (val & ~whole));
+        }
+    }
+
+    void apply_word_swap(container_t& data) {
+        size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 32 || (bits & 1)) return;
+        size_t half = bits / 2;
+        uint64_t hmask = element_mask(half);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i);
+            uint64_t low  = val & hmask;
+            uint64_t high = (val >> half) & hmask;
+            data.set_element(i, (low << half) | high);
+        }
+    }
+
+    void apply_word_mix(container_t& data) {
+        size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 32 || (bits & 1)) return;
+        size_t half = bits / 2;
+        uint64_t hmask = element_mask(half);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i);
+            uint64_t low  = val & hmask;
+            uint64_t high = (val >> half) & hmask;
+            uint64_t mixed_low  = (low ^ high) & hmask;
+            uint64_t mixed_high = (high ^ ((mixed_low << 1) & hmask)) & hmask;
+            data.set_element(i, (mixed_high << half) | mixed_low);
+        }
+    }
+
+    void unapply_word_mix(container_t& data) {
+        size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits < 32 || (bits & 1)) return;
+        size_t half = bits / 2;
+        uint64_t hmask = element_mask(half);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i);
+            uint64_t mixed_low  = val & hmask;
+            uint64_t mixed_high = (val >> half) & hmask;
+            uint64_t high = (mixed_high ^ ((mixed_low << 1) & hmask)) & hmask;
+            uint64_t low  = (mixed_low ^ high) & hmask;
+            data.set_element(i, (high << half) | low);
+        }
+    }
+
+    // ========================================================================
+    // Transform Operations
+    // ========================================================================
+    // Intermediate values are masked to the element width: a 64-bit mix truncated
+    // on write would destroy bits that the inverse needs to recover.
+    void apply_transform_xorshift(container_t& data) {
+        size_t bits = bit_mode_to_size(data.global_mode());
+        uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i) & mask;
+            val = (val ^ (val << 13)) & mask;
+            val = (val ^ (val >> 7)) & mask;
+            val = (val ^ (val << 17)) & mask;
+            data.set_element(i, val);
+        }
+    }
+
+    void unapply_transform_xorshift(container_t& data) {
+        size_t bits = bit_mode_to_size(data.global_mode());
+        uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i) & mask;
+            val = undo_xorshift_left_width(val, 17, bits);
+            val = undo_xorshift_right_width(val, 7, bits);
+            val = undo_xorshift_left_width(val, 13, bits);
+            data.set_element(i, val);
+        }
+    }
+
+    void apply_transform_chacha(container_t& data) {
+        size_t bits = bit_mode_to_size(data.global_mode());
+        for (size_t i = 0; i + 3 < data.element_count(); i += 4) {
+            uint64_t a = data.get_element(i);
+            uint64_t b = data.get_element(i + 1);
+            uint64_t c = data.get_element(i + 2);
+            uint64_t d = data.get_element(i + 3);
+            uint64_t m = element_mask(bits);
+            a = (a + b) & m; d = (d ^ a) & m; d = rotl_within(d, 32, bits);
+            c = (c + d) & m; b = (b ^ c) & m; b = rotl_within(b, 24, bits);
+            a = (a + b) & m; d = (d ^ a) & m; d = rotl_within(d, 16, bits);
+            c = (c + d) & m; b = (b ^ c) & m; b = rotl_within(b, 12, bits);
+            data.set_element(i, a);
+            data.set_element(i + 1, b);
+            data.set_element(i + 2, c);
+            data.set_element(i + 3, d);
+        }
+    }
+
+    void unapply_transform_chacha(container_t& data) {
+        size_t bits = bit_mode_to_size(data.global_mode());
+        for (size_t i = 0; i + 3 < data.element_count(); i += 4) {
+            uint64_t a = data.get_element(i);
+            uint64_t b = data.get_element(i + 1);
+            uint64_t c = data.get_element(i + 2);
+            uint64_t d = data.get_element(i + 3);
+            uint64_t m = element_mask(bits);
+            // Unwind the quarter round in exact reverse, keeping every value the
+            // next step still needs in its own temporary.
+            uint64_t b3 = rotr_within(b, 12, bits);
+            uint64_t b2 = (b3 ^ c) & m;
+            uint64_t c1 = (c - d) & m;
+            uint64_t d3 = rotr_within(d, 16, bits);
+            uint64_t d2 = (d3 ^ a) & m;
+            uint64_t a1 = (a - b2) & m;
+            uint64_t b1 = rotr_within(b2, 24, bits);
+            uint64_t b0 = (b1 ^ c1) & m;
+            uint64_t c0 = (c1 - d2) & m;
+            uint64_t d1 = rotr_within(d2, 32, bits);
+            uint64_t d0 = (d1 ^ a1) & m;
+            uint64_t a0 = (a1 - b0) & m;   // forward added b0, not b1
+            data.set_element(i, a0);
+            data.set_element(i + 1, b0);
+            data.set_element(i + 2, c0);
+            data.set_element(i + 3, d0);
+        }
+    }
+
+    void apply_transform_sbox(container_t& data) {
+        const size_t bits  = bit_mode_to_size(data.global_mode());
+        const size_t bytes = bits / 8;
+        if (bytes == 0) return;
+        const uint64_t whole = whole_byte_mask(bits);
+        const auto& sbox = aes_sbox();
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i);
+            uint64_t out = 0;
+            for (size_t b = 0; b < bytes; ++b) {
+                uint8_t byte_val = static_cast<uint8_t>((val >> (b * 8)) & 0xFF);
+                out |= static_cast<uint64_t>(sbox[byte_val]) << (b * 8);
+            }
+            data.set_element(i, out | (val & ~whole));
+        }
+    }
+
+    void unapply_transform_sbox(container_t& data) {
+        const size_t bits  = bit_mode_to_size(data.global_mode());
+        const size_t bytes = bits / 8;
+        if (bytes == 0) return;
+        const uint64_t whole = whole_byte_mask(bits);
+        const auto& inv = aes_inv_sbox();
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            uint64_t val = data.get_element(i);
+            uint64_t out = 0;
+            for (size_t b = 0; b < bytes; ++b) {
+                uint8_t byte_val = static_cast<uint8_t>((val >> (b * 8)) & 0xFF);
+                out |= static_cast<uint64_t>(inv[byte_val]) << (b * 8);
+            }
+            data.set_element(i, out | (val & ~whole));
+        }
+    }
+```
+
+**End of h13.**
+
+---
+
+# h14 — Mode stack, chunk, advanced, mixer packs, parallel, noise
+
+```cpp
+    // ============================================================================
+    // Mode Stack Operations
+    // ============================================================================
+    // Draws from ModeList (default: 1,2,3,4,8,16,32,64 - the historical list).
+    static BitMode random_mode(uint64_t index) {
+        return ModeList::at(index);
+    }
+
+    void apply_mode_xor(container_t& data, BitMode mode) {
+        const size_t bits = std::min<size_t>(64, bit_mode_to_size(data.global_mode()));
+        const size_t lane_bits = std::min(bits, bit_mode_to_size(mode));
+        if (lane_bits == 0) return;
+        for (size_t element = 0; element < data.element_count(); ++element) {
+            uint64_t value = data.get_element(element);
+            for (size_t offset = 0; offset < bits; offset += lane_bits) {
+                const size_t width = std::min(lane_bits, bits - offset);
+                value ^= (m_prng.generate_u64() & element_mask(width)) << offset;
+            }
+            data.set_element(element, value);
+        }
+    }
+
+    void apply_push_mode(container_t& data) {
+        const BitMode mode = random_mode(m_prng.generate_range_u64(0, ModeList::count - 1));
+        m_mode_stack.push_back(mode);
+        apply_mode_xor(data, mode);
+    }
+
+    void unapply_push_mode(container_t& data) {
+        const BitMode mode = random_mode(m_prng.generate_range_u64(0, ModeList::count - 1));
+        apply_mode_xor(data, mode);
+        if (m_mode_stack.size() > 1) m_mode_stack.pop_back();
+    }
+
+    void apply_pop_mode(container_t& data) {
+        const BitMode mode = random_mode(m_prng.generate_u64());
+        apply_mode_xor(data, mode);
+        if (m_mode_stack.size() > 1) m_mode_stack.pop_back();
+    }
+
+    void unapply_pop_mode(container_t& data) {
+        const BitMode mode = random_mode(m_prng.generate_u64());
+        apply_mode_xor(data, mode);
+        m_mode_stack.push_back(mode);
+    }
+
+    void apply_switch_mode(container_t& data) {
+        if (m_mode_stack.size() >= 2) {
+            size_t i = m_prng.generate_range_u64(0, m_mode_stack.size() - 1);
+            std::swap(m_mode_stack.back(), m_mode_stack[i]);
+        }
+        apply_mode_xor(data, random_mode(m_prng.generate_u64()));
+    }
+
+    void apply_mode_cycle(container_t& data) {
+        size_t s = 0;
+        if (!m_mode_stack.empty()) {
+            s = m_prng.generate_range_u64(0, m_mode_stack.size() - 1);
+            std::rotate(m_mode_stack.begin(), m_mode_stack.begin() + s, m_mode_stack.end());
+        }
+        apply_mode_xor(data, random_mode(s));
+    }
+
+    void unapply_mode_cycle(container_t& data) {
+        size_t s = 0;
+        if (!m_mode_stack.empty()) {
+            s = m_prng.generate_range_u64(0, m_mode_stack.size() - 1);
+            size_t back = (m_mode_stack.size() - s) % m_mode_stack.size();
+            std::rotate(m_mode_stack.begin(), m_mode_stack.begin() + back, m_mode_stack.end());
+        }
+        apply_mode_xor(data, random_mode(s));
+    }
+
+    // Derived from the keystream rather than from the data, so it stays reproducible.
+    void apply_mode_feedback(container_t& data) {
+        const BitMode mode = random_mode(m_prng.generate_u64());
+        if (!m_mode_stack.empty()) m_mode_stack.back() = mode;
+        apply_mode_xor(data, mode);
+    }
+
+    // ============================================================================
+    // Chunk Operations
+    // ============================================================================
+    // Only whole chunks participate. A short trailing chunk used to be copied in
+    // full and silently truncated, which lost data whenever it was permuted away
+    // from its own slot.
+    void apply_chunk_permute(container_t& data) {
+        size_t n = data.element_count();
+        const size_t chunk_size = 64;
+        size_t full_chunks = n / chunk_size;
+        if (full_chunks < 2) return;
+        auto perm = m_prng.generate_permutation(full_chunks);
+        std::vector<uint64_t> values(n);
+        for (size_t i = 0; i < n; ++i) values[i] = data.get_element(i);
+        for (size_t i = 0; i < full_chunks; ++i) {
+            size_t src_start = perm[i] * chunk_size;
+            size_t dst_start = i * chunk_size;
+            for (size_t j = 0; j < chunk_size; ++j)
+                data.set_element(dst_start + j, values[src_start + j]);
+        }
+    }
+
+    void unapply_chunk_permute(container_t& data) {
+        size_t n = data.element_count();
+        const size_t chunk_size = 64;
+        size_t full_chunks = n / chunk_size;
+        if (full_chunks < 2) return;
+        auto perm = m_prng.generate_permutation(full_chunks);
+        std::vector<uint64_t> values(n);
+        for (size_t i = 0; i < n; ++i) values[i] = data.get_element(i);
+        for (size_t i = 0; i < full_chunks; ++i) {
+            size_t src_start = perm[i] * chunk_size;
+            size_t dst_start = i * chunk_size;
+            for (size_t j = 0; j < chunk_size; ++j)
+                data.set_element(src_start + j, values[dst_start + j]);
+        }
+    }
+
+    void apply_chunk_cascade(container_t& data) {
+        size_t n = data.element_count();
+        const size_t chunk_size = 32;
+        for (size_t i = 0; i + chunk_size < n; i += chunk_size) {
+            for (size_t j = 0; j < chunk_size && i + chunk_size + j < n; ++j) {
+                data.set_element(i + j,
+                    data.get_element(i + j) ^ data.get_element(i + chunk_size + j));
+            }
+        }
+    }
+
+    void unapply_chunk_cascade(container_t& data) {
+        size_t n = data.element_count();
+        const size_t chunk_size = 32;
+        size_t last = 0;
+        while (last + chunk_size < n) last += chunk_size;
+        if (last == 0) return;
+        for (size_t i = last; i > 0; i -= chunk_size) {
+            for (size_t j = 0; j < chunk_size && i + chunk_size + j < n; ++j) {
+                data.set_element(i + j,
+                    data.get_element(i + j) ^ data.get_element(i + chunk_size + j));
+            }
+        }
+        for (size_t j = 0; j < chunk_size && 0 + chunk_size + j < n; ++j) {
+            data.set_element(j, data.get_element(j) ^ data.get_element(chunk_size + j));
+        }
+    }
+
+    // ============================================================================
+    // Advanced Operations
+    // ============================================================================
+    void apply_cascade(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        for (size_t i = 0; i + 1 < n; ++i)
+            data.set_element(i + 1, data.get_element(i + 1) ^ data.get_element(i));
+    }
+
+    void unapply_cascade(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        for (size_t i = n; i-- > 1;)
+            data.set_element(i, data.get_element(i) ^ data.get_element(i - 1));
+    }
+
+    void apply_spiral(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        for (size_t i = 0; i < n; ++i) {
+            const size_t bits = bit_mode_to_size(data.global_mode());
+            const size_t stride = std::min<size_t>(7, n - 1);
+            size_t src = (i + n - stride) % n;
+            if (src == i) continue;
+            data.set_element(i, data.get_element(i) ^
+                rotl_within(data.get_element(src), 3, bits));
+        }
+    }
+
+    void unapply_spiral(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        for (size_t i = n; i-- > 0;) {
+            const size_t bits = bit_mode_to_size(data.global_mode());
+            const size_t stride = std::min<size_t>(7, n - 1);
+            size_t src = (i + n - stride) % n;
+            if (src == i) continue;
+            data.set_element(i, data.get_element(i) ^
+                rotl_within(data.get_element(src), 3, bits));
+        }
+    }
+
+    void apply_interleave(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 3) return;
+        std::vector<uint64_t> values(n);
+        size_t half = n / 2;
+        for (size_t i = 0; i < n; ++i) values[i] = data.get_element(i);
+        for (size_t i = 0; i < half; ++i) {
+            data.set_element(i * 2, values[i]);
+            data.set_element(i * 2 + 1, values[half + i]);
+        }
+        if (n & 1U) data.set_element(n - 1, values[n - 1]);
+    }
+
+    void unapply_interleave(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 3) return;
+        std::vector<uint64_t> values(n);
+        size_t half = n / 2;
+        for (size_t i = 0; i < n; ++i) values[i] = data.get_element(i);
+        for (size_t i = 0; i < half; ++i) {
+            data.set_element(i, values[i * 2]);
+            data.set_element(half + i, values[i * 2 + 1]);
+        }
+        if (n & 1U) data.set_element(n - 1, values[n - 1]);
+    }
+
+    // Pairs are always applied to the higher index, so the lower value a step reads
+    // is untouched until its own step runs; undoing in reverse order restores it.
+    void entangle_pairs(size_t n, std::vector<std::pair<uint64_t, uint64_t>>& pairs) {
+        pairs.resize(n);
+        for (size_t k = 0; k < n; ++k) {
+            uint64_t a = m_prng.generate_range_u64(0, n - 1);
+            uint64_t b = m_prng.generate_range_u64(0, n - 1);
+            if (a > b) std::swap(a, b);
+            pairs[k] = {a, b};
+        }
+    }
+
+    void apply_entangle(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        std::vector<std::pair<uint64_t, uint64_t>> pairs;
+        entangle_pairs(n, pairs);
+        for (auto& [a, b] : pairs)
+            if (a != b) data.set_element(b, data.get_element(b) ^ data.get_element(a));
+    }
+
+    void unapply_entangle(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        std::vector<std::pair<uint64_t, uint64_t>> pairs;
+        entangle_pairs(n, pairs);
+        for (size_t k = n; k-- > 0;) {
+            auto [a, b] = pairs[k];
+            if (a != b) data.set_element(b, data.get_element(b) ^ data.get_element(a));
+        }
+    }
+
+    // Sequential state feedback; the same keystream is rebuilt on both sides.
+    template<typename MixerTuple>
+    void apply_avalanche(container_t& data, bool inverse) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        uint64_t s0 = m_prng.generate_u64();
+        uint64_t s1 = m_prng.generate_u64();
+        uint64_t s2 = m_prng.generate_u64();
+        uint64_t s3 = m_prng.generate_u64();
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            const uint64_t index = static_cast<uint64_t>(i);
+            s0 = mix64(s0 + index + 0x9E3779B97F4A7C15ULL);
+            s1 = mix64(s1 ^ s0 ^ (index * 0xD6E8FEB86659FD93ULL));
+            s2 = mix64(s2 + s1 + (index << 1));
+            s3 = mix64(s3 ^ s2 ^ (index * 0xA0761D6478BD642FULL));
+            uint64_t stream = s0
+                ^ rotl_within(s1, static_cast<unsigned>(i % bits), bits)
+                ^ rotl_within(s2, static_cast<unsigned>((i * 7 + 3) % bits), bits)
+                ^ rotl_within(s3, static_cast<unsigned>((i * 13 + 1) % bits), bits);
+            stream ^= mix64(s0 + s2 + s3);
+            uint64_t value = data.get_element(i) & mask;
+            // Forward: avalanche XOR then mixer. Reverse: inverse mixer then XOR.
+            if (inverse) apply_mixer_chain<MixerTuple>(value, bits, true);
+            value = (value ^ stream) & mask;
+            if (!inverse) apply_mixer_chain<MixerTuple>(value, bits, false);
+            data.set_element(i, value & mask);
+        }
+    }
+
+    void collect_fractal_swaps(std::vector<std::pair<uint64_t, uint64_t>>& out,
+                               size_t start, size_t len) {
+        if (len < 8) return;
+        size_t mid = len / 2;
+        if (mid < 1) return;
+        auto perm = m_prng.generate_permutation(mid);
+        for (size_t i = 0; i < mid; ++i) {
+            size_t a = start + i;
+            size_t b = start + mid + perm[i];
+            if (b < start + len) out.emplace_back(a, b);
+        }
+        collect_fractal_swaps(out, start, mid);
+        collect_fractal_swaps(out, start + mid, len - mid);
+    }
+
+    void apply_fractal_permute(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 8) return;
+        std::vector<std::pair<uint64_t, uint64_t>> swaps;
+        collect_fractal_swaps(swaps, 0, n);
+        for (auto& [a, b] : swaps) {
+            if (a == b) continue;
+            uint64_t va = data.get_element(a);
+            uint64_t vb = data.get_element(b);
+            data.set_element(a, vb);
+            data.set_element(b, va);
+        }
+    }
+
+    void unapply_fractal_permute(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 8) return;
+        std::vector<std::pair<uint64_t, uint64_t>> swaps;
+        collect_fractal_swaps(swaps, 0, n);
+        for (size_t k = swaps.size(); k-- > 0;) {
+            auto [a, b] = swaps[k];
+            if (a == b) continue;
+            uint64_t va = data.get_element(a);
+            uint64_t vb = data.get_element(b);
+            data.set_element(a, vb);
+            data.set_element(b, va);
+        }
+    }
+
+    template<typename MixerTuple>
+    void apply_chaos_inject(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
+        if (n == 0) return;
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("ChaosInject requires scalar widths");
+        const uint64_t mask = element_mask(bits);
+        struct ChaosStep { uint8_t kind; uint64_t key; unsigned shift; unsigned rotate; };
+        for (size_t i = 0; i < n; ++i) {
+            std::array<ChaosStep, 3> steps{};
+            for (auto& step : steps) {
+                step.kind = static_cast<uint8_t>(m_prng.generate_range_u64(0, 5));
+                step.key  = m_prng.generate_u64() & mask;
+                step.shift = bits <= 1 ? 1U
+                    : static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                step.rotate = bits <= 1 ? 0U
+                    : static_cast<unsigned>(m_prng.generate_range_u64(0, bits - 1));
+            }
+            uint64_t value = data.get_element(i) & mask;
+            if (inverse) apply_mixer_chain<MixerTuple>(value, bits, true);
+            auto apply_step = [&](const ChaosStep& step, bool undo) {
+                switch (step.kind) {
+                case 0: value ^= step.key; break;   // sparse/random XOR injection
+                case 1: value = (undo ? value - step.key : value + step.key) & mask; break;
+                case 2: value = undo ? rotr_within(value, step.rotate, bits)
+                                     : rotl_within(value, step.rotate, bits); break;
+                case 3: {
+                    uint64_t odd = (step.key | 1ULL) & mask;
+                    if (bits == 1) odd = 1;
+                    if (undo) odd = mod_inverse_odd(odd) & mask;
+                    value = (value * odd) & mask;
+                    break;
+                }
+                case 4: value = undo ? undo_xorshift_left_width(value, step.shift, bits)
+                                     : (value ^ ((value << step.shift) & mask)) & mask; break;
+                case 5: {
+                    if (bits <= 1) { value ^= step.key; break; }
+                    const size_t low_bits  = bits / 2;
+                    const size_t high_bits = bits - low_bits;
+                    const uint64_t low_mask = element_mask(low_bits);
+                    uint64_t low  = value & low_mask;
+                    uint64_t high = value >> low_bits;
+                    low = (uint64_t{0} - low) & low_mask;   // partial modular negation
+                    high ^= (step.key >> low_bits) & element_mask(high_bits);
+                    value = ((high << low_bits) | low) & mask;
+                    break;
+                }
+                }
+            };
+            if (!inverse) {
+                for (const auto& step : steps) apply_step(step, false);
+                apply_mixer_chain<MixerTuple>(value, bits, false);
+            } else {
+                for (size_t k = steps.size(); k-- > 0;) apply_step(steps[k], true);
+            }
+            data.set_element(i, value & mask);
+        }
+    }
+
+    template<typename MixerTuple>
+    void apply_buffer_mixer(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
+        const size_t block = 256;
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t off = 0; off + block < n; off += block * 2) {
+            for (size_t i = off; i < std::min(off + block, n); ++i) {
+                const size_t j = off + block + (i - off);
+                if (j >= n) continue;
+                const uint64_t k = m_prng.generate_u64();
+                uint64_t a = data.get_element(i) & mask;
+                const uint64_t b = data.get_element(j) & mask;
+                if (inverse) apply_mixer_chain<MixerTuple>(a, bits, true);
+                const uint64_t feedback =
+                    rotl_within(b, static_cast<unsigned>((i - off) % bits), bits);
+                a = inverse ? ((a - k) ^ feedback) & mask
+                            : ((a ^ feedback) + k) & mask;
+                if (!inverse) apply_mixer_chain<MixerTuple>(a, bits, false);
+                data.set_element(i, a);
+            }
+        }
+    }
+
+    // Feistel pair plus a PRNG-selected mixer schedule. Mixer types must satisfy
+    // the static apply/inverse contract documented above.
+    template<typename MixerTuple>
+    void apply_dual_block_weave(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        const size_t block = 128;
+        for (size_t off = 0; off + block * 2 <= n; off += block * 2) {
+            for (size_t i = 0; i < block; ++i) {
+                const uint64_t k = m_prng.generate_u64();
+                uint64_t a = data.get_element(off + i) & mask;
+                uint64_t b = data.get_element(off + block + i) & mask;
+                if (!inverse) {
+                    uint64_t a2 = a ^ ((b + k) & mask);
+                    uint64_t b2 = b ^ ((a2 + k) & mask);
+                    apply_mixer_chain<MixerTuple>(a2, bits, false);
+                    apply_mixer_chain<MixerTuple>(b2, bits, false);
+                    data.set_element(off + i, a2);
+                    data.set_element(off + block + i, b2);
+                } else {
+                    apply_mixer_chain<MixerTuple>(a, bits, true);
+                    apply_mixer_chain<MixerTuple>(b, bits, true);
+                    const uint64_t b0 = b ^ ((a + k) & mask);
+                    const uint64_t a0 = a ^ ((b0 + k) & mask);
+                    data.set_element(off + i, a0);
+                    data.set_element(off + block + i, b0);
+                }
+            }
+        }
+    }
+
+    template<typename MixerTuple>
+    void apply_instruction_cascade(container_t& data, bool inverse) {
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits == 0 || bits > 64)
+            throw std::invalid_argument("InstructionCascade requires scalar widths");
+        const uint64_t mask = element_mask(bits);
+        struct Step { uint8_t op; uint64_t key; unsigned shift; unsigned rotate; };
+        for (size_t i = 0; i < data.element_count(); ++i) {
+            std::array<Step, 3> program{};
+            for (auto& step : program) {
+                step.op  = static_cast<uint8_t>(m_prng.generate_range_u64(0, 11));
+                step.key = m_prng.generate_u64() & mask;
+                step.shift = bits <= 1 ? 1U
+                    : static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
+                step.rotate = bits <= 1 ? 0U
+                    : static_cast<unsigned>(m_prng.generate_range_u64(0, bits - 1));
+            }
+            uint64_t value = data.get_element(i) & mask;
+            if (inverse) apply_mixer_chain<MixerTuple>(value, bits, true);
+            auto execute = [&](const Step& step, bool undo) {
+                switch (step.op) {
+                case 0: value ^= step.key; break;
+                case 1: value = (undo ? value - step.key : value + step.key) & mask; break;
+                case 2: value = undo ? rotr_within(value, step.rotate, bits)
+                                     : rotl_within(value, step.rotate, bits); break;
+                case 3: value = (uint64_t{0} - value) & mask; break;
+                case 4: {   // negate low field, inject noise into high field
+                    if (bits == 1) { value ^= step.key; break; }
+                    const size_t lo_bits = bits / 2, hi_bits = bits - lo_bits;
+                    const uint64_t lo_mask = element_mask(lo_bits);
+                    uint64_t lo = (uint64_t{0} - (value & lo_mask)) & lo_mask;
+                    uint64_t hi = (value >> lo_bits) ^
+                                  ((step.key >> lo_bits) & element_mask(hi_bits));
+                    value = ((hi << lo_bits) | lo) & mask;
+                    break;
+                }
+                case 5: value = undo ? undo_xorshift_left_width(value, step.shift, bits)
+                                     : (value ^ ((value << step.shift) & mask)) & mask; break;
+                case 6: value = undo ? undo_xorshift_right_width(value, step.shift, bits)
+                                     : (value ^ (value >> step.shift)) & mask; break;
+                case 7: {
+                    uint64_t odd = (step.key | 1ULL) & mask;
+                    if (bits == 1) odd = 1;
+                    if (undo) odd = mod_inverse_odd(odd) & mask;
+                    value = (value * odd) & mask;
+                    break;
+                }
+                case 8: {   // three-op compound: negate low, rotate high, XOR mask
+                    if (bits == 1) { value ^= step.key; break; }
+                    if (undo) value ^= step.key;
+                    const size_t lo_bits = bits / 2, hi_bits = bits - lo_bits;
+                    const uint64_t lo_mask = element_mask(lo_bits);
+                    uint64_t lo = (uint64_t{0} - (value & lo_mask)) & lo_mask;
+                    uint64_t hi = value >> lo_bits;
+                    hi = undo ? rotr_within(hi, step.rotate, hi_bits)
+                              : rotl_within(hi, step.rotate, hi_bits);
+                    value = ((hi << lo_bits) | lo) & mask;
+                    if (!undo) value ^= step.key;
+                    break;
+                }
+                case 9: {   // partial negate + high-field noise + whole-word rotation
+                    if (bits == 1) { value ^= step.key; break; }
+                    if (undo) value = rotr_within(value, step.rotate, bits);
+                    const size_t lo_bits = bits / 2, hi_bits = bits - lo_bits;
+                    const uint64_t lo_mask = element_mask(lo_bits);
+                    uint64_t lo = (uint64_t{0} - (value & lo_mask)) & lo_mask;
+                    uint64_t hi = (value >> lo_bits) ^
+                                  ((step.key >> lo_bits) & element_mask(hi_bits));
+                    value = ((hi << lo_bits) | lo) & mask;
+                    if (!undo) value = rotl_within(value, step.rotate, bits);
+                    break;
+                }
+                case 10: {  // reverse low field + high-field xorshift + whole-word XOR
+                    if (bits == 1) { value ^= step.key; break; }
+                    const size_t lo_bits = bits / 2, hi_bits = bits - lo_bits;
+                    const uint64_t lo_mask = element_mask(lo_bits);
+                    if (undo) value ^= step.key;
+                    uint64_t lo = value & lo_mask;
+                    uint64_t hi = value >> lo_bits;
+                    if (hi_bits > 1) {
+                        unsigned sh = step.shift % static_cast<unsigned>(hi_bits);
+                        if (sh == 0) sh = 1;
+                        hi = undo ? undo_xorshift_right_width(hi, sh, hi_bits)
+                                  : (hi ^ (hi >> sh)) & element_mask(hi_bits);
+                    }
+                    lo = reverse_bits_width(lo, lo_bits);
+                    value = ((hi << lo_bits) | lo) & mask;
+                    if (!undo) value ^= step.key;
+                    break;
+                }
+                case 11: {  // full-word rotate + xorshift + XOR
+                    if (!undo) {
+                        value = rotl_within(value, step.rotate, bits);
+                        value = (value ^ ((value << step.shift) & mask)) & mask;
+                        value ^= step.key;
+                    } else {
+                        value ^= step.key;
+                        value = undo_xorshift_left_width(value, step.shift, bits);
+                        value = rotr_within(value, step.rotate, bits);
+                    }
+                    break;
+                }
+                }
+            };
+            if (!inverse) {
+                for (const auto& step : program) execute(step, false);
+                apply_mixer_chain<MixerTuple>(value, bits, false);
+            } else {
+                for (size_t k = program.size(); k-- > 0;) execute(program[k], true);
+            }
+            data.set_element(i, value & mask);
+        }
+    }
+
+    template<typename MixerTuple>
+    void apply_state_machine_mix(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        uint64_t state = m_prng.generate_u64();
+        for (size_t i = 0; i < n; ++i) {
+            state = state * 6364136223846793005ULL + 1;
+            uint64_t value = data.get_element(i) & mask;
+            if (inverse) apply_mixer_chain<MixerTuple>(value, bits, true);
+            switch (state & 3) {
+            case 0: value ^= state & mask; break;
+            case 1: value = (inverse ? value - ((state << (i % 17)) & mask)
+                                     : value + ((state << (i % 17)) & mask)) & mask; break;
+            case 2: value = inverse
+                ? undo_xorshift_right_width(value, static_cast<unsigned>((i % 11) + 1), bits)
+                : (value ^ (value >> ((i % 11) + 1))) & mask; break;
+            default: value = inverse ? rotr_within(value, 9, bits)
+                                     : rotl_within(value, 9, bits); break;
+            }
+            if (!inverse) apply_mixer_chain<MixerTuple>(value, bits, false);
+            data.set_element(i, value & mask);
+        }
+    }
+
+    template<typename MixerTuple>
+    void apply_loop_fusion(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        for (size_t i = 0; i + 1 < n; i += 2) {
+            const uint64_t k = m_prng.generate_u64();
+            uint64_t a = data.get_element(i) & mask;
+            uint64_t b = data.get_element(i + 1) & mask;
+            if (!inverse) {
+                uint64_t a2 = a ^ ((b + k) & mask);
+                uint64_t b2 = b ^ ((a2 + k) & mask);
+                apply_mixer_chain<MixerTuple>(a2, bits, false);
+                apply_mixer_chain<MixerTuple>(b2, bits, false);
+                data.set_element(i, a2);
+                data.set_element(i + 1, b2);
+            } else {
+                apply_mixer_chain<MixerTuple>(a, bits, true);
+                apply_mixer_chain<MixerTuple>(b, bits, true);
+                uint64_t b0 = b ^ ((a + k) & mask);
+                uint64_t a0 = a ^ ((b0 + k) & mask);
+                data.set_element(i, a0);
+                data.set_element(i + 1, b0);
+            }
+        }
+    }
+
+    template<typename MixerTuple>
+    void apply_block_resonance(container_t& data, bool inverse) {
+        const size_t n = data.element_count();
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        const uint64_t mask = element_mask(bits);
+        const size_t block = 64;
+        for (size_t off = 0; off < n; off += block) {
+            const uint64_t resonance = m_prng.generate_u64() & mask;
+            const size_t end = std::min(off + block, n);
+            for (size_t i = off; i < end; ++i) {
+                uint64_t value = data.get_element(i) & mask;
+                if (inverse) apply_mixer_chain<MixerTuple>(value, bits, true);
+                const unsigned rotation = static_cast<unsigned>((i - off) % bits);
+                value ^= rotl_within(resonance, rotation, bits);
+                if (!inverse) apply_mixer_chain<MixerTuple>(value, bits, false);
+                data.set_element(i, value & mask);
+            }
+        }
+    }
+
+    // ============================================================================
+    // Parallel Operations (deterministic, block-partitioned)
+    // ============================================================================
+    void apply_parallel_scatter(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        const size_t block = 512;
+        for (size_t b = 0; b < n; b += block) {
+            size_t len = std::min(block, n - b);
+            if (len < 2) continue;
+            auto perm = m_prng.generate_permutation(len);
+            std::vector<uint64_t> vals(len);
+            for (size_t i = 0; i < len; ++i) vals[perm[i]] = data.get_element(b + i);
+            for (size_t i = 0; i < len; ++i) data.set_element(b + i, vals[i]);
+        }
+    }
+
+    void unapply_parallel_scatter(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        const size_t block = 512;
+        for (size_t b = 0; b < n; b += block) {
+            size_t len = std::min(block, n - b);
+            if (len < 2) continue;
+            auto perm = m_prng.generate_permutation(len);
+            std::vector<uint64_t> vals(len);
+            for (size_t i = 0; i < len; ++i) vals[i] = data.get_element(b + perm[i]);
+            for (size_t i = 0; i < len; ++i) data.set_element(b + i, vals[i]);
+        }
+    }
+
+    void apply_parallel_shuffle(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        perm_apply(data, fisher_yates(n));
+    }
+
+    void unapply_parallel_shuffle(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        perm_unapply(data, fisher_yates(n));
+    }
+
+    void apply_parallel_diffuse(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        size_t threads = std::max<size_t>(1, m_settings.parallel_threads);
+        size_t block = (n + threads - 1) / threads;
+        for (size_t b = 0; b < n; b += block) {
+            size_t end = std::min(b + block, n);
+            for (size_t i = end; i-- > b + 1;) {
+                unsigned k = static_cast<unsigned>((i % 17) + 1);
+                data.set_element(i, data.get_element(i) ^
+                    rotl_within(data.get_element(i - 1), k, bits));
+            }
+        }
+    }
+
+    void unapply_parallel_diffuse(container_t& data) {
+        size_t n = data.element_count();
+        if (n < 2) return;
+        const size_t bits = bit_mode_to_size(data.global_mode());
+        size_t threads = std::max<size_t>(1, m_settings.parallel_threads);
+        size_t block = (n + threads - 1) / threads;
+        for (size_t b = 0; b < n; b += block) {
+            size_t end = std::min(b + block, n);
+            for (size_t i = b + 1; i < end; ++i) {
+                unsigned k = static_cast<unsigned>((i % 17) + 1);
+                data.set_element(i, data.get_element(i) ^
+                    rotl_within(data.get_element(i - 1), k, bits));
+            }
+        }
+    }
+
+    // ============================================================================
+    // Noise Operations (bit flips driven purely by the keystream -> self-inverse)
+    // ============================================================================
+    void flip_bit(container_t& data, size_t elem, size_t bit) {
+        data.set_element(elem, data.get_element(elem) ^ (1ULL << bit));
+    }
+
+    void apply_noise_white(container_t& data) {
+        size_t n = data.element_count();
+        if (n == 0) return;
+        size_t bits_per_elem = bit_mode_to_size(data.global_mode());
+        size_t total_bits = n * bits_per_elem;
+        size_t noise_bits =
+            static_cast<size_t>(static_cast<double>(total_bits) * m_settings.noise_level);
+        for (size_t i = 0; i < noise_bits; ++i) {
+            size_t elem = m_prng.generate_range_u64(0, n - 1);
+            size_t bit  = m_prng.generate_range_u64(0, bits_per_elem - 1);
+            flip_bit(data, elem, bit);
+        }
+    }
+
+    void apply_noise_pink(container_t& data) {
+        size_t n = data.element_count();
+        if (n == 0) return;
+        size_t bits_per_elem = bit_mode_to_size(data.global_mode());
+        std::vector<double> state(6, 0.0);
+        for (size_t i = 0; i < n * bits_per_elem; ++i) {
+            double white = m_prng.generate_double() * 2.0 - 1.0;
+            state[0] = 0.99886 * state[0] + white * 0.0555179;
+            state[1] = 0.99332 * state[1] + white * 0.0750759;
+            state[2] = 0.96900 * state[2] + white * 0.1538520;
+            state[3] = 0.86650 * state[3] + white * 0.3104856;
+            state[4] = 0.55000 * state[4] + white * 0.5329522;
+            state[5] = -0.7616 * state[5] - white * 0.0168980;
+            double pink = (state[0] + state[1] + state[2] + state[3] + state[4] +
+                           state[5] + white * 0.5362) * 0.11;
+            if (pink > 0.0) {
+                size_t elem = i / bits_per_elem;
+                if (elem < n) flip_bit(data, elem, i % bits_per_elem);
+            }
+        }
+    }
+
+    void apply_noise_brown(container_t& data) {
+        size_t n = data.element_count();
+        if (n == 0) return;
+        size_t bits_per_elem = bit_mode_to_size(data.global_mode());
+        double brown = 0.0;
+        for (size_t i = 0; i < n * bits_per_elem; ++i) {
+            double white = m_prng.generate_double() * 2.0 - 1.0;
+            brown = (brown + white) * 0.5;
+            if (brown > 0.0) {
+                size_t elem = i / bits_per_elem;
+                if (elem < n) flip_bit(data, elem, i % bits_per_elem);
+            }
+        }
+    }
+
+    void apply_noise_gaussian(container_t& data) {
+        size_t n = data.element_count();
+        if (n == 0) return;
+        size_t bits_per_elem = bit_mode_to_size(data.global_mode());
+        size_t noise_bits = static_cast<size_t>(
+            static_cast<double>(n * bits_per_elem) * m_settings.noise_level);
+        for (size_t i = 0; i < noise_bits; ++i) {
+            double g = m_prng.generate_gaussian(0.0, 1.0);
+            if (std::abs(g) > 1.0) {
+                size_t elem = m_prng.generate_range_u64(0, n - 1);
+                size_t bit  = m_prng.generate_range_u64(0, bits_per_elem - 1);
+                flip_bit(data, elem, bit);
+            }
+        }
+    }
+
+    void apply_noise_impulse(container_t& data) {
+        size_t n = data.element_count();
+        if (n == 0) return;
+        size_t bits_per_elem = bit_mode_to_size(data.global_mode());
+        for (size_t i = 0; i < n * bits_per_elem; ++i) {
+            if (m_prng.generate_double() < 0.01) {
+                size_t elem = i / bits_per_elem;
+                if (elem < n) flip_bit(data, elem, i % bits_per_elem);
+            }
+        }
+    }
+
+    void apply_noise_quantum(container_t& data) {
+        size_t n = data.element_count();
+        if (n == 0) return;
+        size_t bits_per_elem = bit_mode_to_size(data.global_mode());
+        for (size_t i = 0; i < n * bits_per_elem; ++i) {
+            if (m_prng.generate_double() < 0.25) {
+                size_t elem = i / bits_per_elem;
+                if (elem < n) flip_bit(data, elem, i % bits_per_elem);
+            }
+        }
+    }
+
+    // Level comes from the keystream, not from data entropy, so it reproduces.
+    void apply_noise_adaptive(container_t& data) {
+        size_t n = data.element_count();
+        if (n == 0) return;
+        size_t bits_per_elem = bit_mode_to_size(data.global_mode());
+        double level = m_settings.noise_level * (0.5 + 0.5 * m_prng.generate_double());
+        size_t noise_bits =
+            static_cast<size_t>(static_cast<double>(n * bits_per_elem) * level);
+        for (size_t i = 0; i < noise_bits; ++i) {
+            size_t elem = m_prng.generate_range_u64(0, n - 1);
+            size_t bit  = m_prng.generate_range_u64(0, bits_per_elem - 1);
+            flip_bit(data, elem, bit);
+        }
+    }
+
+    void apply_noise_structured(container_t& data) {
+        static const double weights[] = {0.3, 0.2, 0.15, 0.1, 0.08, 0.06, 0.05, 0.04, 0.02};
+        size_t n = data.element_count();
+        if (n == 0) return;
+        size_t bits_per_elem = bit_mode_to_size(data.global_mode());
+        size_t total_bits = n * bits_per_elem;
+        for (size_t f = 0; f < 9; ++f) {
+            if (m_prng.generate_double() < weights[f]) {
+                size_t period = size_t(1) << f;
+                for (size_t pos = f; pos < total_bits; pos += period) {
+                    if (m_prng.generate_double() < 0.3) {
+                        size_t elem = pos / bits_per_elem;
+                        if (elem < n) flip_bit(data, elem, pos % bits_per_elem);
+                    }
+                }
+            }
+        }
+    }
+
+    void apply_noise_chaotic(container_t& data) {
+        size_t n = data.element_count();
+        if (n == 0) return;
+        size_t bits_per_elem = bit_mode_to_size(data.global_mode());
+        double x = m_prng.generate_double();
+        for (size_t i = 0; i < n * bits_per_elem; ++i) {
+            x = 3.9 * x * (1.0 - x);
+            if (x > 0.5) {
+                size_t elem = i / bits_per_elem;
+                if (elem < n) flip_bit(data, elem, i % bits_per_elem);
+            }
+        }
+    }
+
+    // ============================================================================
+    // Shape Transform Application
+    // ============================================================================
+    void apply_transform(ShapeTransform* transform, container_t& data, bool inverse) {
+        ShapeContext ctx(m_prng, m_settings.shape_distribution,
+                         data.element_count(), data.global_mode());
+        if (inverse) transform->inverse_transform(data, ctx);
+        else         transform->transform(data, ctx);
+    }
+```
+
+**End of h14.**
+
+---
+
+# h15 — Authenticated envelopes and StealthGrowth
+
+```cpp
+    void seal_pqc_container(container_t& data) {
+        if (!m_pqc_public_key)
+            throw std::runtime_error("TransformPQC requires an ML-KEM-1024 public key");
+        const auto mode = data.global_mode();
+        const size_t bits = bit_mode_to_size(mode);
+        const size_t elements = data.element_count();
+        constexpr size_t frame_header_size = 4 + 1 + 1 + 8 + 8;
+        if (bits == 0 || bits > 64 ||
+            elements > (std::numeric_limits<size_t>::max() - 7) / bits ||
+            elements > std::numeric_limits<uint64_t>::max())
+            throw std::length_error("Container cannot be represented in a PQC envelope");
+
+        const auto elements_data = data.to_elements();
+        if (elements_data.size() != elements)
+            throw std::runtime_error("Container changed while preparing a PQC envelope");
+        const size_t payload_size = bits_to_bytes(elements * bits);
+        if (payload_size > std::numeric_limits<size_t>::max() - frame_header_size ||
+            payload_size > std::numeric_limits<uint64_t>::max())
+            throw std::length_error("Container cannot be represented in a PQC envelope");
+
+        std::vector<std::uint8_t> payload(payload_size, 0);
+        for (size_t i = 0; i < elements; ++i) {
+            for (size_t bit = 0; bit < bits; ++bit) {
+                if ((elements_data[i] >> (bits - 1 - bit)) & 1U) {
+                    const size_t bit_pos = i * bits + bit;
+                    payload[bit_pos / 8] |=
+                        static_cast<std::uint8_t>(1U << (7 - bit_pos % 8));
+                }
+            }
+        }
+        pqc::Bytes framed{'G','C','P','D',1,static_cast<std::uint8_t>(mode)};
+        pqc::put_u64(framed, static_cast<std::uint64_t>(elements));
+        pqc::put_u64(framed, static_cast<std::uint64_t>(payload_size));
+        pqc::append(framed, payload);
+        const auto envelope = pqc::seal(m_pqc_public_key.get(), framed);
+        container_t wrapped(m_settings.container_chunk_size, BitMode::BYTE);
+        wrapped.append_bytes(envelope.data(), envelope.size());
+        data = std::move(wrapped);
+    }
+
+    void open_pqc_container(container_t& data) {
+        if (!m_pqc_private_key)
+            throw std::runtime_error("TransformPQC requires an ML-KEM-1024 private key");
+        const auto envelope = data.to_bytes();
+        const auto framed = pqc::open(m_pqc_private_key.get(), envelope);
+        constexpr size_t frame_size = 4 + 1 + 1 + 8 + 8;
+        if (framed.size() < frame_size ||
+            std::memcmp(framed.data(), "GCPD", 4) != 0 || framed[4] != 1)
+            throw std::runtime_error("Invalid PQC container frame");
+
+        size_t pos = 5;
+        const auto mode = static_cast<BitMode>(framed[pos++]);
+        const bool valid_mode = bit_mode_to_size(mode) >= 1 &&
+                                bit_mode_to_size(mode) <= MAX_SCALAR_BITS;
+        const size_t bits = bit_mode_to_size(mode);
+        const auto element_count = pqc::get_u64(framed, pos);
+        const auto payload_size  = pqc::get_u64(framed, pos);
+        if (!valid_mode || element_count > std::numeric_limits<size_t>::max() ||
+            element_count > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::runtime_error("Invalid PQC container mode or element count");
+
+        const size_t elements = static_cast<size_t>(element_count);
+        const size_t expected_payload_size = bits_to_bytes(elements * bits);
+        if (payload_size != expected_payload_size || pos > framed.size() ||
+            payload_size != framed.size() - pos)
+            throw std::runtime_error("Invalid PQC container payload length");
+
+        std::vector<std::uint64_t> restored_elements(elements, 0);
+        for (size_t i = 0; i < elements; ++i) {
+            for (size_t bit = 0; bit < bits; ++bit) {
+                const size_t bit_pos = i * bits + bit;
+                if ((framed[pos + bit_pos / 8] >> (7 - bit_pos % 8)) & 1U)
+                    restored_elements[i] |= std::uint64_t{1} << (bits - 1 - bit);
+            }
+        }
+        container_t restored(m_settings.container_chunk_size, mode);
+        if (!restored_elements.empty())
+            restored.append_elements(restored_elements.data(), restored_elements.size());
+        data = std::move(restored);
+    }
+
+    void seal_chacha_container(container_t& data) {
+        if (!m_has_chacha20_poly1305_key)
+            throw std::runtime_error("TransformChaCha20Poly1305 requires a 32-byte key");
+        const auto mode = data.global_mode();
+        const size_t bits = bit_mode_to_size(mode);
+        const size_t elements = data.element_count();
+        constexpr size_t frame_header_size = 4 + 1 + 1 + 8 + 8 + 8;
+        if (bits == 0 || bits > MAX_SCALAR_BITS ||
+            m_chacha_original_element_count == 0 ||
+            m_chacha_original_element_count > elements ||
+            elements > (std::numeric_limits<size_t>::max() - 7) / bits ||
+            elements > std::numeric_limits<uint64_t>::max())
+            throw std::length_error(
+                "Container cannot be represented in a ChaCha20-Poly1305 frame");
+
+        const auto values = data.to_elements();
+        if (values.size() != elements)
+            throw std::runtime_error(
+                "Container changed while preparing ChaCha20-Poly1305 frame");
+        const size_t payload_size = bits_to_bytes(elements * bits);
+        if (payload_size > std::numeric_limits<size_t>::max() - frame_header_size ||
+            payload_size > std::numeric_limits<uint64_t>::max())
+            throw std::length_error("Container payload too large for ChaCha20-Poly1305");
+
+        std::vector<uint8_t> payload(payload_size, 0);
+        for (size_t i = 0; i < elements; ++i) {
+            for (size_t bit = 0; bit < bits; ++bit) {
+                if ((values[i] >> (bits - 1 - bit)) & 1U) {
+                    const size_t bit_pos = i * bits + bit;
+                    payload[bit_pos / 8] |= static_cast<uint8_t>(1U << (7 - bit_pos % 8));
+                }
+            }
+        }
+        pqc::Bytes framed{'G','C','D','2',1,static_cast<uint8_t>(mode)};
+        pqc::put_u64(framed, static_cast<uint64_t>(m_chacha_original_element_count));
+        pqc::put_u64(framed, static_cast<uint64_t>(elements));
+        pqc::put_u64(framed, static_cast<uint64_t>(payload_size));
+        pqc::append(framed, payload);
+        const auto envelope = pqc::chacha20poly1305_seal(
+            m_chacha20_poly1305_key, framed, m_chacha20_poly1305_aad);
+        container_t wrapped(m_settings.container_chunk_size, BitMode::BYTE);
+        wrapped.append_bytes(envelope.data(), envelope.size());
+        data = std::move(wrapped);
+    }
+
+    void open_chacha_container(container_t& data) {
+        if (!m_has_chacha20_poly1305_key)
+            throw std::runtime_error(
+                "TransformChaCha20Poly1305 requires the matching 32-byte key");
+        const auto envelope = data.to_bytes();
+        const auto framed = pqc::chacha20poly1305_open(
+            m_chacha20_poly1305_key, envelope, m_chacha20_poly1305_aad);
+        constexpr size_t frame_size = 4 + 1 + 1 + 8 + 8 + 8;
+        if (framed.size() < frame_size ||
+            std::memcmp(framed.data(), "GCD2", 4) != 0 || framed[4] != 1)
+            throw std::runtime_error("Invalid ChaCha20-Poly1305 container frame");
+
+        size_t pos = 5;
+        const auto mode = static_cast<BitMode>(framed[pos++]);
+        const size_t bits = bit_mode_to_size(mode);
+        const uint64_t original64 = pqc::get_u64(framed, pos);
+        const uint64_t count64    = pqc::get_u64(framed, pos);
+        const uint64_t payload64  = pqc::get_u64(framed, pos);
+        if (bits < 1 || bits > MAX_SCALAR_BITS || original64 == 0 || original64 > count64 ||
+            count64 > std::numeric_limits<size_t>::max() ||
+            count64 > (std::numeric_limits<size_t>::max() - 7) / bits)
+            throw std::runtime_error("Invalid ChaCha20-Poly1305 container dimensions");
+
+        const size_t count = static_cast<size_t>(count64);
+        m_chacha_original_element_count = static_cast<size_t>(original64);
+        const size_t expected = bits_to_bytes(count * bits);
+        if (payload64 != expected || pos > framed.size() || expected != framed.size() - pos)
+            throw std::runtime_error("Invalid ChaCha20-Poly1305 payload length");
+
+        std::vector<uint64_t> restored(count, 0);
+        for (size_t i = 0; i < count; ++i) {
+            for (size_t bit = 0; bit < bits; ++bit) {
+                const size_t bit_pos = i * bits + bit;
+                if ((framed[pos + bit_pos / 8] >> (7 - bit_pos % 8)) & 1U)
+                    restored[i] |= uint64_t{1} << (bits - 1 - bit);
+            }
+        }
+        container_t output(m_settings.container_chunk_size, mode);
+        if (!restored.empty()) output.append_elements(restored.data(), restored.size());
+        data = std::move(output);
+    }
+
+    // ============================================================================
+    // StealthGrowth: headerless noise expansion with keyed scatter placement
+    // ============================================================================
+    static constexpr size_t stealth_key_size   = 32;
+    static constexpr size_t stealth_check_size = sizeof(uint64_t);
+
+    static uint64_t stealth_hash64(const std::vector<uint8_t>& bytes,
+                                   const std::vector<uint8_t>& key) {
+        // A keyed corruption check, not a cryptographic MAC. The cipher's
+        // encryption layer remains responsible for cryptographic security.
+        uint64_t hash = 14695981039346656037ULL;
+        for (uint8_t byte : key)   { hash ^= byte; hash *= 1099511628211ULL; }
+        for (uint8_t byte : bytes) { hash ^= byte; hash *= 1099511628211ULL; }
+        return hash;
+    }
+
+    static void stealth_append_u32(std::vector<uint8_t>& out, uint32_t value) {
+        for (size_t i = 0; i < 4; ++i)
+            out.push_back(static_cast<uint8_t>(value >> (i * 8)));
+    }
+
+    static void stealth_append_u64(std::vector<uint8_t>& out, uint64_t value) {
+        for (size_t i = 0; i < 8; ++i)
+            out.push_back(static_cast<uint8_t>(value >> (i * 8)));
+    }
+
+    static uint64_t stealth_read_u64(const std::vector<uint8_t>& in, size_t offset) {
+        if (offset > in.size() || in.size() - offset < sizeof(uint64_t))
+            throw std::runtime_error("StealthGrowth: truncated check value");
+        uint64_t value = 0;
+        for (size_t i = 0; i < 8; ++i)
+            value |= static_cast<uint64_t>(in[offset + i]) << (i * 8);
+        return value;
+    }
+
+    // Computes P + ceil(P * percentage / 100) without overflowing size_t.
+    static bool stealth_total_size(size_t payload_size, size_t percentage,
+                                   size_t& total_size) {
+        if (percentage == 0) return false;
+        constexpr size_t max_size = std::numeric_limits<size_t>::max();
+        const size_t quotient  = payload_size / 100;
+        const size_t remainder = payload_size % 100;
+        if (quotient > max_size / percentage) return false;
+        const size_t whole_growth = quotient * percentage;
+        if (remainder > (max_size - 99) / percentage) return false;
+        const size_t fractional_growth = (remainder * percentage + 99) / 100;
+        if (whole_growth > max_size - fractional_growth) return false;
+        const size_t growth = whole_growth + fractional_growth;
+        if (payload_size > max_size - growth) return false;
+        total_size = payload_size + growth;
+        return true;
+    }
+
+    // The output size is P + ceil(P * GrowthPercentage / 100), so P is
+    // uniquely recoverable from the output length. No length field or marker
+    // needs to be stored in the transformed data.
+    template<size_t GrowthPercentage>
+    static size_t stealth_recover_payload_size(size_t output_size) {
+        size_t low = 1;
+        size_t high = output_size;
+        while (low <= high) {
+            const size_t middle = low + (high - low) / 2;
+            size_t candidate_total = 0;
+            const bool valid = stealth_total_size(
+                middle, GrowthPercentage, candidate_total);
+            if (!valid || candidate_total > output_size) {
+                if (middle == 0) break;
+                high = middle - 1;
+            } else if (candidate_total < output_size) {
+                low = middle + 1;
+            } else {
+                return middle;
+            }
+        }
+        throw std::runtime_error(
+            "StealthGrowth: output length is inconsistent with growth percentage");
+    }
+
+    template<size_t GrowthPercentage>
+    void apply_stealth_growth(container_t& data) {
+        if constexpr (GrowthPercentage == 0) {
+            return;
+        } else {
+            const auto segments = data.snapshot_segments();
+            // The serialized stream deliberately has no signature or fixed
+            // header. Its size is inferred from the expanded container size.
+            // Layout fields are only visible after keyed unscattering.
+            std::vector<uint8_t> payload;
+            payload.push_back(static_cast<uint8_t>(data.global_mode()));
+            if (segments.size() > std::numeric_limits<uint32_t>::max())
+                throw std::length_error("StealthGrowth: too many container nodes");
+            stealth_append_u32(payload, static_cast<uint32_t>(segments.size()));
+            for (const auto& segment : segments) {
+                if (segment.tag.size() > std::numeric_limits<uint32_t>::max())
+                    throw std::length_error("StealthGrowth: node tag is too large");
+                payload.push_back(static_cast<uint8_t>(segment.mode));
+                stealth_append_u64(payload, static_cast<uint64_t>(segment.element_count));
+                stealth_append_u64(payload, static_cast<uint64_t>(segment.bytes.size()));
+                stealth_append_u32(payload, static_cast<uint32_t>(segment.tag.size()));
+                payload.insert(payload.end(), segment.tag.begin(), segment.tag.end());
+                payload.insert(payload.end(), segment.bytes.begin(), segment.bytes.end());
+            }
+            if (payload.size() > std::numeric_limits<size_t>::max() - stealth_check_size)
+                throw std::length_error("StealthGrowth: payload is too large");
+            const size_t payload_size = payload.size() + stealth_check_size;
+            size_t output_size = 0;
+            if (!stealth_total_size(payload_size, GrowthPercentage, output_size))
+                throw std::length_error("StealthGrowth: expanded size overflows");
+            const size_t slots = output_size;
+            if (payload_size >= slots)
+                throw std::logic_error("StealthGrowth: insufficient scatter capacity");
+
+            // Forward and inverse consume PRNG values in exactly this order:
+            // key, noise bytes, scatter start, scatter stride.
+            std::vector<uint8_t> key(stealth_key_size);
+            for (auto& byte : key) byte = m_prng.generate_u8();
+            const uint64_t check = stealth_hash64(payload, key);
+            stealth_append_u64(payload, check);
+
+            std::vector<uint8_t> output(output_size);
+            for (auto& byte : output) byte = m_prng.generate_u8();
+            const size_t start = static_cast<size_t>(
+                m_prng.generate_range_u64(0, slots - 1));
+            size_t stride = static_cast<size_t>(
+                m_prng.generate_range_u64(1, slots - 1));
+            while (std::gcd(stride, slots) != 1) {
+                ++stride;
+                if (stride >= slots) stride = 1;
+            }
+            size_t position = start;
+            for (size_t i = 0; i < payload.size(); ++i) {
+                const unsigned shift = static_cast<unsigned>((i % 7) + 1);
+                const uint8_t keyed = static_cast<uint8_t>(
+                    payload[i] ^ key[i % key.size()]);
+                const uint8_t encoded = static_cast<uint8_t>(
+                    std::rotl(keyed, static_cast<int>(shift)));
+                output[position] ^= encoded;
+                position = (position >= slots - stride)
+                    ? position - (slots - stride)
+                    : position + stride;
+            }
+            container_t grown(m_settings.container_chunk_size, BitMode::BYTE);
+            grown.append_bytes(output.data(), output.size());
+            data = std::move(grown);
+        }
+    }
+
+    template<size_t GrowthPercentage>
+    void unapply_stealth_growth(container_t& data) {
+        if constexpr (GrowthPercentage == 0) {
+            return;
+        } else {
+            if (data.global_mode() != BitMode::BYTE)
+                throw std::runtime_error(
+                    "StealthGrowth inverse expected its byte-mode container");
+            const size_t output_size = data.total_bytes();
+            const size_t payload_size =
+                stealth_recover_payload_size<GrowthPercentage>(output_size);
+            if (payload_size <= stealth_check_size || payload_size >= output_size)
+                throw std::runtime_error("StealthGrowth: invalid inferred payload size");
+            const size_t slots = output_size;
+
+            // Match forward PRNG consumption exactly.
+            std::vector<uint8_t> key(stealth_key_size);
+            for (auto& byte : key) byte = m_prng.generate_u8();
+            std::vector<uint8_t> noise(output_size);
+            for (auto& byte : noise) byte = m_prng.generate_u8();
+            const size_t start = static_cast<size_t>(
+                m_prng.generate_range_u64(0, slots - 1));
+            size_t stride = static_cast<size_t>(
+                m_prng.generate_range_u64(1, slots - 1));
+            while (std::gcd(stride, slots) != 1) {
+                ++stride;
+                if (stride >= slots) stride = 1;
+            }
+
+            std::vector<uint8_t> payload(payload_size);
+            size_t position = start;
+            for (size_t i = 0; i < payload.size(); ++i) {
+                const uint8_t blended = data.get_byte(position);
+                const uint8_t encoded = static_cast<uint8_t>(blended ^ noise[position]);
+                const unsigned shift = static_cast<unsigned>((i % 7) + 1);
+                payload[i] = static_cast<uint8_t>(
+                    std::rotr(encoded, static_cast<int>(shift)) ^ key[i % key.size()]);
+                position = (position >= slots - stride)
+                    ? position - (slots - stride)
+                    : position + stride;
+            }
+            const uint64_t expected_check =
+                stealth_read_u64(payload, payload.size() - stealth_check_size);
+            payload.resize(payload.size() - stealth_check_size);
+            if (stealth_hash64(payload, key) != expected_check)
+                throw std::runtime_error("StealthGrowth: keyed integrity check failed");
+
+            size_t cursor = 0;
+            const auto require = [&payload, &cursor](size_t count) {
+                if (cursor > payload.size() || count > payload.size() - cursor)
+                    throw std::runtime_error("StealthGrowth: malformed serialized payload");
+            };
+            const auto take_u8 = [&]() -> uint8_t {
+                require(1);
+                return payload[cursor++];
+            };
+            const auto take_u32 = [&]() -> uint32_t {
+                require(4);
+                uint32_t value = 0;
+                for (size_t i = 0; i < 4; ++i)
+                    value |= static_cast<uint32_t>(payload[cursor++]) << (i * 8);
+                return value;
+            };
+            const auto take_u64 = [&]() -> uint64_t {
+                require(8);
+                uint64_t value = 0;
+                for (size_t i = 0; i < 8; ++i)
+                    value |= static_cast<uint64_t>(payload[cursor++]) << (i * 8);
+                return value;
+            };
+            const auto take_string = [&](size_t count) -> std::string {
+                require(count);
+                std::string value(
+                    reinterpret_cast<const char*>(payload.data() + cursor), count);
+                cursor += count;
+                return value;
+            };
+            const auto take_bytes = [&](size_t count) -> std::vector<uint8_t> {
+                require(count);
+                std::vector<uint8_t> value(
+                    payload.begin() + static_cast<std::ptrdiff_t>(cursor),
+                    payload.begin() + static_cast<std::ptrdiff_t>(cursor + count));
+                cursor += count;
+                return value;
+            };
+
+            const BitMode original_mode = static_cast<BitMode>(take_u8());
+            if (!is_valid_bit_width(bit_mode_to_size(original_mode)))
+                throw std::runtime_error("StealthGrowth: invalid original bit mode");
+            const uint32_t segment_count = take_u32();
+            if (segment_count > payload.size() / 21)
+                throw std::runtime_error("StealthGrowth: invalid segment count");
+
+            std::vector<container_t::segment_snapshot> segments;
+            segments.reserve(segment_count);
+            for (uint32_t i = 0; i < segment_count; ++i) {
+                container_t::segment_snapshot segment;
+                segment.mode = static_cast<BitMode>(take_u8());
+                const uint64_t elements   = take_u64();
+                const uint64_t byte_count = take_u64();
+                const uint32_t tag_size   = take_u32();
+                if (!is_valid_bit_width(bit_mode_to_size(segment.mode)) ||
+                    elements > std::numeric_limits<size_t>::max() ||
+                    byte_count > std::numeric_limits<size_t>::max())
+                    throw std::runtime_error("StealthGrowth: invalid segment metadata");
+                segment.element_count = static_cast<size_t>(elements);
+                segment.tag   = take_string(tag_size);
+                segment.bytes = take_bytes(static_cast<size_t>(byte_count));
+                segments.push_back(std::move(segment));
+            }
+            if (cursor != payload.size())
+                throw std::runtime_error("StealthGrowth: trailing payload data");
+            data.restore_segments(segments, original_mode);
+        }
+    }
+```
+
+**End of h15 — the class is still open.**
+
+---
+
+## Continue
+
+Reply **continue** for the final two sections:
+
+| Section | Contents |
+|---|---|
+| **h16** | `apply_operation` / `apply_reverse_operation` wrappers, both `_impl` dispatch chains, `op_token`, mode masks, `is_mode_operation`, `simulate_mode_operation`, `prepare_mode_history`, `run_forward` / `run_inverse` — **fix 3's `bulk_guard` wired in here** — `encrypt_ops` / `decrypt_ops` |
+| **h17** | `public:` section: `operation_count`, constructors/destructor, settings and password setters, ChaCha/PQC key management, `add_transform`, file input, streaming entry points, `encrypt`/`decrypt` family, `run_on_limbs`, `pad_to_minimum_size`, file I/O (`build_payload_from_pending_files`, `save_encrypted`, `load_encrypted`, `extract_*`), utility accessors, `clear()`, closing `GeneticCipher` alias, `} // namespace` and `#endif` |
+
+Three notes on this batch.
+
+**Fix 7 is defensive, not behavioural.** Every `make_*_permutation` returns a full-length permutation, so `unapply_permutation` was already receiving `perm.size() == n`. The identity-initialisation matters only if a caller ever passes a short perm — and it matches `apply_permutation`'s documented contract that a short perm permutes the prefix and leaves the tail alone.
+
+**The noise family assumes scalar width.** `flip_bit` does `1ULL << bit`, which would be undefined for `bit >= 64`. That is safe in the shipped design because `encrypt_container` routes any width above 64 through `run_on_limbs`, which re-views the container as `WORD64` before any operation runs. Calling `apply_noise_*` directly on a `BLOCK` container would break — worth an assertion if you ever expose those as public entry points.
+
+**`apply_transform` is the only virtual call in the pipeline.** Everything else resolves at compile time through the `if constexpr` chains in h16. The `ShapeTransform` subclasses reach it via `is_base_of_v<ShapeTransform, T>`, which is the last branch in both chains — so a type that matches nothing earlier and is not a `ShapeTransform` falls through silently. That is the failure mode I flagged for nested ciphers earlier; it is unchanged in this bug-fix revision.
+
+Still uncompiled — no tool budget. Once h16–h17 are in place, the first run worth doing is `GeneticCipher<BitMode::BYTE, Scatter<>, Diffuse<>, Mix<>>` round-trip, which exercises fixes 1, 2, 3, 4 and 8 together.
