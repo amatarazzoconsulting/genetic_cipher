@@ -1,8 +1,7 @@
-This drop adds pools, Python bindings, the console interface, and the test harness. GUI, sockets, and the encrypted-binary loader remain staged out.
+# Genetic Cipher Component Builder
+## By Anthony Matarazzo (c) 2026
 
-**One thing I cannot give you honestly:** real test numbers. I have no tool budget this turn, so §7 shows the harness's exact output *schema* with placeholders rather than invented throughput figures.
 
----
 
 # 1. Manual
 
