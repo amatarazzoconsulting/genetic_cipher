@@ -1,24 +1,3 @@
-## Bugs fixed in this listing
-
-| # | Defect | Severity | Fix |
-|---|--------|----------|-----|
-| 1 | `std::is_same_v<Operations, TransformPQC>` passes a **template-name** where a type is required (4 sites) | **Compile blocker** — breaks every instantiation | Spell `TransformPQC<>` / `TransformChaCha20Poly1305<>` |
-| 2 | `begin_bulk()` guarded only by an atomic flag while `m_bulk`/`m_bulk_masks` are plain members | Data race, two threads corrupt the window | Mutex held for the whole window + owner-thread id |
-| 3 | `begin_bulk()` … `end_bulk()` not exception-safe — a throw between them leaves the window open forever | Deadlock after any transform error | RAII `bulk_guard`, used by `run_forward`/`run_inverse` |
-| 4 | `end_bulk()` uses `exchange(false)`, so any caller can close another's window | Silent write-back at the wrong time | Owner check; non-owner path is a no-op |
-| 5 | `read_tagged_chunk()` reads node bytes with no `m_list_mutex` | Race vs. concurrent mutation | Shared lock |
-| 6 | `tag_node()` writes `node->tag` under `m_tag_mutex` only, while `snapshot_segments()` reads it under `m_list_mutex` | Race | Consistent lock order list → map → tag |
-| 7 | `unapply_permutation()` zero-initialises the inverse vector; a short `perm` silently maps several slots to 0 | Data loss if ever called with a partial permutation | Identity-initialise, then overwrite |
-| 8 | `set_element_locked()` grows `node->size_bytes` without updating `m_total_bytes` | `total_bytes()` / `to_bytes()` under-report | Accounting corrected |
-| 9 | `StealthStorage::blend_into_container()` resizes to exactly `stealth_size`, then random chunks fragment the free space | Throws "could not allocate non-overlapping scatter ranges" | Contiguous reserve zone that random placement never targets |
-
-Version stays **6.3.0** — none of these change the archive wire format, so existing files still load.
-
----
-
-# h1 — Preamble, width model, mode lists, settings
-
-```cpp
 // genetic_cipher.hpp
 // MIT License
 // Copyright (c) 2026 Anthony Matarazzo
@@ -99,14 +78,14 @@ inline T read_pod(const uint8_t*& p) {
 using byte_span       = std::span<uint8_t>;
 using const_byte_span = std::span<const uint8_t>;
 
-// Maximum number of file chunks pulled per streaming batch
 constexpr size_t MAX_CONCURRENT_CHUNKS = 16;
 
 // ============================================================================
 // Version Information
 // ============================================================================
-// The bug fixes in this revision do not alter the archive wire format, so the
-// version is unchanged and previously written archives still load.
+// The directory serialises this value and compares it for exact equality on
+// load, so changing it invalidates every existing archive. The corrections in
+// this revision do not alter the wire format, so the version is unchanged.
 constexpr uint32_t VERSION_MAJOR = 6;
 constexpr uint32_t VERSION_MINOR = 3;
 constexpr uint32_t VERSION_PATCH = 0;
@@ -131,7 +110,6 @@ enum class BitMode : uint8_t {
 constexpr size_t bit_mode_to_size(BitMode mode) {
     return static_cast<size_t>(mode);
 }
-
 constexpr size_t bits_to_bytes(size_t bits) {
     return (bits + 7) / 8;
 }
@@ -139,13 +117,12 @@ constexpr size_t bits_to_bytes(size_t bits) {
 // ============================================================================
 // Element Width Model
 // ============================================================================
-// * Scalar access (container_t::get_element / set_element and every apply_* /
-//   unapply_* transform) works on uint64_t, so it is limited to 1..64 bits.
-// * Storage and the wide accessors (get_element_wide / set_element_wide /
-//   append_elements_wide) work for any width 1..128.
-// * Elements wider than 64 bits are encrypted as 64-bit limbs: storage is
-//   packed MSB-first, so a 128-bit element is byte-for-byte two WORD64 elements
-//   (high limb first) and the cipher simply re-views the container.
+// * Scalar access (get_element / set_element and every apply_* / unapply_*
+//   transform) works on uint64_t, so it is limited to 1..64 bits.
+// * Storage and the wide accessors work for any width 1..128.
+// * Elements wider than 64 bits are encrypted as 64-bit limbs: storage is packed
+//   MSB-first, so a 128-bit element is byte-for-byte two WORD64 elements (high
+//   limb first) and the cipher simply re-views the container.
 constexpr size_t MAX_SCALAR_BITS  = 64;
 constexpr size_t MAX_ELEMENT_BITS = 128;
 
@@ -153,8 +130,6 @@ constexpr bool is_valid_bit_width(size_t bits) {
     return bits >= 1 && bits <= MAX_ELEMENT_BITS;
 }
 
-// Any width 1..128 is a legal BitMode value; the named enumerators are only
-// shortcuts for the common ones.
 constexpr BitMode make_bit_mode(size_t bits) {
     if (!is_valid_bit_width(bits))
         throw std::invalid_argument("Bit width must be between 1 and 128");
@@ -189,19 +164,16 @@ constexpr u128 u128_shl(u128 v, unsigned n) {
     if (n >= 64)  return {v.lo << (n - 64), 0};
     return {(v.hi << n) | (v.lo >> (64 - n)), v.lo << n};
 }
-
 constexpr u128 u128_shr(u128 v, unsigned n) {
     if (n == 0)   return v;
     if (n >= 128) return {};
     if (n >= 64)  return {0, v.hi >> (n - 64)};
     return {v.hi >> n, (v.lo >> n) | (v.hi << (64 - n))};
 }
-
 constexpr u128 u128_add(u128 a, u128 b) {
     const uint64_t lo = a.lo + b.lo;
     return {a.hi + b.hi + (lo < a.lo ? 1u : 0u), lo};
 }
-
 constexpr u128 u128_sub(u128 a, u128 b) {
     const uint64_t lo = a.lo - b.lo;
     return {a.hi - b.hi - (a.lo < b.lo ? 1u : 0u), lo};
@@ -222,8 +194,6 @@ constexpr u128 u128_mul(u128 a, u128 b) {
 }
 
 // ---- modular arithmetic over an arbitrary element width --------------------
-// Every helper reduces modulo 2^bits, i.e. the wrap-around rule that machine
-// registers already follow, but for a width that is not a register size.
 struct modular_t {
     size_t   bits;
     uint64_t mask;
@@ -232,7 +202,6 @@ struct modular_t {
         if (w < 1 || w > MAX_SCALAR_BITS)
             throw std::invalid_argument("modular_t width must be 1..64");
     }
-
     constexpr uint64_t reduce(uint64_t v) const { return v & mask; }
     constexpr uint64_t add(uint64_t a, uint64_t b) const { return (a + b) & mask; }
     constexpr uint64_t sub(uint64_t a, uint64_t b) const { return (a - b) & mask; }
@@ -248,9 +217,6 @@ struct modular_t {
         r %= static_cast<unsigned>(bits);
         return rotl(v, r == 0 ? 0 : static_cast<unsigned>(bits) - r);
     }
-
-    // Inverse of an odd value modulo 2^bits (Newton iteration; exact mod 2^64,
-    // therefore exact mod every 2^bits after reduction).
     constexpr uint64_t inverse_odd(uint64_t a) const {
         uint64_t x = a;
         for (int i = 0; i < 6; ++i) x *= 2 - a * x;
@@ -266,7 +232,6 @@ struct modular128_t {
         if (w < 1 || w > MAX_ELEMENT_BITS)
             throw std::invalid_argument("modular128_t width must be 1..128");
     }
-
     constexpr u128 reduce(u128 v) const { return u128_and(v, mask); }
     constexpr u128 add(u128 a, u128 b) const { return reduce(u128_add(a, b)); }
     constexpr u128 sub(u128 a, u128 b) const { return reduce(u128_sub(a, b)); }
@@ -284,10 +249,9 @@ struct modular128_t {
         r %= static_cast<unsigned>(bits);
         return rotl(v, r == 0 ? 0 : static_cast<unsigned>(bits) - r);
     }
-
     constexpr u128 inverse_odd(u128 a) const {
         u128 x = a;
-        for (int i = 0; i < 7; ++i)          // 2^7 = 128 bits of precision
+        for (int i = 0; i < 7; ++i)              // 2^7 = 128 bits of precision
             x = u128_mul(x, u128_sub(u128{0, 2}, u128_mul(a, x)));
         return reduce(x);
     }
@@ -296,10 +260,6 @@ struct modular128_t {
 // ============================================================================
 // Bit-mode size factory
 // ============================================================================
-// bitmode::size<N> names one element width; BitModeList<...> is the ordered set
-// the mode-stack operations (PushMode, PopMode, SwitchMode, ModeCycle,
-// ModeFeedback) draw random lane widths from. Pass it as the first template
-// parameter of GeneticCipherT.
 namespace bitmode {
 template<size_t N>
 struct size {
@@ -332,6 +292,21 @@ using DefaultBitModes = BitModeList<
     bitmode::size<8>, bitmode::size<16>, bitmode::size<32>, bitmode::size<64>>;
 
 // ============================================================================
+// Extension points
+// ============================================================================
+// Forward declaration so trait specialisations (nested-cipher detection, pool
+// grouping) can pattern-match the cipher before its definition appears.
+template<typename ModeList, BitMode InitialMode, typename... Operations>
+class GeneticCipherT;
+
+// Customization point for plugins. A structural transform changes the element
+// count, so it must run OUTSIDE a bulk window and outside the mode-XOR wrapper.
+// Specialise this to std::true_type for your tag; run_forward / run_inverse then
+// give it the same treatment StealthGrowth receives. Compression plugins use it.
+template<typename T>
+struct structural_transform_traits { static constexpr bool is = false; };
+
+// ============================================================================
 // Distribution Parameters
 // ============================================================================
 struct DistributionParams {
@@ -354,7 +329,7 @@ struct DistributionParams {
 enum class FileAccessMode {
     SEQUENTIAL,     // Process files in order added
     INTERLEAVED,    // Round-robin chunk interleaving
-    RANDOM_CHUNK,   // PRNG-determined random chunk order
+    RANDOM_CHUNK,   // PRNG-determined chunk order
     PRIORITY_BASED  // Larger files processed first
 };
 
@@ -395,6 +370,12 @@ struct EncryptionSettings {
     bool   delete_input_after_encryption = false;
     size_t minimum_encrypted_size = 4096;
 
+    // Opt-in services. All default to off, so the default byte layout is
+    // unchanged and existing archives remain readable.
+    bool        enable_stealth_overlay = false;
+    std::string container_backing_path;
+    size_t      async_workers          = 1;
+
     EncryptionSettings() {
         shape_distribution.coverage_percentage    = 95.0;
         shape_distribution.subdivision_percentage = 80.0;
@@ -402,15 +383,7 @@ struct EncryptionSettings {
         shape_distribution.recursion_depth        = 3;
     }
 };
-```
 
-**End of h1.** Next: `FileEntry`, `DirectoryManager`.
-
----
-
-# h2 — File entry and directory manager
-
-```cpp
 // ============================================================================
 // File Entry for Directory
 // ============================================================================
@@ -467,9 +440,10 @@ private:
         return hash;
     }
 
-public:
-    void add_file(const FileEntry& entry) {
-        std::unique_lock lock(m_mutex);
+    // Shared accounting for both add_file overloads.
+    void install(FileEntry entry) {
+        if (entry.filename.empty())
+            throw std::invalid_argument("Directory entry needs a filename");
         auto it = m_files.find(entry.filename);
         uint64_t new_total = m_total_size;
         if (it != m_files.end()) {
@@ -479,9 +453,16 @@ public:
         }
         if (entry.original_size > std::numeric_limits<uint64_t>::max() - new_total)
             throw std::overflow_error("Directory total size overflow");
-        m_files.insert_or_assign(entry.filename, entry);
-        m_total_size     = new_total + entry.original_size;
+        const uint64_t incoming = entry.original_size;
+        m_files.insert_or_assign(entry.filename, std::move(entry));
+        m_total_size     = new_total + incoming;
         m_directory_hash = compute_directory_hash();
+    }
+
+public:
+    void add_file(const FileEntry& entry) {
+        std::unique_lock lock(m_mutex);
+        install(entry);
     }
 
     void add_file(const std::string& filename, uint64_t size, uint64_t offset,
@@ -499,18 +480,17 @@ public:
         entry.access_mode      = access_mode;
         entry.timestamp        = std::chrono::system_clock::now();
 
-        auto it = m_files.find(entry.filename);
-        uint64_t new_total = m_total_size;
-        if (it != m_files.end()) {
-            if (it->second.original_size > new_total)
-                throw std::logic_error("Directory size accounting is inconsistent");
-            new_total -= it->second.original_size;
+        // FIX: the key is the basename, so "a/notes.txt" and "b/notes.txt"
+        // silently replaced one another and one file was lost from the archive.
+        // Re-adding the SAME source path is still allowed (it is an update).
+        auto existing = m_files.find(entry.filename);
+        if (existing != m_files.end() &&
+            existing->second.original_path != entry.original_path) {
+            throw std::invalid_argument(
+                "Directory basename collision: " + entry.filename +
+                " already maps to " + existing->second.original_path);
         }
-        if (size > std::numeric_limits<uint64_t>::max() - new_total)
-            throw std::overflow_error("Directory total size overflow");
-        m_files.insert_or_assign(entry.filename, entry);
-        m_total_size     = new_total + size;
-        m_directory_hash = compute_directory_hash();
+        install(std::move(entry));
     }
 
     FileEntry get_file(const std::string& filename) const {
@@ -545,14 +525,13 @@ public:
         data.insert(data.end(), reinterpret_cast<const uint8_t*>(&dir_hash),
                     reinterpret_cast<const uint8_t*>(&dir_hash) + sizeof(dir_hash));
 
-        // Serialize in a deterministic order.
+        // Deterministic order.
         std::vector<std::string> names;
         names.reserve(m_files.size());
         for (const auto& [name, entry] : m_files) names.push_back(name);
         std::sort(names.begin(), names.end());
         for (const auto& name : names) {
-            const auto& entry = m_files.at(name);
-            auto entry_data = entry.serialize();
+            auto entry_data = m_files.at(name).serialize();
             data.insert(data.end(), entry_data.begin(), entry_data.end());
         }
         return data;
@@ -577,12 +556,10 @@ public:
         uint64_t file_count    = read_pod<uint64_t>(ptr);
         uint64_t expected_hash = read_pod<uint64_t>(ptr);
 
-        // A directory entry cannot be smaller than a few dozen bytes, so a count
-        // larger than that is a corrupt header rather than a real archive.
+        // An entry cannot be smaller than a few dozen bytes, so a larger count is
+        // a corrupt header rather than a real archive.
         if (file_count > data.size() / 8) {
-            m_files.clear();
-            m_total_size = 0;
-            return false;
+            m_files.clear(); m_total_size = 0; return false;
         }
 
         size_t cursor = static_cast<size_t>(ptr - data.data());
@@ -645,24 +622,19 @@ public:
     }
 
     size_t file_count() const {
-        std::shared_lock lock(m_mutex);
-        return m_files.size();
+        std::shared_lock lock(m_mutex); return m_files.size();
     }
     uint64_t total_size() const {
-        std::shared_lock lock(m_mutex);
-        return m_total_size;
+        std::shared_lock lock(m_mutex); return m_total_size;
     }
     void set_directory_offset(uint64_t offset) {
-        std::unique_lock lock(m_mutex);
-        m_directory_offset = offset;
+        std::unique_lock lock(m_mutex); m_directory_offset = offset;
     }
     uint64_t directory_offset() const {
-        std::shared_lock lock(m_mutex);
-        return m_directory_offset;
+        std::shared_lock lock(m_mutex); return m_directory_offset;
     }
     uint64_t directory_hash() const {
-        std::shared_lock lock(m_mutex);
-        return m_directory_hash;
+        std::shared_lock lock(m_mutex); return m_directory_hash;
     }
     bool verify_integrity() const {
         std::shared_lock lock(m_mutex);
@@ -701,10 +673,8 @@ inline std::vector<uint8_t> FileEntry::serialize() const {
     data.insert(data.end(), reinterpret_cast<const uint8_t*>(&hash),
                 reinterpret_cast<const uint8_t*>(&hash) + sizeof(hash));
 
-    uint8_t mode_byte = static_cast<uint8_t>(stored_bit_mode);
-    data.push_back(mode_byte);
-    uint8_t access_byte = static_cast<uint8_t>(access_mode);
-    data.push_back(access_byte);
+    data.push_back(static_cast<uint8_t>(stored_bit_mode));
+    data.push_back(static_cast<uint8_t>(access_mode));
 
     data.insert(data.end(), reinterpret_cast<const uint8_t*>(&chunk_count),
                 reinterpret_cast<const uint8_t*>(&chunk_count) + sizeof(chunk_count));
@@ -738,8 +708,8 @@ inline FileEntry FileEntry::deserialize(const_byte_span data, size_t* consumed) 
     const uint8_t* ptr = data.data();
     const uint8_t* end = data.data() + data.size();
 
-    // Every length in this structure comes from the file, so check it against what
-    // is actually left before allocating anything with it.
+    // Every length comes from the file: check it against what is actually left
+    // before allocating anything with it.
     auto need = [&](size_t n) {
         if (static_cast<size_t>(end - ptr) < n)
             throw std::runtime_error("Corrupt archive: truncated directory entry");
@@ -809,17 +779,7 @@ inline FileEntry FileEntry::deserialize(const_byte_span data, size_t* consumed) 
     if (consumed) *consumed = static_cast<size_t>(ptr - data.data());
     return entry;
 }
-```
 
-**End of h2.** Next: `container_t`, first half.
-
----
-
-# h3 — container_t: storage, locking, bulk window, element access
-
-> Fixes 2, 3, 4, 8 land here. Note the new `m_bulk_mutex`, `m_bulk_owner`, `bulk_owned_here()` and the public `bulk_guard`.
-
-```cpp
 // ============================================================================
 // High-Performance Container with Nodes and Tags
 // ============================================================================
@@ -865,23 +825,28 @@ private:
     std::unordered_map<std::string, uint64_t> m_tag_to_node;
     mutable std::shared_mutex m_tag_mutex;
 
-    // Bulk access window: operations read/write a flat element vector and pay the
-    // locking and node lookup once per operation instead of once per element.
-    //
+    // ---- bulk access window ------------------------------------------------
     // FIX: the window used to be guarded only by an atomic flag while these
     // vectors were plain members, so two threads entering begin_bulk()
     // concurrently raced on them, and any thread could close another's window
-    // through end_bulk()'s exchange(). The whole window is now covered by one
-    // mutex, held from begin_bulk() until end_bulk(), and the fast path is
-    // restricted to the thread that opened it. Everyone else falls back to the
-    // locked node accessors, which remain correct (just slower).
+    // through end_bulk()'s exchange(). One mutex now covers the whole window and
+    // the fast path is restricted to the thread that opened it. Everyone else
+    // falls back to the locked node accessors, which remain correct.
+    // Lock order is always bulk -> list -> map -> tag.
     std::vector<uint64_t> m_bulk;
-    std::vector<uint64_t> m_bulk_masks;          // only for mixed-width containers
-    uint64_t m_bulk_uniform_mask = UINT64_MAX;   // fast path: one width everywhere
+    std::vector<uint64_t> m_bulk_masks;          // mixed-width containers only
+    uint64_t m_bulk_uniform_mask = UINT64_MAX;
     bool     m_bulk_uniform      = true;
     std::atomic<bool> m_bulk_active{false};
     std::atomic<std::thread::id> m_bulk_owner{};
     std::mutex m_bulk_mutex;                     // held for the whole window
+
+    // ---- optional file form and stealth payload ---------------------------
+    std::string m_backing_path;                  // empty => memory only
+    mutable std::mutex m_backing_mutex;
+    // A container cannot hold a container by value (incomplete type, infinite
+    // size). Lazy unique_ptr; the destructor is defined out of line.
+    std::unique_ptr<container_t> m_stealth;
 
     bool bulk_owned_here() const {
         return m_bulk_active.load(std::memory_order_acquire) &&
@@ -899,7 +864,7 @@ private:
     mutable PositionCache m_position_cache;
     mutable std::shared_mutex m_cache_mutex;
 
-    // Lock-free element access used inside a bulk window. Mirrors get_element /
+    // Lock-free element access inside a bulk window. Mirrors get_element /
     // set_element bit-for-bit (MSB-first) but skips locking and node lookup.
     static uint64_t read_element_raw(const node_t* node, size_t offset) {
         size_t bits_per_elem = bit_mode_to_size(node->mode);
@@ -908,8 +873,8 @@ private:
         size_t bit_offset    = start_bit % 8;
         uint64_t value = 0;
         for (size_t i = 0; i < bits_per_elem; ++i) {
-            size_t byte_idx     = start_byte + (bit_offset + i) / 8;
-            size_t bit_in_byte  = (bit_offset + i) % 8;
+            size_t byte_idx    = start_byte + (bit_offset + i) / 8;
+            size_t bit_in_byte = (bit_offset + i) % 8;
             if (byte_idx >= node->size_bytes) break;
             uint8_t bit = static_cast<uint8_t>(
                 (node->data[byte_idx] >> (7 - bit_in_byte)) & 1);
@@ -991,12 +956,8 @@ private:
                 "Element is wider than 64 bits: use the *_wide accessors");
     }
 
-    // Lock order is always list -> map -> tag.
     void add_node_to_maps(node_t* node) {
-        {
-            std::unique_lock lock(m_node_map_mutex);
-            m_node_map[node->node_id] = node;
-        }
+        { std::unique_lock lock(m_node_map_mutex); m_node_map[node->node_id] = node; }
         if (!node->tag.empty()) {
             std::unique_lock lock(m_tag_mutex);
             m_tag_to_node[node->tag] = node->node_id;
@@ -1004,13 +965,9 @@ private:
     }
 
     void remove_node_from_maps(node_t* node) {
-        {
-            std::unique_lock lock(m_node_map_mutex);
-            m_node_map.erase(node->node_id);
-        }
+        { std::unique_lock lock(m_node_map_mutex); m_node_map.erase(node->node_id); }
         if (!node->tag.empty()) {
-            std::unique_lock lock(m_tag_mutex);
-            m_tag_to_node.erase(node->tag);
+            std::unique_lock lock(m_tag_mutex); m_tag_to_node.erase(node->tag);
         }
     }
 
@@ -1043,9 +1000,9 @@ private:
         while (node) {
             if (absolute_element < current_element + node->element_count) {
                 std::unique_lock cache_lock(m_cache_mutex);
-                m_position_cache.last_element             = absolute_element;
-                m_position_cache.last_node                = node;
-                m_position_cache.last_node_start_element  = current_element;
+                m_position_cache.last_element            = absolute_element;
+                m_position_cache.last_node               = node;
+                m_position_cache.last_node_start_element = current_element;
                 return {node, absolute_element - current_element};
             }
             current_element += node->element_count;
@@ -1067,47 +1024,24 @@ private:
 
         size_t bits_per_elem  = bit_mode_to_size(node->mode);
         size_t required_bytes = bits_to_bytes(node->element_count * bits_per_elem);
-
+        std::vector<uint8_t> packed(required_bytes, 0);
+        for (size_t i = 0; i < node->element_count; ++i) {
+            uint64_t value = read_element_raw(node, i);
+            if (i < packed.size()) packed[i] = static_cast<uint8_t>(value);
+        }
         if (required_bytes > node->capacity_bytes) {
             size_t new_cap = std::max(required_bytes, node->capacity_bytes * 2);
             uint8_t* new_data = new uint8_t[new_cap];
             std::memset(new_data, 0, new_cap);
-            for (size_t i = 0; i < node->element_count; ++i) {
-                uint64_t value = 0;
-                size_t start_bit = i * bits_per_elem;
-                for (size_t b = 0; b < bits_per_elem; ++b) {
-                    size_t byte_idx    = (start_bit + b) / 8;
-                    size_t bit_in_byte = 7 - ((start_bit + b) % 8);
-                    if (byte_idx < node->size_bytes &&
-                        (node->data[byte_idx] & (1 << bit_in_byte))) {
-                        value |= (1ULL << (bits_per_elem - 1 - b));
-                    }
-                }
-                if (i < required_bytes) new_data[i] = static_cast<uint8_t>(value);
-            }
+            std::memcpy(new_data, packed.data(), required_bytes);
             delete[] node->data;
             node->data           = new_data;
-            node->size_bytes     = required_bytes;
             node->capacity_bytes = new_cap;
         } else {
-            std::vector<uint8_t> packed(required_bytes, 0);
-            for (size_t i = 0; i < node->element_count; ++i) {
-                uint64_t value = 0;
-                size_t start_bit = i * bits_per_elem;
-                for (size_t b = 0; b < bits_per_elem; ++b) {
-                    size_t byte_idx    = (start_bit + b) / 8;
-                    size_t bit_in_byte = 7 - ((start_bit + b) % 8);
-                    if (byte_idx < node->size_bytes &&
-                        (node->data[byte_idx] & (1 << bit_in_byte))) {
-                        value |= (1ULL << (bits_per_elem - 1 - b));
-                    }
-                }
-                if (i < packed.size()) packed[i] = static_cast<uint8_t>(value);
-            }
             std::memcpy(node->data, packed.data(), required_bytes);
-            node->size_bytes = required_bytes;
         }
-        node->mode = BitMode::BYTE;
+        node->size_bytes = required_bytes;
+        node->mode       = BitMode::BYTE;
     }
 
     void unpack_node_to_mode(node_t* node, BitMode target_mode) {
@@ -1118,47 +1052,33 @@ private:
 
         size_t bits_per_elem  = bit_mode_to_size(target_mode);
         size_t required_bytes = bits_to_bytes(node->element_count * bits_per_elem);
-
+        std::vector<uint8_t> unpacked(required_bytes, 0);
+        for (size_t i = 0; i < node->element_count; ++i) {
+            uint8_t value = (i < node->size_bytes) ? node->data[i] : 0;
+            size_t start_bit = i * bits_per_elem;
+            for (size_t b = 0; b < bits_per_elem; ++b) {
+                if (value & (1 << (bits_per_elem - 1 - b))) {
+                    size_t bit_pos     = start_bit + b;
+                    size_t byte_idx    = bit_pos / 8;
+                    size_t bit_in_byte = 7 - (bit_pos % 8);
+                    if (byte_idx < unpacked.size())
+                        unpacked[byte_idx] |= (1 << bit_in_byte);
+                }
+            }
+        }
         if (required_bytes > node->capacity_bytes) {
             size_t new_cap = std::max(required_bytes, node->capacity_bytes * 2);
             uint8_t* new_data = new uint8_t[new_cap];
             std::memset(new_data, 0, new_cap);
-            for (size_t i = 0; i < node->element_count; ++i) {
-                uint8_t value = (i < node->size_bytes) ? node->data[i] : 0;
-                size_t start_bit = i * bits_per_elem;
-                for (size_t b = 0; b < bits_per_elem; ++b) {
-                    if (value & (1 << (bits_per_elem - 1 - b))) {
-                        size_t bit_pos     = start_bit + b;
-                        size_t byte_idx    = bit_pos / 8;
-                        size_t bit_in_byte = 7 - (bit_pos % 8);
-                        if (byte_idx < required_bytes)
-                            new_data[byte_idx] |= (1 << bit_in_byte);
-                    }
-                }
-            }
+            std::memcpy(new_data, unpacked.data(), required_bytes);
             delete[] node->data;
             node->data           = new_data;
-            node->size_bytes     = required_bytes;
             node->capacity_bytes = new_cap;
         } else {
-            std::vector<uint8_t> unpacked(required_bytes, 0);
-            for (size_t i = 0; i < node->element_count; ++i) {
-                uint8_t value = (i < node->size_bytes) ? node->data[i] : 0;
-                size_t start_bit = i * bits_per_elem;
-                for (size_t b = 0; b < bits_per_elem; ++b) {
-                    if (value & (1 << (bits_per_elem - 1 - b))) {
-                        size_t bit_pos     = start_bit + b;
-                        size_t byte_idx    = bit_pos / 8;
-                        size_t bit_in_byte = 7 - (bit_pos % 8);
-                        if (byte_idx < unpacked.size())
-                            unpacked[byte_idx] |= (1 << bit_in_byte);
-                    }
-                }
-            }
             std::memcpy(node->data, unpacked.data(), required_bytes);
-            node->size_bytes = required_bytes;
         }
-        node->mode = target_mode;
+        node->size_bytes = required_bytes;
+        node->mode       = target_mode;
     }
 
 public:
@@ -1172,14 +1092,22 @@ public:
             throw std::invalid_argument("container_t: bit width must be 1..128");
     }
 
-    ~container_t() { clear(); }
+    // File form: same object, backed by a path. Loads it if it already exists.
+    container_t(size_t chunk_size, BitMode mode, const std::string& backing_path)
+        : container_t(chunk_size, mode) {
+        m_backing_path = backing_path;
+        if (fs::exists(backing_path)) reload();
+    }
+
+    // Out of line: m_stealth is unique_ptr<container_t>, so the deleter must be
+    // instantiated where container_t is complete.
+    ~container_t();
 
     container_t(const container_t&) = delete;
     container_t& operator=(const container_t&) = delete;
 
-    // Moving a container while a bulk window is open on it is undefined; the
-    // window guard keeps windows short and exception-safe so this cannot happen
-    // in normal use.
+    // Moving a container with an open bulk window is undefined. bulk_guard keeps
+    // windows short and exception-safe so this cannot happen in normal use.
     container_t(container_t&& other) noexcept
         : m_head(other.m_head.load()), m_tail(other.m_tail.load()),
           m_total_elements(other.m_total_elements.load()),
@@ -1187,7 +1115,9 @@ public:
           m_node_count(other.m_node_count.load()),
           m_next_node_id(other.m_next_node_id.load()),
           m_global_mode(other.m_global_mode),
-          m_bytes_per_element(other.m_bytes_per_element) {
+          m_bytes_per_element(other.m_bytes_per_element),
+          m_backing_path(std::move(other.m_backing_path)),
+          m_stealth(std::move(other.m_stealth)) {
         {
             std::unique_lock lock(other.m_node_map_mutex);
             m_node_map = std::move(other.m_node_map);
@@ -1201,6 +1131,7 @@ public:
         other.m_head = nullptr; other.m_tail = nullptr;
         other.m_total_elements = 0; other.m_total_bytes = 0;
         other.m_node_count = 0;
+        other.m_backing_path.clear();
     }
 
     container_t& operator=(container_t&& other) noexcept {
@@ -1214,6 +1145,8 @@ public:
             m_next_node_id      = other.m_next_node_id.load();
             m_global_mode       = other.m_global_mode;
             m_bytes_per_element = other.m_bytes_per_element;
+            m_backing_path      = std::move(other.m_backing_path);
+            m_stealth           = std::move(other.m_stealth);
             {
                 std::unique_lock lock(other.m_node_map_mutex);
                 m_node_map = std::move(other.m_node_map);
@@ -1227,13 +1160,13 @@ public:
             other.m_head = nullptr; other.m_tail = nullptr;
             other.m_total_elements = 0; other.m_total_bytes = 0;
             other.m_node_count = 0;
+            other.m_backing_path.clear();
         }
         return *this;
     }
 
-    // Deep copy (copy construction / assignment are deleted for performance).
-    // Snapshots the source under its lock, then rebuilds nodes with their
-    // per-node bit modes, tags and element counts preserved.
+    // Deep copy: snapshots the source under its lock, then rebuilds nodes with
+    // their per-node bit modes, tags and element counts preserved.
     void copy_from(const container_t& other) {
         if (this == &other) return;
         struct node_snapshot {
@@ -1243,6 +1176,7 @@ public:
             size_t element_count;
         };
         std::vector<node_snapshot> snap;
+        std::unique_ptr<container_t> stealth_copy;
         {
             std::shared_lock lock(other.m_list_mutex);
             snap.reserve(other.m_node_count.load());
@@ -1255,6 +1189,11 @@ public:
                 s.element_count = src->element_count;
                 snap.push_back(std::move(s));
             }
+            if (other.m_stealth) {
+                stealth_copy = std::make_unique<container_t>(4096,
+                                    other.m_stealth->global_mode());
+                stealth_copy->copy_from(*other.m_stealth);
+            }
         }
         const BitMode new_global_mode       = other.m_global_mode;
         const size_t  new_bytes_per_element = other.m_bytes_per_element;
@@ -1262,6 +1201,7 @@ public:
         clear();
         m_global_mode       = new_global_mode;
         m_bytes_per_element = new_bytes_per_element;
+        m_stealth           = std::move(stealth_copy);
 
         std::unique_lock lock(m_list_mutex);
         for (auto& s : snap) {
@@ -1289,14 +1229,34 @@ public:
         return copy;
     }
 
+    // ---- file form ---------------------------------------------------------
+    void set_backing_path(const std::string& path) {
+        std::lock_guard lock(m_backing_mutex); m_backing_path = path;
+    }
+    std::string backing_path() const {
+        std::lock_guard lock(m_backing_mutex); return m_backing_path;
+    }
+    bool is_file_backed() const {
+        std::lock_guard lock(m_backing_mutex); return !m_backing_path.empty();
+    }
+    void flush();       // defined after the class (needs segment_snapshot)
+    void reload();
+
+    // ---- stealth payload ---------------------------------------------------
+    // Held as a child container so a round can carry hidden data alongside the
+    // primary payload. Created on demand; cleared by clear().
+    container_t& stealth_data() {
+        if (!m_stealth)
+            m_stealth = std::make_unique<container_t>(4096, m_global_mode);
+        return *m_stealth;
+    }
+    bool has_stealth() const noexcept { return m_stealth != nullptr; }
+    const container_t* stealth_ptr() const noexcept { return m_stealth.get(); }
+    void clear_stealth() noexcept { m_stealth.reset(); }
+
     // ========================================================================
     // Element Access
     // ========================================================================
-
-    // ---- bulk window -------------------------------------------------------
-    // The window mutex is acquired here and released in end_bulk(); concurrent
-    // windows serialize instead of racing on the shared vectors. Always pair
-    // the two calls, preferably through bulk_guard below.
     void begin_bulk() {
         m_bulk_mutex.lock();
         try {
@@ -1305,10 +1265,8 @@ public:
             m_bulk_masks.clear();
             m_bulk.reserve(m_total_elements.load());
 
-            // Single-width containers are the normal case; skip the per-element
-            // mask array entirely for them.
-            bool     first  = true;
-            uint64_t uniform = UINT64_MAX;
+            bool     first      = true;
+            uint64_t uniform    = UINT64_MAX;
             bool     uniform_ok = true;
             for (node_t* node = m_head.load(); node != nullptr;
                  node = node->next.load()) {
@@ -1330,8 +1288,7 @@ public:
                 m_bulk_masks.reserve(m_bulk.size());
                 for (node_t* node = m_head.load(); node != nullptr;
                      node = node->next.load()) {
-                    size_t bits = bit_mode_to_size(node->mode);
-                    uint64_t mask = (bits >= 64) ? UINT64_MAX : ((1ULL << bits) - 1);
+                    uint64_t mask = width_mask(bit_mode_to_size(node->mode));
                     for (size_t e = 0; e < node->element_count; ++e)
                         m_bulk_masks.push_back(mask);
                 }
@@ -1383,7 +1340,6 @@ public:
         bulk_guard& operator=(const bulk_guard&) = delete;
     };
 
-    // Kept small so the common in-bulk call inlines to a compare and a load.
     uint64_t get_element(uint64_t element_index) const {
         if (bulk_owned_here())
             return (element_index < m_bulk.size()) ? m_bulk[element_index] : 0;
@@ -1441,9 +1397,9 @@ public:
                     node->data           = new_data;
                     node->capacity_bytes = new_cap;
                 }
-                // FIX: the node used to grow here without m_total_bytes being
-                // updated, so total_bytes() and to_bytes() under-reported.
-                grew_by         = new_size - node->size_bytes;
+                // FIX: the node grew here without m_total_bytes being updated,
+                // so total_bytes() and to_bytes() under-reported the storage.
+                grew_by          = new_size - node->size_bytes;
                 node->size_bytes = new_size;
             }
             uint8_t bit_value = (value >> (bits_per_elem - 1 - i)) & 1;
@@ -1477,8 +1433,8 @@ public:
         write_wide_raw(node, offset, u128_and(value, width_mask128(bits)));
     }
 
-    // Byte access is over the packed storage stream (the bytes to_bytes()
-    // returns), independent of the element width.
+    // Byte access is over the packed storage stream (what to_bytes() returns),
+    // independent of the element width.
     uint8_t get_byte(size_t position) const {
         if (m_bulk_active.load(std::memory_order_relaxed))
             throw std::logic_error("get_byte is not available inside a bulk window");
@@ -1499,17 +1455,7 @@ public:
             position -= node->size_bytes;
         }
     }
-```
 
-**End of h3 — the class is still open.** h4 continues directly inside `container_t`.
-
----
-
-# h4 — container_t: appends, insertion, tags, snapshots, utilities
-
-> Fixes 5, 6, 7 land here.
-
-```cpp
     // ========================================================================
     // Bulk Append Operations
     // ========================================================================
@@ -1529,16 +1475,13 @@ public:
         node->element_count = count;
 
         if (bits_per_elem % 8 == 0) {
-            // Whole-byte widths only; every other width takes the bit-exact path
-            // below. Most-significant byte first: get_element()/set_element()
-            // address bits MSB-first.
+            // Whole-byte widths, most-significant byte first: get_element() and
+            // set_element() address bits MSB-first.
             size_t bytes_per_elem = bits_per_elem / 8;
-            for (size_t i = 0; i < count; ++i) {
-                for (size_t b = 0; b < bytes_per_elem; ++b) {
+            for (size_t i = 0; i < count; ++i)
+                for (size_t b = 0; b < bytes_per_elem; ++b)
                     node->data[i * bytes_per_elem + b] = static_cast<uint8_t>(
                         (elements[i] >> ((bytes_per_elem - 1 - b) * 8)) & 0xFF);
-                }
-            }
             node->size_bytes = count * bytes_per_elem;
         } else {
             std::vector<uint8_t> packed(bytes_needed, 0);
@@ -1568,7 +1511,6 @@ public:
         invalidate_position_cache();
     }
 
-    // Any width 1..128.
     void append_elements_wide(const u128* elements, size_t count,
                               const std::string& tag = "") {
         if (!elements || count == 0) return;
@@ -1588,7 +1530,6 @@ public:
         link_node(node);
     }
 
-    // `count` zero elements at the container's width.
     void append_zero_elements(size_t count, const std::string& tag = "") {
         if (count == 0) return;
         std::unique_lock lock(m_list_mutex);
@@ -1672,14 +1613,71 @@ public:
     }
 
     // ========================================================================
+    // Container union operations
+    // ========================================================================
+    // append      : concatenate the sources' elements, in argument order
+    // interleave  : round-robin one element from each source until all are spent
+    // overlay_xor : combine into this container's existing elements (min count)
+    // overlay_add : same, modular addition
+    // All sources must be scalar and match this container's width. This is an
+    // assembly tool, not a cipher transform: it is not reversible on its own.
+    enum class union_mode : uint8_t { append, interleave, overlay_xor, overlay_add };
+
+    template<typename... Sources>
+    void append_containers(union_mode how, const Sources&... srcs) {
+        if (m_bulk_active.load(std::memory_order_acquire))
+            throw std::logic_error("append_containers is not available inside a bulk window");
+        require_scalar_width(m_global_mode);
+        const size_t bits = bit_mode_to_size(m_global_mode);
+        const uint64_t mask = width_mask(bits);
+
+        std::array<const container_t*, sizeof...(Sources)> ptrs{ &srcs... };
+        std::vector<std::vector<uint64_t>> gathered;
+        gathered.reserve(ptrs.size());
+        for (const container_t* p : ptrs) {
+            if (bit_mode_to_size(p->global_mode()) != bits)
+                throw std::invalid_argument("append_containers: source width mismatch");
+            gathered.push_back(p->to_elements());
+        }
+        if (gathered.empty()) return;
+
+        if (how == union_mode::append) {
+            for (const auto& v : gathered)
+                if (!v.empty()) append_elements(v.data(), v.size());
+            return;
+        }
+        if (how == union_mode::interleave) {
+            size_t longest = 0;
+            for (const auto& v : gathered) longest = std::max(longest, v.size());
+            std::vector<uint64_t> out;
+            out.reserve(gathered.size() * longest);
+            for (size_t i = 0; i < longest; ++i)
+                for (const auto& v : gathered)
+                    if (i < v.size()) out.push_back(v[i]);
+            if (!out.empty()) append_elements(out.data(), out.size());
+            return;
+        }
+
+        // Overlay: combine into the elements already present here.
+        size_t span = element_count();
+        for (const auto& v : gathered) span = std::min(span, v.size());
+        if (span == 0) return;
+        bulk_guard guard(*this);
+        for (size_t i = 0; i < span; ++i) {
+            uint64_t acc = get_element(i);
+            for (const auto& v : gathered) {
+                acc = (how == union_mode::overlay_xor)
+                    ? (acc ^ v[i])
+                    : ((acc + v[i]) & mask);
+            }
+            set_element(i, acc & mask);
+        }
+    }
+
+    // ========================================================================
     // Insertion API (arbitrary point insertion)
     // ========================================================================
-    // Inserts `count` elements so that the first lands at `element_offset`;
-    // element_offset >= element_count() appends. Existing node boundaries,
-    // per-node widths and tags are preserved: a node straddling the insertion
-    // point is split (left part keeps its tag, right part is untagged) and the
-    // new elements form their own node carrying `tag`. Strong exception
-    // guarantee: if anything throws, the container is unchanged.
+    // Strong exception guarantee: if anything throws, the container is unchanged.
     void insert_elements(size_t element_offset, const uint64_t* elements,
                          size_t count, const std::string& tag = "") {
         if (!elements || count == 0) return;
@@ -1712,12 +1710,12 @@ public:
                 out.push_back(std::move(seg));
                 continue;
             }
-            if (remaining >= seg.element_count) {     // insertion point is further on
+            if (remaining >= seg.element_count) {     // further on
                 remaining -= seg.element_count;
                 out.push_back(std::move(seg));
                 continue;
             }
-            // Insertion point is inside this node: split it.
+            // Inside this node: split it. Left keeps the tag, right is untagged.
             require_scalar_width(seg.mode);
             container_t whole(4096, seg.mode);
             whole.restore_segments({seg}, seg.mode);
@@ -1737,9 +1735,8 @@ public:
         insert_elements(element_offset, &element, 1, tag);
     }
 
-    // Byte-stream insertion. Offsets and lengths are expressed in bytes of the
-    // packed stream (the layout to_bytes() returns), so they must cover a whole
-    // number of elements of the current width.
+    // Byte-stream insertion. Offsets and lengths are bytes of the packed stream,
+    // so they must cover a whole number of elements of the current width.
     void insert_bytes(size_t byte_offset, const uint8_t* bytes, size_t byte_count,
                       const std::string& tag = "") {
         if (!bytes || byte_count == 0) return;
@@ -1764,8 +1761,8 @@ public:
     // Tag Management
     // ========================================================================
     // FIX: node->tag used to be written under m_tag_mutex alone while
-    // snapshot_segments() read it under m_list_mutex. Take the list lock first
-    // so the lock order stays list -> map -> tag everywhere.
+    // snapshot_segments() read it under m_list_mutex. Take the list lock first so
+    // the order stays list -> map -> tag everywhere.
     void tag_node(const std::string& tag, uint64_t node_id) {
         std::unique_lock list_lock(m_list_mutex);
         node_t* node = find_node_by_id(node_id);
@@ -1777,16 +1774,15 @@ public:
     }
 
     void tag_current_node(const std::string& tag) {
-        std::shared_lock list_lock(m_list_mutex);
-        node_t* tail = m_tail.load();
-        const uint64_t id = tail ? tail->node_id : 0;
-        const bool have   = tail != nullptr;
-        list_lock.unlock();
+        uint64_t id = 0;
+        bool have = false;
+        {
+            std::shared_lock list_lock(m_list_mutex);
+            node_t* tail = m_tail.load();
+            have = tail != nullptr;
+            if (have) id = tail->node_id;
+        }
         if (have) tag_node(tag, id);
-    }
-
-    node_t* get_node_by_tag(const std::string& tag) const {
-        return find_node_by_tag(tag);
     }
 
     std::vector<uint64_t> read_tagged_chunk(const std::string& tag) const {
@@ -1843,9 +1839,7 @@ public:
         std::vector<uint8_t> bytes;
     };
 
-    // Preserve node boundaries, per-node widths, tags and padding bytes.
-    // StealthGrowth uses this snapshot so its inverse can reconstruct the
-    // exact logical container layout, including non-byte-aligned modes.
+    // Preserves node boundaries, per-node widths, tags and padding bytes.
     std::vector<segment_snapshot> snapshot_segments() const {
         if (m_bulk_active.load(std::memory_order_acquire))
             throw std::logic_error("snapshot_segments is not available inside a bulk window");
@@ -1877,8 +1871,7 @@ public:
                 throw std::invalid_argument("restore_segments: invalid node bit mode");
             if (item.element_count > (std::numeric_limits<size_t>::max() - 7) / bits)
                 throw std::length_error("restore_segments: element count overflow");
-            const size_t minimum_bytes = bits_to_bytes(item.element_count * bits);
-            if (item.bytes.size() < minimum_bytes)
+            if (item.bytes.size() < bits_to_bytes(item.element_count * bits))
                 throw std::runtime_error("restore_segments: truncated node bytes");
         }
 
@@ -1897,6 +1890,9 @@ public:
                 rebuilt.link_node(node);
             }
         }
+        // Carry the file form and stealth payload across a structural rebuild.
+        rebuilt.m_backing_path = m_backing_path;
+        rebuilt.m_stealth      = std::move(m_stealth);
         *this = std::move(rebuilt);
     }
 
@@ -1944,14 +1940,9 @@ public:
         m_total_bytes    = 0;
         m_node_count     = 0;
         m_next_node_id   = 0;
-        {
-            std::unique_lock map_lock(m_node_map_mutex);
-            m_node_map.clear();
-        }
-        {
-            std::unique_lock tag_lock(m_tag_mutex);
-            m_tag_to_node.clear();
-        }
+        { std::unique_lock map_lock(m_node_map_mutex); m_node_map.clear(); }
+        { std::unique_lock tag_lock(m_tag_mutex);      m_tag_to_node.clear(); }
+        m_stealth.reset();
         invalidate_position_cache();
     }
 
@@ -1963,9 +1954,7 @@ public:
     }
 
     // Re-view the whole container at another element width without copying.
-    // Valid when one width is a multiple of the other (e.g. 128 <-> 64): storage
-    // is packed MSB-first, so the bytes are identical and only the element
-    // boundaries move.
+    // Valid when one width is a multiple of the other (e.g. 128 <-> 64).
     void reinterpret_width(BitMode new_mode) {
         if (m_bulk_active.load(std::memory_order_relaxed))
             throw std::logic_error("reinterpret_width is not available inside a bulk window");
@@ -1975,7 +1964,7 @@ public:
             throw std::invalid_argument("reinterpret_width: bit width must be 1..128");
         if (old_bits == new_bits) return;
 
-        const size_t big = std::max(old_bits, new_bits);
+        const size_t big   = std::max(old_bits, new_bits);
         const size_t small = std::min(old_bits, new_bits);
         if (big % small != 0)
             throw std::invalid_argument("reinterpret_width: widths must divide each other");
@@ -1999,17 +1988,91 @@ public:
         invalidate_position_cache();
     }
 };  // end container_t
-```
 
-**End of h4 — `container_t` is now closed.**
+// ---- out-of-line members (container_t is complete here) --------------------
+inline container_t::~container_t() { clear(); }
 
----
+inline void container_t::flush() {
+    std::string path;
+    { std::lock_guard lock(m_backing_mutex); path = m_backing_path; }
+    if (path.empty()) return;                       // memory-only entity
 
-# h5 — StealthStorage and the bidirectional PRNG
+    const auto segments = snapshot_segments();
+    std::vector<uint8_t> out{'G','C','C','T'};
+    auto put32 = [&out](uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (i * 8)));
+    };
+    auto put64 = [&out](uint64_t v) {
+        for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(v >> (i * 8)));
+    };
+    put32(1);
+    out.push_back(static_cast<uint8_t>(m_global_mode));
+    put32(static_cast<uint32_t>(segments.size()));
+    for (const auto& s : segments) {
+        out.push_back(static_cast<uint8_t>(s.mode));
+        put64(static_cast<uint64_t>(s.element_count));
+        put64(static_cast<uint64_t>(s.bytes.size()));
+        put32(static_cast<uint32_t>(s.tag.size()));
+        out.insert(out.end(), s.tag.begin(), s.tag.end());
+        out.insert(out.end(), s.bytes.begin(), s.bytes.end());
+    }
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) throw std::runtime_error("container_t::flush cannot open backing path: " + path);
+    f.write(reinterpret_cast<const char*>(out.data()),
+            static_cast<std::streamsize>(out.size()));
+    if (!f) throw std::runtime_error("container_t::flush failed writing: " + path);
+}
 
-> Fix 9 lands in `blend_into_container`.
+inline void container_t::reload() {
+    std::string path;
+    { std::lock_guard lock(m_backing_mutex); path = m_backing_path; }
+    if (path.empty()) throw std::logic_error("container_t::reload requires a backing path");
 
-```cpp
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("container_t::reload cannot open: " + path);
+    std::vector<uint8_t> in((std::istreambuf_iterator<char>(f)),
+                             std::istreambuf_iterator<char>());
+    if (in.size() < 9 || std::memcmp(in.data(), "GCCT", 4) != 0)
+        throw std::runtime_error("container_t::reload invalid backing file");
+
+    size_t pos = 4;
+    auto take32 = [&]() -> uint32_t {
+        if (pos + 4 > in.size()) throw std::runtime_error("truncated backing file");
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) v |= uint32_t(in[pos++]) << (i * 8);
+        return v;
+    };
+    auto take64 = [&]() -> uint64_t {
+        if (pos + 8 > in.size()) throw std::runtime_error("truncated backing file");
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= uint64_t(in[pos++]) << (i * 8);
+        return v;
+    };
+    if (take32() != 1) throw std::runtime_error("unsupported backing file version");
+    const BitMode gm = static_cast<BitMode>(in[pos++]);
+    const uint32_t count = take32();
+
+    std::vector<segment_snapshot> segments;
+    segments.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (pos >= in.size()) throw std::runtime_error("truncated backing file");
+        segment_snapshot s;
+        s.mode          = static_cast<BitMode>(in[pos++]);
+        s.element_count = static_cast<size_t>(take64());
+        const uint64_t nb = take64();
+        const uint32_t tl = take32();
+        if (nb > in.size() - pos || tl > in.size() - pos - nb)
+            throw std::runtime_error("truncated backing segment");
+        s.tag.assign(reinterpret_cast<const char*>(in.data() + pos), tl);
+        pos += tl;
+        s.bytes.assign(in.begin() + static_cast<std::ptrdiff_t>(pos),
+                       in.begin() + static_cast<std::ptrdiff_t>(pos + nb));
+        pos += static_cast<size_t>(nb);
+        segments.push_back(std::move(s));
+    }
+    restore_segments(segments, gm);
+}
+
 // ============================================================================
 // Stealth Storage with Numeric Hash Integrity and Proper Insertion
 // ============================================================================
@@ -2018,8 +2081,8 @@ private:
     std::vector<uint8_t> m_integrity_hash;
     std::vector<uint8_t> m_stealth_data;
     std::vector<std::pair<size_t, size_t>> m_scatter_positions;
-    // Original container bytes at each scatter position, in scatter traversal
-    // order. Required to reverse the XOR overlay used by blend_into_container().
+    // Original container bytes at each scatter position, in traversal order.
+    // Required to reverse the XOR overlay used by blend_into_container().
     std::vector<uint8_t> m_blend_originals;
     bool     m_is_verified;
     uint64_t m_stored_hash;
@@ -2030,8 +2093,7 @@ private:
         for (size_t i = 0; i < data.size(); ++i) {
             hash = (hash ^ data[i]) * 0x9e3779b97f4a7c15ULL;
             hash = std::rotl(hash, 13);
-            if (i < key.size())
-                hash ^= static_cast<uint64_t>(key[i]) << (i % 56);
+            if (i < key.size()) hash ^= static_cast<uint64_t>(key[i]) << (i % 56);
         }
         for (size_t i = 0; i < m_scatter_positions.size(); ++i) {
             hash = (hash ^ m_scatter_positions[i].first)  * 0x9e3779b97f4a7c15ULL;
@@ -2054,8 +2116,8 @@ public:
 
     bool verify_integrity(const std::vector<uint8_t>& encryption_result,
                           const std::vector<uint8_t>& key_material) {
-        uint64_t computed = compute_numeric_hash(encryption_result, key_material);
-        m_is_verified = (computed == m_stored_hash);
+        m_is_verified = (compute_numeric_hash(encryption_result, key_material)
+                         == m_stored_hash);
         return m_is_verified;
     }
 
@@ -2124,8 +2186,8 @@ public:
         m_blend_originals.clear();
         m_blend_originals.reserve(stealth_size);
 
-        // Non-overlapping scatter ranges: overlap would make independent
-        // extraction ambiguous because later overlays would alter earlier ones.
+        // Non-overlapping ranges: overlap would make independent extraction
+        // ambiguous because later overlays would alter earlier ones.
         std::vector<uint8_t> occupied(container_size, uint8_t{0});
         size_t data_offset = 0;
         constexpr size_t max_chunk_size = 256;
@@ -2199,7 +2261,7 @@ public:
                     overlaid ^ m_blend_originals[original_offset]));
             }
         }
-        // Undo the forward rotation first, then undo the key XOR.
+        // Undo the forward rotation first, then the key XOR.
         for (size_t i = 0; i < result.size(); ++i) {
             result[i] = std::rotr(result[i], static_cast<int>((i % 7) + 1));
             result[i] ^= key[i % key.size()];
@@ -2208,7 +2270,7 @@ public:
     }
 
     // Compatibility overload: extraction cannot reverse the keyed layer without
-    // the caller supplying the same key used by blend_into_container().
+    // the caller supplying the key used by blend_into_container().
     template<typename Container>
     std::vector<uint8_t> extract_from_container(Container&) {
         throw std::logic_error(
@@ -2257,6 +2319,7 @@ private:
         c += d; b ^= c; b = std::rotl(b, 7);
     }
 
+    // Factored out of the two block generators; identical round schedule.
     void run_rounds(std::array<uint32_t, 16>& w) {
         for (int round = 0; round < 10; ++round) {
             quarter_round(w[0], w[4], w[8],  w[12]);
@@ -2329,10 +2392,11 @@ private:
                        (static_cast<uint64_t>(m_nonce[7]) << 24));
     }
 
-    // Advances the electronic-password cursor. The state perturbation below is
-    // immediately overwritten by init_state(), so this is a cursor advance only;
-    // it is kept because the draw sequence must stay byte-identical to the
-    // published format. The electronic password's real contribution is in seed().
+    // NOTE: the state perturbation below is immediately overwritten by
+    // init_state(), so this advances the cursor only. It is kept because the draw
+    // sequence must stay byte-identical to the published format — removing the
+    // call would shift every keystream. The electronic password's real
+    // contribution happens in seed().
     void advance_electronic_password() {
         if (m_electronic_password_buffer.empty()) return;
         m_ep_position = (m_ep_position + 1) % m_electronic_password_buffer.size();
@@ -2386,8 +2450,8 @@ public:
         for (size_t i = 0; i < 12; ++i)
             m_nonce[i] = key_material[i] ^ key_material[i + 20];
 
-        m_base_key   = m_key;
-        m_base_nonce = m_nonce;
+        m_base_key        = m_key;
+        m_base_nonce      = m_nonce;
         m_counter         = 0;
         m_initial_counter = 0;
         m_direction       = 1;
@@ -2396,9 +2460,9 @@ public:
         m_is_seeded = true;
     }
 
-    // Re-derive the whole generator from the stored key material plus a token.
-    // Called before every operation so encryption and decryption see the exact
-    // same keystream without having to replay the generator backwards.
+    // Re-derive the whole generator from the stored base key plus a token.
+    // Independent of stream position, so forward and inverse see identical output
+    // without replaying the generator backwards.
     void reseed(uint64_t token) {
         std::unique_lock lock(m_mutex);
         std::array<uint8_t, 32> km = m_base_key;
@@ -2461,7 +2525,7 @@ public:
         if (m_direction == 1) {
             if (m_cache_index >= m_cache_forward.size()) {
                 generate_block_forward();
-                m_cache_index = 0;   // refilled cache starts over; index must follow
+                m_cache_index = 0;   // refilled cache starts over
             }
             advance_electronic_password();
             return m_cache_forward[m_cache_index++];
@@ -2483,12 +2547,11 @@ public:
     uint64_t generate_range_u64(uint64_t min, uint64_t max) {
         if (min > max)
             throw std::invalid_argument("generate_range_u64: min must not exceed max");
-        // The inclusive full-width interval [0, UINT64_MAX] has 2^64 members,
-        // which cannot be represented in uint64_t.
+        // [0, UINT64_MAX] has 2^64 members, unrepresentable in uint64_t.
         const uint64_t range = max - min + uint64_t{1};
         if (range == 0) return generate_u64();
-        // Rejection sampling with an unsigned threshold avoids modulo bias and
-        // remains valid when max is UINT64_MAX.
+        // Rejection sampling with an unsigned threshold: no modulo bias, and
+        // valid when max is UINT64_MAX.
         const uint64_t threshold = (uint64_t{0} - range) % range;
         uint64_t value;
         do { value = generate_u64(); } while (value < threshold);
@@ -2498,7 +2561,6 @@ public:
     int64_t generate_range_i64(int64_t min, int64_t max) {
         if (min > max)
             throw std::invalid_argument("generate_range_i64: min must not exceed max");
-        // Bias signed ordering into unsigned ordering before sampling.
         constexpr uint64_t sign = uint64_t{1} << 63;
         const uint64_t lo = static_cast<uint64_t>(min) ^ sign;
         const uint64_t hi = static_cast<uint64_t>(max) ^ sign;
@@ -2508,7 +2570,7 @@ public:
         return result;
     }
 
-    // Return a value in [0,1), even when the PRNG emits UINT64_MAX.
+    // [0,1), even when the generator emits UINT64_MAX.
     double generate_double() {
         return static_cast<double>(generate_u64() >> 11) * (1.0 / 9007199254740992.0);
     }
@@ -2544,8 +2606,7 @@ public:
     }
 
     double generate_gaussian(double mean = 0.0, double stddev = 1.0) {
-        // Box-Muller requires u1 > 0. Use 53 random bits plus one so log() can
-        // never receive zero.
+        // Box-Muller needs u1 > 0: 53 random bits plus one, so log() never sees 0.
         constexpr double denominator = 9007199254740993.0;   // 2^53 + 1
         const double u1 = static_cast<double>((generate_u64() >> 11) + 1) / denominator;
         const double u2 = generate_double();
@@ -2562,39 +2623,7 @@ public:
         init_state();
     }
 };
-```
 
-**End of h5.**
-
----
-
-## Continue
-
-Reply **continue** for the next five sections:
-
-| Section | Contents |
-|---|---|
-| **h6** | `RadixDictionaryBuffer`, `Grid2D`, `GrayCodeStyle`, `GrayCodeStyleList`, `grain_detail`, `GrainStore`, `ShapePermutation`, `apply_shape_permutations`, `ShapeContext`, `ShapeTransform` |
-| **h7** | `math_transform_detail` + `ModExpTransform`, `DiscreteLogTransform`, `PrimeIndexPermute`, `PrimeFactorCascade`, `ContinuedFractionTransform`, `SternBrocotPermute` |
-| **h8** | `SquareTransform`, `CircleTransform`, `RegularPolygonTransform`, polygon aliases |
-| **h9** | `StealthGrowth` traits, `GrainOperationKind`, all operation tags, bitwise traits, `MultiGrayCode`, mixer structs and packs, `FileChunk` |
-| **h10** | `GeneticCipherT` opening — **fix 1 applied here**, members, streaming chunk readers, reversible-operation core helpers |
-
-Then **h11–h15** carry the transform bodies, dispatch, keystream control (**fix 3's `bulk_guard` wired in**), public API, and the closing alias.
-
-Two notes on what you have so far. `get_node_by_tag()` returns the private `node_t*`, so it is callable but unusable outside the class — I have kept the signature for source compatibility rather than silently changing your API. And `advance_electronic_password()` perturbs state that `init_state()` immediately overwrites; I left the behaviour intact because removing the call would shift the draw sequence and break existing ciphertexts, but it is worth knowing the electronic password's real contribution happens in `seed()`.
-
-I have not compiled this listing — no tool budget this turn. The first check I would run is a `GeneticCipher<BitMode::BYTE, Scatter<>, Diffuse<>, Mix<>>` round-trip, which exercises fix 1 (instantiation), fixes 2–4 (bulk window), and fix 8 in one pass.
-
-Continuing with **h6–h10**. Sections h6–h9 are faithful transcriptions of your v6.3 — no behavioural changes. **Fix 1 lands in h10**, and I've extended it slightly: rather than spelling `TransformPQC<>`, the terminal-stage detection now uses traits, so it also catches `TransformPQC<SomeGrain>` (the dispatch already handled any grain policy; only the asserts were broken).
-
-One correction to my earlier labelling: **fix 7** (`unapply_permutation` identity-initialise) lives in `GeneticCipherT`, not `container_t`, so it arrives in **h11**, not h4.
-
----
-
-# h6 — Radix buffer, grid, Gray-code families, GrainStore, shape plumbing
-
-```cpp
 // Stages container elements as unsigned 64-bit words while retaining the
 // container's active scalar width for reversible radix-digit substitutions.
 class RadixDictionaryBuffer {
@@ -2627,11 +2656,11 @@ public:
         constexpr std::array<size_t, 4> digit_widths{1, 2, 4, 8};
         std::array<size_t, digit_widths.size()> candidates{};
         size_t candidate_count = 0;
-        for (size_t digit_bits : digit_widths) {
+        for (size_t digit_bits : digit_widths)
             if (m_element_bits % digit_bits == 0)
                 candidates[candidate_count++] = digit_bits;
-        }
-        // digit_widths contains 1, and every width is divisible by 1, so
+
+        // digit_widths contains 1 and every width is divisible by 1, so
         // candidate_count is never zero here.
         const size_t digit_bits =
             candidates[prng.generate_range_u64(0, candidate_count - 1)];
@@ -2759,7 +2788,6 @@ public:
 // ============================================================================
 // Gray-code styles and GrainStore
 // ============================================================================
-// Available reversible Gray-code mask families.
 enum class GrayCodeStyle : uint8_t {
     Standard = 0,   // x ^ (x >> 1)
     Shifted  = 1,   // x ^ (x >> k)
@@ -2791,7 +2819,6 @@ constexpr uint64_t rotl(uint64_t v, unsigned r, size_t bits) noexcept {
     r = bits ? static_cast<unsigned>(r % bits) : 0U;
     return r == 0 ? v : (((v << r) | (v >> (bits - r))) & m);
 }
-
 constexpr uint64_t rotr(uint64_t v, unsigned r, size_t bits) noexcept {
     const uint64_t m = mask_bits(bits);
     v &= m;
@@ -2813,17 +2840,16 @@ constexpr unsigned parameter(size_t bits, uint64_t index, GrayCodeStyle style) n
 // it is stored (inside the transform's set_element call), not as a separate pass.
 // An empty list means no additional operation.
 //
-// Random API (used by the bitwise transforms and MultiGrayCode):
+// Random API (bitwise transforms and MultiGrayCode):
 //   apply(value, bits, prng) / inverse(value, bits, prng)
-//     The style is chosen with prng.generate_u64() through the same at() lookup
-//     MultiGrayCode uses, and Shifted/Left/Rotated draw their parameter with
+//     Style chosen with prng.generate_u64() through the same at() lookup
+//     MultiGrayCode uses; Shifted/Left/Rotated draw their parameter with
 //     prng.generate_range_u64(1, bits - 1). Forward and inverse draw in the same
 //     order from an identically seeded PRNG, so no state is stored.
 //     A single-style list draws nothing for the style.
-// Positional API (used where no PRNG is at hand: permutations and shapes):
+// Positional API (permutations and shapes, where no PRNG is at hand):
 //   apply_at(value, bits, index) / inverse_at(value, bits, index)
 //     Style and parameter are pure functions of the index.
-// All functions work on 1..64-bit values.
 template<GrayCodeStyle... Styles>
 struct GrainStore {
     static constexpr size_t count = sizeof...(Styles);
@@ -2901,7 +2927,7 @@ struct GrainStore {
                style == GrayCodeStyle::Rotated;
     }
 
-    // ---- random API: draws style and parameter from the PRNG
+    // ---- random API
     template<typename PRNG>
     static uint64_t apply(uint64_t value, size_t bits, PRNG& prng) {
         if constexpr (count == 0) { (void)bits; (void)prng; return value; }
@@ -3053,17 +3079,9 @@ public:
     virtual void inverse_transform(container_t& data, ShapeContext& ctx) = 0;
     virtual std::string name() const = 0;
 };
-```
 
-**End of h6.**
-
----
-
-# h7 — Mathematical transform plugins
-
-```cpp
 // ============================================================================
-// Reversible mathematical transform plugins (integrated into this header)
+// Reversible mathematical transform plugins
 // ============================================================================
 namespace math_transform_detail {
 
@@ -3131,8 +3149,8 @@ inline std::uint64_t pow2w(std::uint64_t base, std::uint64_t exponent,
     return result;
 }
 
-// Newton iteration; value must be odd. Six rounds reach 64 bits from
-// a one-bit inverse, and fewer-width results are obtained by masking.
+// Newton iteration; value must be odd. Six rounds reach 64 bits from a one-bit
+// inverse; narrower results are obtained by masking.
 inline std::uint64_t inverse_odd2w(std::uint64_t value, std::size_t width) {
     if ((value & 1U) == 0 || width == 0 || width > 64)
         throw std::logic_error("inverse_odd2w requires an odd value and width 1..64");
@@ -3163,8 +3181,8 @@ inline std::uint64_t log_generator2w(std::uint64_t base,
 
 inline std::uint64_t choose_generator(std::uint64_t random,
                                       std::size_t width) noexcept {
-    // Every table member is prime and 5 mod 8. Masking to width >= 4
-    // preserves the 5 mod 8 residue and full order 2^(width-2).
+    // Every table member is prime and 5 mod 8. Masking to width >= 4 preserves
+    // the 5 mod 8 residue and full order 2^(width-2).
     return prime_for_width(width, static_cast<std::size_t>(random % 12U)) &
            mask_for_width(width);
 }
@@ -3176,7 +3194,7 @@ inline std::vector<std::size_t> affine_permutation(std::size_t count,
     if (count == 0) return p;
 
     // Derive a candidate multiplier from prime material or a Stern-Brocot
-    // left/right mediant walk. Then advance to a unit modulo count.
+    // left/right mediant walk, then advance to a unit modulo count.
     std::uint64_t candidate = seed | 1U;
     if (stern_brocot) {
         std::uint64_t left = 0, right = 1;
@@ -3239,8 +3257,8 @@ inline void permute_inverse(container_t& data,
 
 } // namespace math_transform_detail
 
-// Exponentiation on the subgroup 1 (mod 4), while preserving the low two
-// bits. This is a permutation of every w-bit value for w >= 4.
+// Exponentiation on the subgroup 1 (mod 4), while preserving the low two bits.
+// This is a permutation of every w-bit value for w >= 4.
 class ModExpTransform final : public ShapeTransform {
 public:
     explicit ModExpTransform(const DistributionParams& p = DistributionParams())
@@ -3276,7 +3294,7 @@ public:
 };
 
 // The forward is the inverse mapping of ModExpTransform; inverse_transform
-// performs exponentiation. It is useful as an independently selectable stage.
+// performs exponentiation. Useful as an independently selectable stage.
 class DiscreteLogTransform final : public ShapeTransform {
 public:
     explicit DiscreteLogTransform(const DistributionParams& p = DistributionParams())
@@ -3332,7 +3350,7 @@ public:
 };
 
 // Per-position multiplication by an odd embedded prime, followed by a
-// seed-derived translation. Both operations are invertible modulo 2^width.
+// seed-derived translation. Both are invertible modulo 2^width.
 class PrimeFactorCascade final : public ShapeTransform {
 public:
     explicit PrimeFactorCascade(const DistributionParams& p = DistributionParams())
@@ -3414,7 +3432,7 @@ public:
 };
 
 // A Stern-Brocot-path-derived affine permutation. The path determines the
-// affine multiplier candidate; coprimality adjustment guarantees bijection.
+// multiplier candidate; coprimality adjustment guarantees bijection.
 class SternBrocotPermute final : public ShapeTransform {
 public:
     explicit SternBrocotPermute(const DistributionParams& p = DistributionParams())
@@ -3434,15 +3452,7 @@ public:
         math_transform_detail::permute_inverse(data, p);
     }
 };
-```
 
-**End of h7.**
-
----
-
-# h8 — Square, circle and regular-polygon shape transforms
-
-```cpp
 // ============================================================================
 // Built-in Shape Transforms
 // ============================================================================
@@ -3850,17 +3860,7 @@ using PentagonTransform = RegularPolygonTransform<5>;
 using HexagonTransform  = RegularPolygonTransform<6>;
 using OctagonTransform  = RegularPolygonTransform<8>;
 using PolygonTransform  = HexagonTransform;
-```
 
-**End of h8.**
-
----
-
-# h9 — Stealth-growth traits, operation tags, mixer packs
-
-> The two new terminal-stage traits at the end of the tag block are what **h10** uses for fix 1.
-
-```cpp
 template<size_t GrowthPercentage>
 struct StealthGrowth {
     static_assert(GrowthPercentage <= 100000,
@@ -3948,16 +3948,17 @@ template<typename G = GrainStore<>> struct Rotate  : GrainOperationTag<G, GrainO
 template<typename G = GrainStore<>> struct Flip    : GrainOperationTag<G, GrainOperationKind::Flip> {};
 template<typename G = GrainStore<>> struct Swap    : GrainOperationTag<G, GrainOperationKind::Swap> {};
 
-// Bitwise operation tags are declared after GrayCodeStyle/GrainStore.
-template<typename GrainPolicy = GrainStore<>> struct BitwiseNot          { using grain_store = GrainPolicy; };
-template<typename GrainPolicy = GrainStore<>> struct BitwiseRotL         { using grain_store = GrainPolicy; };
-template<typename GrainPolicy = GrainStore<>> struct BitwiseRotR         { using grain_store = GrainPolicy; };
-template<typename GrainPolicy = GrainStore<>> struct BitwiseReverse      { using grain_store = GrainPolicy; };
-template<typename GrainPolicy = GrainStore<>> struct BitwiseSwapNibbles  { using grain_store = GrainPolicy; };
-template<typename GrainPolicy = GrainStore<>> struct BitwiseGrayCode     { using grain_store = GrainPolicy; };
-template<typename GrainPolicy = GrainStore<>> struct BitwiseXor          { using grain_store = GrainPolicy; };
-template<typename GrainPolicy = GrainStore<>> struct BitwiseAnd          { using grain_store = GrainPolicy; };
-template<typename GrainPolicy = GrainStore<>> struct BitwiseOr           { using grain_store = GrainPolicy; };
+// Bitwise tags. GrayCodeStyle / GrayCodeStyleList / GrainStore are declared
+// earlier (h6) so shape permutations can use them.
+template<typename GrainPolicy = GrainStore<>> struct BitwiseNot         { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseRotL        { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseRotR        { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseReverse     { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseSwapNibbles { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseGrayCode    { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseXor         { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseAnd         { using grain_store = GrainPolicy; };
+template<typename GrainPolicy = GrainStore<>> struct BitwiseOr          { using grain_store = GrainPolicy; };
 
 template<typename T> struct is_bitwise_not : std::false_type {};
 template<typename G> struct is_bitwise_not<BitwiseNot<G>> : std::true_type {};
@@ -4016,10 +4017,10 @@ template<typename G = GrainStore<>> struct TransformPQC : GrainOperationTag<G, G
 // OpenSSL EVP authenticated-encryption terminal stage.
 template<typename G = GrainStore<>> struct TransformChaCha20Poly1305 : GrainOperationTag<G, GrainOperationKind::TransformChaCha20Poly1305> {};
 
-// FIX 1 support: match the terminal stages for ANY grain policy. Comparing
-// against the bare template-name (as v6.3 did) is ill-formed; comparing against
-// TransformPQC<> would silently miss TransformPQC<SomeGrain>. These traits agree
-// with what GC_IS_OPERATION already does in the dispatcher.
+// FIX (compile blocker): v6.3 wrote std::is_same_v<Operations, TransformPQC>.
+// TransformPQC is a class template, so a bare template-name is not a valid type
+// argument and the expression is ill-formed on every instantiation. These traits
+// match any grain policy, which is exactly what GC_IS_OPERATION does in dispatch.
 template<typename T> struct is_pqc_terminal : std::false_type {};
 template<typename G> struct is_pqc_terminal<TransformPQC<G>> : std::true_type {};
 template<typename T> struct is_chacha_terminal : std::false_type {};
@@ -4031,21 +4032,20 @@ struct SwitchMode {};
 struct ModeCycle {};
 struct ModeFeedback {};
 
-template<typename G = GrainStore<>> struct ChunkPermute  : GrainOperationTag<G, GrainOperationKind::ChunkPermute> {};
-template<typename G = GrainStore<>> struct ChunkCascade  : GrainOperationTag<G, GrainOperationKind::ChunkCascade> {};
-template<typename G = GrainStore<>> struct Cascade       : GrainOperationTag<G, GrainOperationKind::Cascade> {};
-template<typename G = GrainStore<>> struct Spiral        : GrainOperationTag<G, GrainOperationKind::Spiral> {};
-template<typename G = GrainStore<>> struct Interleave    : GrainOperationTag<G, GrainOperationKind::Interleave> {};
-template<typename G = GrainStore<>> struct Entangle      : GrainOperationTag<G, GrainOperationKind::Entangle> {};
+template<typename G = GrainStore<>> struct ChunkPermute   : GrainOperationTag<G, GrainOperationKind::ChunkPermute> {};
+template<typename G = GrainStore<>> struct ChunkCascade   : GrainOperationTag<G, GrainOperationKind::ChunkCascade> {};
+template<typename G = GrainStore<>> struct Cascade        : GrainOperationTag<G, GrainOperationKind::Cascade> {};
+template<typename G = GrainStore<>> struct Spiral         : GrainOperationTag<G, GrainOperationKind::Spiral> {};
+template<typename G = GrainStore<>> struct Interleave     : GrainOperationTag<G, GrainOperationKind::Interleave> {};
+template<typename G = GrainStore<>> struct Entangle       : GrainOperationTag<G, GrainOperationKind::Entangle> {};
 template<typename G = GrainStore<>> struct FractalPermute : GrainOperationTag<G, GrainOperationKind::FractalPermute> {};
 
 template<typename... MixerTypes> struct Avalanche {};
 template<typename... MixerTypes> struct ChaosInject {};
 
-// Mixer contract: provide static apply(value, bits, key) and inverse(value, bits, key)
-// functions. Each must be a bijection modulo 2^bits. The pipeline selects mixer
-// types and repeat counts from its operation PRNG and regenerates the same schedule
-// during inversion.
+// Mixer contract: static apply(value, bits, key) and inverse(value, bits, key),
+// each a bijection modulo 2^bits. The pipeline selects mixer types and repeat
+// counts from its operation PRNG and regenerates the same schedule on inversion.
 struct MixerXor {
     static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
         return (v ^ key) & width_mask(bits);
@@ -4141,8 +4141,7 @@ template<typename... M> struct mixer_transform_traits<InstructionCascade<M...>> 
     using tuple = std::conditional_t<sizeof...(M) == 0, DefaultMixerTuple, std::tuple<M...>>;
 };
 
-// Explicit names for default mixer packs. Existing source that previously used
-// bare tags must now spell DualBlockWeave<>, BufferMixer<>, etc.
+// Explicit names for default mixer packs.
 using DefaultDualBlockWeave     = DualBlockWeave<>;
 using DefaultBufferMixer        = BufferMixer<>;
 using DefaultStateMachineMix    = StateMachineMix<>;
@@ -4152,8 +4151,7 @@ using DefaultAvalanche          = Avalanche<>;
 using DefaultChaosInject        = ChaosInject<>;
 using DefaultInstructionCascade = InstructionCascade<>;
 
-// Plain (non-template) tags. The grain-capable upgrade discussed separately is
-// NOT part of this bug-fix revision; these keep their v6.3 spelling.
+// Plain (non-template) tags.
 struct ParallelScatter {};
 struct ParallelShuffle {};
 struct ParallelDiffuse {};
@@ -4168,7 +4166,7 @@ struct NoiseAdaptive {};
 struct NoiseStructured {};
 struct NoiseChaotic {};
 
-// Advanced geometric and mathematical transforms from the v6.2 pipeline.
+// Advanced geometric transforms from the v6.2 pipeline.
 struct SpiralTransform {};
 struct VoronoiTransform {};
 struct FractalTransform {};
@@ -4176,6 +4174,100 @@ struct MobiusTransform {};
 struct HyperbolicTransform {};
 struct NestedSubdivide {};
 struct StripBandWeave {};
+
+// ============================================================================
+// Nested ciphers and Pool grouping
+// ============================================================================
+template<typename T> struct is_genetic_cipher : std::false_type {};
+template<typename M, BitMode B, typename... O>
+struct is_genetic_cipher<GeneticCipherT<M, B, O...>> : std::true_type {};
+
+template<typename... Ciphers> struct Pool;                    // forward
+
+template<typename T> struct is_pool : std::false_type {};
+template<typename... C> struct is_pool<Pool<C...>> : std::true_type {};
+
+template<typename T> struct is_pool_member
+    : std::bool_constant<is_genetic_cipher<T>::value || is_pool<T>::value> {};
+
+// Explicit grouping. Also produced automatically for contiguous cipher runs.
+template<typename... Ciphers>
+struct Pool {
+    static_assert(sizeof...(Ciphers) > 0, "Pool needs at least one member");
+    static_assert((is_pool_member<Ciphers>::value && ...),
+                  "Pool members must be GeneticCipher instantiations or nested Pools");
+    static constexpr size_t count = sizeof...(Ciphers);
+    using members = std::tuple<Ciphers...>;
+};
+
+// ---- partition the Operations pack into stages -----------------------------
+// Two rules make the edge cases fall out: a run of ONE collapses to the bare
+// cipher (no PRNG draw, keystream unchanged), and an explicit Pool<> is a
+// BARRIER that never merges with its neighbours. For a pack with no nested
+// ciphers the partition is the identity, so existing keystreams are untouched.
+template<typename Tuple, typename T> struct tuple_push;
+template<typename... A, typename T> struct tuple_push<std::tuple<A...>, T> {
+    using type = std::tuple<A..., T>;
+};
+
+template<typename Run> struct flush_run;
+template<> struct flush_run<std::tuple<>> { using type = void; };
+template<typename A> struct flush_run<std::tuple<A>> { using type = A; };
+template<typename A, typename B, typename... R>
+struct flush_run<std::tuple<A, B, R...>> { using type = Pool<A, B, R...>; };
+
+template<typename Done, typename Run, typename... Rest> struct partition_impl;
+
+template<bool Extend, typename Done, typename Run, typename H, typename... T>
+struct partition_step;
+
+template<typename Done, typename Run, typename H, typename... T>
+struct partition_step<true, Done, Run, H, T...> {              // extend the run
+    using type = typename partition_impl<
+        Done, typename tuple_push<Run, H>::type, T...>::type;
+};
+
+template<typename Done, typename Run, typename H, typename... T>
+struct partition_step<false, Done, Run, H, T...> {             // flush, then emit
+    using flushed = typename flush_run<Run>::type;
+    using done2 = std::conditional_t<std::is_void_v<flushed>, Done,
+                                     typename tuple_push<Done, flushed>::type>;
+    using type = typename partition_impl<
+        typename tuple_push<done2, H>::type, std::tuple<>, T...>::type;
+};
+
+template<typename Done, typename Run>
+struct partition_impl<Done, Run> {
+    using flushed = typename flush_run<Run>::type;
+    using type = std::conditional_t<std::is_void_v<flushed>, Done,
+                                    typename tuple_push<Done, flushed>::type>;
+};
+
+template<typename Done, typename Run, typename H, typename... T>
+struct partition_impl<Done, Run, H, T...> {
+    using type = typename partition_step<
+        is_genetic_cipher<H>::value, Done, Run, H, T...>::type;
+};
+
+template<typename... Ops>
+using partition_stages_t =
+    typename partition_impl<std::tuple<>, std::tuple<>, Ops...>::type;
+
+// Recursive terminal-stage scan: the top-level asserts cannot see inside a
+// nested cipher or a Pool member.
+template<typename T> struct has_terminal_stage
+    : std::bool_constant<is_pqc_terminal<T>::value || is_chacha_terminal<T>::value> {};
+template<typename M, BitMode B, typename... O>
+struct has_terminal_stage<GeneticCipherT<M, B, O...>>
+    : std::bool_constant<(has_terminal_stage<O>::value || ...)> {};
+template<typename... C> struct has_terminal_stage<Pool<C...>>
+    : std::bool_constant<(has_terminal_stage<C>::value || ...)> {};
+
+template<typename... O> struct nested_terminal_ok {
+    static constexpr bool value =
+        !(((is_genetic_cipher<O>::value || is_pool<O>::value) &&
+           has_terminal_stage<O>::value) || ...);
+};
 
 // ============================================================================
 // File Chunk for Streaming
@@ -4194,15 +4286,7 @@ struct FileChunk {
         : file_offset(0), chunk_size(0), original_offset(0),
           chunk_id(0), is_complete(false), priority(0) {}
 };
-```
 
-**End of h9.**
-
----
-
-# h10 — GeneticCipherT: terminal asserts (fix 1), members, streaming, core helpers
-
-```cpp
 // ============================================================================
 // Main Genetic Cipher Class with Full Streaming Support
 // ============================================================================
@@ -4214,18 +4298,15 @@ class GeneticCipherT {
 private:
     static_assert(ModeList::count > 0, "ModeList must not be empty");
 
-    // FIX 1: v6.3 wrote std::is_same_v<Operations, TransformPQC>. TransformPQC is
-    // a class template, so a bare template-name is not a valid type argument and
-    // the expression is ill-formed on every instantiation. The traits from h9
-    // match any grain policy, which is exactly what GC_IS_OPERATION does below.
+    // FIX: trait-based detection. The v6.3 spelling passed a template-name where
+    // a type is required, which is ill-formed on any instantiation.
     static constexpr size_t pqc_transform_count =
         (size_t{0} + ... + (is_pqc_terminal<Operations>::value ? 1 : 0));
 
     static constexpr bool pqc_transform_is_last = [] {
         if constexpr (sizeof...(Operations) == 0) return false;
-        else return is_pqc_terminal<
-            std::tuple_element_t<sizeof...(Operations) - 1,
-                                 std::tuple<Operations...>>>::value;
+        else return is_pqc_terminal<std::tuple_element_t<
+            sizeof...(Operations) - 1, std::tuple<Operations...>>>::value;
     }();
 
     static_assert(pqc_transform_count == 0 || pqc_transform_count == 1,
@@ -4238,9 +4319,8 @@ private:
 
     static constexpr bool chacha_aead_is_last = [] {
         if constexpr (sizeof...(Operations) == 0) return false;
-        else return is_chacha_terminal<
-            std::tuple_element_t<sizeof...(Operations) - 1,
-                                 std::tuple<Operations...>>>::value;
+        else return is_chacha_terminal<std::tuple_element_t<
+            sizeof...(Operations) - 1, std::tuple<Operations...>>>::value;
     }();
 
     static_assert(chacha_aead_count == 0 || chacha_aead_count == 1,
@@ -4249,7 +4329,26 @@ private:
                   "TransformChaCha20Poly1305 must be the final operation");
     static_assert(pqc_transform_count == 0 || chacha_aead_count == 0,
                   "Select only one terminal authenticated-encryption stage");
+    static_assert(nested_terminal_ok<Operations...>::value,
+                  "Terminal AEAD/PQC stages are not allowed inside nested ciphers or Pools");
 
+    // ---- stages, salt, nesting ---------------------------------------------
+    using stage_groups = partition_stages_t<Operations...>;
+    static constexpr size_t stage_count   = std::tuple_size_v<stage_groups>;
+    static constexpr size_t kMaxNestDepth = 4;
+    uint64_t m_pipeline_salt = 0;
+    size_t   m_nest_depth    = 0;
+
+public:
+    // Salt distinguishes a nested cipher's keystream from its parent's. Zero
+    // reproduces the original op_token exactly, so top-level output is unchanged.
+    void set_pipeline_salt(uint64_t s) { m_pipeline_salt = s; }
+    void set_nest_depth(size_t d)      { m_nest_depth = d; }
+    using mode_list = ModeList;
+    static constexpr BitMode initial_mode      = InitialMode;
+    static constexpr size_t  stage_group_count = stage_count;
+
+private:
     CryptographicPRNG  m_prng;
     EncryptionSettings m_settings;
     container_t        m_data;
@@ -4266,12 +4365,12 @@ private:
 
     std::vector<std::unique_ptr<ShapeTransform>> m_custom_transforms;
     std::vector<BitMode> m_mode_stack;
-    std::array<std::vector<BitMode>, sizeof...(Operations) + 1> m_mode_history;
+    // Sized by stages, not by raw operation count: a grouped run is one stage.
+    std::array<std::vector<BitMode>, stage_count + 1> m_mode_history;
 
     StealthStorage   m_stealth;
     DirectoryManager m_directory;
 
-    // Streaming file management
     struct PendingFileInfo {
         std::string filename;
         std::string original_path;
@@ -4280,7 +4379,7 @@ private:
         uint64_t total_chunks;
         uint64_t file_hash;
         FileAccessMode access_mode;
-        std::vector<uint64_t> chunk_offsets;   // For RANDOM_CHUNK mode
+        std::vector<uint64_t> chunk_offsets;   // RANDOM_CHUNK mode
         size_t next_chunk_index;
 
         PendingFileInfo()
@@ -4289,13 +4388,20 @@ private:
     };
 
     std::unordered_map<std::string, PendingFileInfo> m_pending_files;
-    uint64_t    m_current_encrypted_offset;
+    uint64_t      m_current_encrypted_offset;
     std::ofstream m_output_stream;
-    std::string m_current_output_file;
+    std::string   m_current_output_file;
     mutable std::mutex m_encrypt_mutex;
 
     BitMode current_mode() const {
         return m_mode_stack.empty() ? m_settings.bit_mode : m_mode_stack.back();
+    }
+
+    // Moved up from the keystream-control section so the core helpers and the
+    // nested runner can use it. Non-static now: it folds in the pipeline salt.
+    uint64_t op_token(size_t index) const {
+        return 0x9E3779B97F4A7C15ULL * (static_cast<uint64_t>(index) + 1)
+               ^ m_pipeline_salt;
     }
 
     // ========================================================================
@@ -4389,7 +4495,6 @@ private:
                     info.chunk_offsets.resize(info.total_chunks);
                     for (uint64_t i = 0; i < info.total_chunks; ++i)
                         info.chunk_offsets[i] = i * m_settings.chunk_size;
-                    // Fisher-Yates shuffle using PRNG
                     for (uint64_t i = info.total_chunks - 1; i > 0; --i) {
                         uint64_t j = m_prng.generate_range_u64(0, i);
                         std::swap(info.chunk_offsets[i], info.chunk_offsets[j]);
@@ -4416,7 +4521,6 @@ private:
         std::vector<FileChunk> chunks;
         static uint64_t global_chunk_id = 0;
 
-        // Build priority queue based on remaining file size (largest first)
         using PriorityPair = std::pair<uint64_t, std::string>;
         std::priority_queue<PriorityPair> priority_queue;
         for (const auto& [filename, info] : m_pending_files) {
@@ -4454,9 +4558,9 @@ private:
     // Design rule: every operation must be a bijection on the element vector for
     // a given keystream. Before each operation - during encryption and during
     // decryption alike - the PRNG is reseeded with a token derived from that
-    // operation's position in the Operations pack (see run_forward/run_inverse).
-    // Forward and inverse therefore see identical randomness, so an inverse only
-    // has to undo the maths and never has to rewind the stream.
+    // stage's position (see run_forward / run_inverse). Forward and inverse
+    // therefore see identical randomness, so an inverse only has to undo the
+    // maths and never has to rewind the stream.
     // ========================================================================
     static uint64_t element_mask(size_t bits) {
         return (bits >= 64) ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
@@ -4485,15 +4589,15 @@ private:
         return (random_element_value(prng, bits) | 1ULL) & mask;
     }
 
-    // Multiplicative inverse modulo 2^64 for odd a (Newton iteration, doubles bits).
+    // Multiplicative inverse modulo 2^64 for odd a (Newton iteration).
     static uint64_t mod_inverse_odd(uint64_t a) {
         uint64_t x = a;
         for (int i = 0; i < 6; ++i) x *= 2 - a * x;
         return x;
     }
 
-    // Rotations must stay inside the element width: a 64-bit std::rotl followed by
-    // masking silently discards bits for narrow modes (1/2/3/4/5/6/8/16/32).
+    // Rotations must stay inside the element width: a 64-bit std::rotl followed
+    // by masking silently discards bits for narrow modes.
     static uint64_t rotl_within(uint64_t v, unsigned r, size_t bits) {
         if (bits == 0 || bits > 64)
             throw std::invalid_argument("rotl_within requires a 1..64-bit width");
@@ -4608,8 +4712,7 @@ private:
         return x;
     }
 
-    // Width-bounded inverse of y = x ^ ((x << k) & mask). Reconstructs only
-    // the active logical element bits, avoiding an implicit 64-bit inverse.
+    // Width-bounded inverse of y = x ^ ((x << k) & mask).
     static uint64_t undo_xorshift_left_width(uint64_t y, unsigned k, size_t bits) {
         if (bits == 0 || bits > 64)
             throw std::invalid_argument("xorshift width must be 1..64 bits");
@@ -4646,8 +4749,8 @@ private:
     // Permutation helpers
     // ------------------------------------------------------------------------
     // out[perm[i]] = in[i]. With a non-empty GrainPolicy each value is also
-    // Gray-coded for the position it lands in (perm[i]); the default empty policy
-    // is a pure permutation, so existing call sites are unchanged.
+    // Gray-coded for the position it lands in; the default empty policy is a pure
+    // permutation, so existing call sites are unchanged.
     template<typename GrainPolicy = GrainStore<>>
     void perm_apply(container_t& d, const std::vector<uint64_t>& perm) {
         const size_t n = perm.size();
@@ -4667,7 +4770,7 @@ private:
         for (size_t i = 0; i < n; ++i) d.set_element(i, vals[i]);
     }
 
-    // in[i] = out[perm[i]]; exact inverse of perm_apply with the same GrainPolicy.
+    // in[i] = out[perm[i]]; exact inverse of perm_apply with the same policy.
     template<typename GrainPolicy = GrainStore<>>
     void perm_unapply(container_t& d, const std::vector<uint64_t>& perm) {
         const size_t n = perm.size();
@@ -4696,37 +4799,51 @@ private:
         }
         return perm;
     }
-```
 
-**End of h10 — the class is still open.** h11 continues directly inside `GeneticCipherT`.
+    // ------------------------------------------------------------------------
+    // Nested execution
+    // ------------------------------------------------------------------------
+    // The child runs against the CALLER's container at that container's width,
+    // with its own interior mode stack (encrypt_container assigns it from
+    // target.global_mode()). Its declared InitialMode is advisory when nested.
+    template<typename Nested>
+    void run_nested_cipher(container_t& data, bool inverse, uint64_t salt) {
+        if (m_nest_depth + 1 > kMaxNestDepth)
+            throw std::logic_error("genetic_cipher: nesting depth limit exceeded");
+        Nested child;
+        child.settings() = m_settings;
+        child.settings().bit_mode = data.global_mode();
+        child.set_password(const_byte_span(m_user_password.data(), m_user_password.size()));
+        child.set_electronic_password(const_byte_span(m_electronic_password.data(),
+                                                      m_electronic_password.size()));
+        child.set_pipeline_salt(salt);
+        child.set_nest_depth(m_nest_depth + 1);
+        if (inverse) child.decrypt_container(data);
+        else         child.encrypt_container(data);
+    }
 
----
+    template<typename P, size_t I = 0>
+    void dispatch_pool(container_t& data, size_t selected, bool inverse, uint64_t salt) {
+        if constexpr (I < std::tuple_size_v<typename P::members>) {
+            if (I == selected) {
+                using M = std::tuple_element_t<I, typename P::members>;
+                const uint64_t ms = salt ^ (0xD6E8FEB86659FD93ULL * (I + 1));
+                if constexpr (is_pool<M>::value) {
+                    const uint64_t s2 = m_prng.generate_u64();
+                    const size_t k2 = static_cast<size_t>(
+                        m_prng.generate_range_u64(0, M::count - 1));
+                    dispatch_pool<M>(data, k2, inverse, ms ^ s2);
+                } else {
+                    run_nested_cipher<M>(data, inverse, ms);
+                }
+                return;
+            }
+            dispatch_pool<P, I + 1>(data, selected, inverse, salt);
+        } else {
+            throw std::logic_error("Pool: member index out of range");
+        }
+    }
 
-## Continue
-
-Reply **continue** for **h11–h15**:
-
-| Section | Contents |
-|---|---|
-| **h11** | Geometric permutation makers (`make_spiral/voronoi/fractal/mobius/hyperbolic/strip`), `apply_permutation` / **`unapply_permutation` — fix 7 lands here**, geometric apply/unapply pairs, GF(2⁸) helpers and the AES S-box tables |
-| **h12** | `apply_scatter`/`shuffle`/`diffuse`/`mix`, `MixRotateXor`, `HashChainMixer`, permute/rotate/flip/swap, the full bitwise family, `MultiGrayCode` |
-| **h13** | Buffer bitwise (scalar + 128), radix dispatch, arithmetic family, byte/word family, xorshift / legacy-ChaCha / S-box |
-| **h14** | Mode-stack ops, chunk ops, advanced ops, mixer-pack ops, parallel ops, noise family, `apply_transform`, PQC/ChaCha seal & open, StealthGrowth apply/unapply |
-| **h15** | Dispatch (`apply_operation` / `apply_reverse_operation` and both `_impl` chains), keystream control with **fix 3's `bulk_guard` wired into `run_forward`/`run_inverse`**, public API, file I/O, closing alias and `#endif` |
-
-Two notes on this batch. The `is_pqc_terminal` / `is_chacha_terminal` traits in h9 are new code, not in your original — they replace an ill-formed construct rather than merely re-spelling it, and they make the asserts agree with the dispatcher for any grain policy. And the plain tags in h9 (`NoiseWhite`, `ParallelScatter`, `SpiralTransform`, …) deliberately keep their non-template v6.3 form; the grain-capable upgrade we discussed is a separate change and is not folded into this bug-fix listing.
-
-Still uncompiled — no tool budget. When you assemble h1–h15, the first check worth running is a `GeneticCipher<BitMode::BYTE, Scatter<>, Diffuse<>, Mix<>>` round-trip: it exercises fix 1 (instantiation at all), fixes 2–4 (bulk window), and fix 8 in a single pass.
-
-Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT`, which was left open at the end of h10.
-
-**Scope adjustment:** my earlier table put dispatch and the public API inside h15. That would have made it ~1,300 lines, so I've split it: h15 now ends after StealthGrowth, and **h16–h17** carry dispatch/keystream control and the public API. **Fix 7 lands in h11.**
-
----
-
-# h11 — Geometric permutations, permutation helpers (fix 7), GF(2⁸) tables
-
-```cpp
     std::vector<size_t> make_spiral_permutation(size_t n) {
         std::vector<size_t> perm(n);
         std::iota(perm.begin(), perm.end(), 0);
@@ -4755,10 +4872,7 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
             size_t closest_distance = n;
             for (size_t s = 0; s < seed_count; ++s) {
                 const size_t distance = i >= seeds[s] ? i - seeds[s] : seeds[s] - i;
-                if (distance < closest_distance) {
-                    closest_distance = distance;
-                    closest = s;
-                }
+                if (distance < closest_distance) { closest_distance = distance; closest = s; }
             }
             clusters[closest].push_back(i);
         }
@@ -4847,11 +4961,11 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
 
     // FIX 7: the inverse vector used to be zero-initialised. apply_permutation()
     // treats positions beyond perm.size() as identity, so a short perm left those
-    // slots pointing at element 0 - several sources collapsed onto one slot and
+    // slots pointing at element 0 — several sources collapsed onto one slot and
     // data was lost. Identity-initialising matches apply_permutation's contract:
-    // a short perm permutes only the prefix [0, perm.size()), and the tail is
-    // left alone. Every make_*_permutation returns a full-length permutation, so
-    // this is defensive hardening rather than a change to existing behaviour.
+    // a short perm permutes only the prefix [0, perm.size()), tail left alone.
+    // Every make_*_permutation returns a full-length permutation, so this is
+    // defensive hardening rather than a change to existing behaviour.
     void unapply_permutation(container_t& data, const std::vector<size_t>& perm) {
         const size_t n = data.element_count();
         std::vector<size_t> inverse(n);
@@ -4924,10 +5038,9 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
             [&](size_t start, size_t end, size_t depth) {
             const size_t len = end - start;
             if (len <= min_size || depth >= max_depth) {
-                for (size_t i = start; i < end; ++i) {
+                for (size_t i = start; i < end; ++i)
                     data.set_element(i, data.get_element(i) ^
                         m_prng.generate_range_u64(1, UINT64_MAX));
-                }
                 return;
             }
             const size_t mid = start + len / 2;
@@ -4947,10 +5060,9 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
             [&](size_t start, size_t end, size_t depth) {
             const size_t len = end - start;
             if (len <= min_size || depth >= max_depth) {
-                for (size_t i = start; i < end; ++i) {
+                for (size_t i = start; i < end; ++i)
                     data.set_element(i, data.get_element(i) ^
                         m_prng.generate_range_u64(1, UINT64_MAX));
-                }
                 return;
             }
             const size_t mid = start + len / 2;
@@ -4965,12 +5077,9 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         const auto perm = make_strip_permutation(n);
         std::vector<uint64_t> temp(n);
         std::vector<uint64_t> masks(n);
-        for (size_t i = 0; i < n; ++i)
-            masks[i] = m_prng.generate_range_u64(1, 255);
-        for (size_t i = 0; i < temp.size(); ++i)
-            temp[i] = data.get_element(perm[i]);
-        for (size_t i = 0; i < temp.size(); ++i)
-            data.set_element(i, temp[i] ^ masks[i]);
+        for (size_t i = 0; i < n; ++i) masks[i] = m_prng.generate_range_u64(1, 255);
+        for (size_t i = 0; i < temp.size(); ++i) temp[i] = data.get_element(perm[i]);
+        for (size_t i = 0; i < temp.size(); ++i) data.set_element(i, temp[i] ^ masks[i]);
     }
 
     void unapply_strip_band_weave(container_t& data) {
@@ -4979,8 +5088,7 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         std::vector<size_t> inverse(n);
         for (size_t i = 0; i < n; ++i) inverse[perm[i]] = i;
         std::vector<uint64_t> masks(n);
-        for (size_t i = 0; i < n; ++i)
-            masks[i] = m_prng.generate_range_u64(1, 255);
+        for (size_t i = 0; i < n; ++i) masks[i] = m_prng.generate_range_u64(1, 255);
         std::vector<uint64_t> temp(n);
         for (size_t source = 0; source < n; ++source) {
             const size_t dest = inverse[source];
@@ -5037,15 +5145,7 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         }();
         return inv;
     }
-```
 
-**End of h11.**
-
----
-
-# h12 — Core mixing, HashChainMixer, positional ops, bitwise family
-
-```cpp
     void apply_scatter(container_t& data) {
         for (size_t pass = 0; pass < m_settings.scatter_passes; ++pass) {
             size_t n = data.element_count();
@@ -5082,7 +5182,7 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         for (size_t k = perms.size(); k-- > 0;) perm_unapply(data, perms[k]);
     }
 
-    // Reversible neighbor mixing uses modular carries to spread changes between
+    // Reversible neighbour mixing uses modular carries to spread changes between
     // bit positions as well as across elements.
     template<typename GP>
     static uint64_t grain_apply_value(uint64_t v, size_t bits, size_t i) {
@@ -5176,7 +5276,7 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
     // HashChainMixer: a reversible sequential mixer. Each output element is a
     // width-bounded permutation of the input element and the previous output.
     // All per-operation state is drawn in a fixed order from m_prng, which is
-    // reseeded by run_forward/run_inverse using the operation's compile-time index.
+    // reseeded by run_forward/run_inverse using the stage's index.
     static uint64_t hash_chain_next(uint64_t& state) noexcept {
         state += 0x9E3779B97F4A7C15ULL;
         uint64_t z = state;
@@ -5337,18 +5437,16 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
     // Bitwise operations
     // ========================================================================
     // Every transform takes a GrainStore list. The grain is applied to each
-    // element inside the same set_element call that stores the transformed value
-    // (random style chosen from m_prng). An inverse draws the transform's own
-    // randomness first, then the grain's, in the same order as the forward pass,
-    // then undoes the grain and finally the transform.
+    // element inside the same set_element call that stores the transformed value.
+    // An inverse draws the transform's own randomness first, then the grain's, in
+    // the same order as the forward pass, then undoes the grain and finally the
+    // transform.
     template<typename GrainPolicy>
     static void require_grain_width(size_t bits) {
         if constexpr (GrainPolicy::count != 0) {
             if (bits == 0 || bits > 64)
                 throw std::invalid_argument("GrainStore requires 1..64-bit elements");
-        } else {
-            (void)bits;
-        }
+        } else { (void)bits; }
     }
 
     static uint64_t reverse_bits_within(uint64_t val, size_t bits) {
@@ -5366,8 +5464,8 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
                       ((body & 0xF0F0F0F0F0F0F0F0ULL) >> 4)) & whole)
                    | (val & ~whole);
         }
-        // Rotating by half the width is only an involution for even widths,
-        // so narrow modes have an explicit inverse.
+        // Rotating by half the width is only an involution for even widths, so
+        // narrow modes have an explicit inverse.
         return rotl_within(val, static_cast<unsigned>(bits / 2), bits);
     }
 
@@ -5565,15 +5663,14 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
             const GrayCodeStyle style = UsePRNG
                 ? StyleList::at(m_prng.generate_u64())
                 : StyleList::at(static_cast<uint64_t>(i));
-            // Consume style parameters in the same order as the forward pass; retain
-            // them for the inverse formula.
+            // Consume style parameters in the same order as the forward pass;
+            // retain them for the inverse formula.
             unsigned style_parameter = 0;
             if (style == GrayCodeStyle::Shifted || style == GrayCodeStyle::Left ||
                 style == GrayCodeStyle::Rotated) {
                 style_parameter = static_cast<unsigned>(m_prng.generate_range_u64(1, bits - 1));
             }
-            // The grain was applied after the Gray code, so it is undone first (its
-            // random draws follow the Gray code's, exactly as in the forward pass).
+            // The grain was applied after the Gray code, so it is undone first.
             val = GrainPolicy::inverse(val, bits, m_prng);
             uint64_t result = val;
             switch (style) {
@@ -5689,15 +5786,7 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
             data.set_element(i, GrainPolicy::inverse(data.get_element(i), bits, m_prng) ^ k);
         }
     }
-```
 
-**End of h12.**
-
----
-
-# h13 — Buffer transforms, radix, arithmetic, byte/word, transform ops
-
-```cpp
     void apply_buffer_bitwise_transform(container_t& data, bool inverse) {
         const size_t bits = bit_mode_to_size(data.global_mode());
         if (bits == 0 || bits > 64)
@@ -5838,7 +5927,7 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
     }
 
     // ========================================================================
-    // Arithmetic Operations (modulo 2^bits, odd multipliers keep them invertible)
+    // Arithmetic Operations (modulo 2^bits; odd multipliers keep them invertible)
     // ========================================================================
     template<typename GP = GrainStore<>>
     void unapply_arithmetic_negate(container_t& data) {
@@ -6181,22 +6270,12 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
             data.set_element(i, out | (val & ~whole));
         }
     }
-```
 
-**End of h13.**
-
----
-
-# h14 — Mode stack, chunk, advanced, mixer packs, parallel, noise
-
-```cpp
-    // ============================================================================
+    // ========================================================================
     // Mode Stack Operations
-    // ============================================================================
-    // Draws from ModeList (default: 1,2,3,4,8,16,32,64 - the historical list).
-    static BitMode random_mode(uint64_t index) {
-        return ModeList::at(index);
-    }
+    // ========================================================================
+    // Draws from ModeList (default: 1,2,3,4,8,16,32,64 — the historical list).
+    static BitMode random_mode(uint64_t index) { return ModeList::at(index); }
 
     void apply_mode_xor(container_t& data, BitMode mode) {
         const size_t bits = std::min<size_t>(64, bit_mode_to_size(data.global_mode()));
@@ -6270,9 +6349,9 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         apply_mode_xor(data, mode);
     }
 
-    // ============================================================================
+    // ========================================================================
     // Chunk Operations
-    // ============================================================================
+    // ========================================================================
     // Only whole chunks participate. A short trailing chunk used to be copied in
     // full and silently truncated, which lost data whenever it was permuted away
     // from its own slot.
@@ -6336,9 +6415,9 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         }
     }
 
-    // ============================================================================
+    // ========================================================================
     // Advanced Operations
-    // ============================================================================
+    // ========================================================================
     void apply_cascade(container_t& data) {
         size_t n = data.element_count();
         if (n < 2) return;
@@ -6594,8 +6673,7 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         }
     }
 
-    // Feistel pair plus a PRNG-selected mixer schedule. Mixer types must satisfy
-    // the static apply/inverse contract documented above.
+    // Feistel pair plus a PRNG-selected mixer schedule.
     template<typename MixerTuple>
     void apply_dual_block_weave(container_t& data, bool inverse) {
         const size_t n = data.element_count();
@@ -6812,9 +6890,9 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         }
     }
 
-    // ============================================================================
+    // ========================================================================
     // Parallel Operations (deterministic, block-partitioned)
-    // ============================================================================
+    // ========================================================================
     void apply_parallel_scatter(container_t& data) {
         size_t n = data.element_count();
         if (n < 2) return;
@@ -6887,9 +6965,9 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         }
     }
 
-    // ============================================================================
+    // ========================================================================
     // Noise Operations (bit flips driven purely by the keystream -> self-inverse)
-    // ============================================================================
+    // ========================================================================
     void flip_bit(container_t& data, size_t elem, size_t bit) {
         data.set_element(elem, data.get_element(elem) ^ (1ULL << bit));
     }
@@ -7033,24 +7111,16 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         }
     }
 
-    // ============================================================================
+    // ========================================================================
     // Shape Transform Application
-    // ============================================================================
+    // ========================================================================
     void apply_transform(ShapeTransform* transform, container_t& data, bool inverse) {
         ShapeContext ctx(m_prng, m_settings.shape_distribution,
                          data.element_count(), data.global_mode());
         if (inverse) transform->inverse_transform(data, ctx);
         else         transform->transform(data, ctx);
     }
-```
 
-**End of h14.**
-
----
-
-# h15 — Authenticated envelopes and StealthGrowth
-
-```cpp
     void seal_pqc_container(container_t& data) {
         if (!m_pqc_public_key)
             throw std::runtime_error("TransformPQC requires an ML-KEM-1024 public key");
@@ -7219,9 +7289,9 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         data = std::move(output);
     }
 
-    // ============================================================================
+    // ========================================================================
     // StealthGrowth: headerless noise expansion with keyed scatter placement
-    // ============================================================================
+    // ========================================================================
     static constexpr size_t stealth_key_size   = 32;
     static constexpr size_t stealth_check_size = sizeof(uint64_t);
 
@@ -7272,9 +7342,8 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
         return true;
     }
 
-    // The output size is P + ceil(P * GrowthPercentage / 100), so P is
-    // uniquely recoverable from the output length. No length field or marker
-    // needs to be stored in the transformed data.
+    // The output size is P + ceil(P * GrowthPercentage / 100), so P is uniquely
+    // recoverable from the output length. No length field or marker is stored.
     template<size_t GrowthPercentage>
     static size_t stealth_recover_payload_size(size_t output_size) {
         size_t low = 1;
@@ -7303,9 +7372,9 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
             return;
         } else {
             const auto segments = data.snapshot_segments();
-            // The serialized stream deliberately has no signature or fixed
-            // header. Its size is inferred from the expanded container size.
-            // Layout fields are only visible after keyed unscattering.
+            // The serialized stream deliberately has no signature or fixed header.
+            // Its size is inferred from the expanded container size. Layout fields
+            // are only visible after keyed unscattering.
             std::vector<uint8_t> payload;
             payload.push_back(static_cast<uint8_t>(data.global_mode()));
             if (segments.size() > std::numeric_limits<uint32_t>::max())
@@ -7481,27 +7550,1029 @@ Continuing with **h11–h15**. All five continue directly inside `GeneticCipherT
             data.restore_segments(segments, original_mode);
         }
     }
-```
 
-**End of h15 — the class is still open.**
+    // ========================================================================
+    // Dispatch: forward operations and their inverses
+    // ========================================================================
+    // Tagged operations carry a GrainStore. Diffuse, Mix and the arithmetic
+    // family embed the grain per element inside their own set_element calls, so
+    // they are excluded from the separate positional stage here. Untagged types
+    // (mode ops, plain noise/geometric tags, mixer packs, Pool, nested ciphers,
+    // ShapeTransform subclasses) get no grain stage.
+    template<typename T>
+    void apply_operation(container_t& d) {
+        if constexpr (grain_operation_traits<T>::is) {
+            apply_operation_impl<T>(d);
+            if constexpr (!(grain_operation_traits<T>::kind == GrainOperationKind::Diffuse ||
+                            grain_operation_traits<T>::kind == GrainOperationKind::Mix ||
+                            (grain_operation_traits<T>::kind >= GrainOperationKind::ArithmeticNegate &&
+                             grain_operation_traits<T>::kind <= GrainOperationKind::ArithmeticDiv)))
+                apply_grain_stage<typename grain_operation_traits<T>::grain_store>(d);
+        } else {
+            apply_operation_impl<T>(d);
+        }
+    }
 
----
+    template<typename T>
+    void apply_reverse_operation(container_t& d) {
+        if constexpr (grain_operation_traits<T>::is) {
+            if constexpr (!(grain_operation_traits<T>::kind == GrainOperationKind::Diffuse ||
+                            grain_operation_traits<T>::kind == GrainOperationKind::Mix ||
+                            (grain_operation_traits<T>::kind >= GrainOperationKind::ArithmeticNegate &&
+                             grain_operation_traits<T>::kind <= GrainOperationKind::ArithmeticDiv)))
+                inverse_grain_stage<typename grain_operation_traits<T>::grain_store>(d);
+            apply_reverse_operation_impl<T>(d);
+        } else {
+            apply_reverse_operation_impl<T>(d);
+        }
+    }
 
-## Continue
+    template<typename T>
+    void apply_operation_impl(container_t& data) {
+        if constexpr (stealth_growth_traits<T>::is) apply_stealth_growth<stealth_growth_traits<T>::pct>(data);
+        else if constexpr (GC_IS_OPERATION(T, Scatter)) apply_scatter(data);
+        else if constexpr (GC_IS_OPERATION(T, Shuffle)) apply_shuffle(data);
+        else if constexpr (GC_IS_OPERATION(T, Diffuse)) apply_diffuse<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, Mix)) apply_mix<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, MixRotateXor)) apply_mix_rotate_xor(data, true);
+        else if constexpr (GC_IS_OPERATION(T, HashChainMixer)) apply_hash_chain_mixer(data, true);
+        else if constexpr (GC_IS_OPERATION(T, Permute)) apply_permute(data);
+        else if constexpr (GC_IS_OPERATION(T, Rotate)) apply_rotate(data);
+        else if constexpr (GC_IS_OPERATION(T, Flip)) apply_flip(data);
+        else if constexpr (GC_IS_OPERATION(T, Swap)) apply_swap(data);
+        else if constexpr (is_bitwise_not<T>::value) { apply_bitwise_not<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_rotl<T>::value) { apply_bitwise_rotl<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_rotr<T>::value) { apply_bitwise_rotr<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_reverse<T>::value) { apply_bitwise_reverse<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_swap_nibbles<T>::value) { apply_bitwise_swap_nibbles<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_gray<T>::value) { apply_bitwise_gray_code<typename T::grain_store>(data); }
+        else if constexpr (is_multi_gray_code<T>::value) { apply_multi_gray_code<typename T::style_list, T::use_prng, typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_xor<T>::value) { apply_bitwise_xor<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_and<T>::value) { apply_bitwise_and<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_or<T>::value) { apply_bitwise_or<typename T::grain_store>(data); }
+        else if constexpr (GC_IS_OPERATION(T, BufferBitwiseTransform)) apply_buffer_bitwise_transform(data, false);
+        else if constexpr (GC_IS_OPERATION(T, BufferBitwiseTransform128)) apply_buffer_bitwise_transform128(data, false);
+        else if constexpr (GC_IS_OPERATION(T, RadixDictionaryTransform)) apply_radix_dictionary_transform(data, false);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticNegate)) apply_arithmetic_negate<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticAdd)) apply_arithmetic_add<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticSub)) apply_arithmetic_sub<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticMul)) apply_arithmetic_mul<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticDiv)) apply_arithmetic_div<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteSwap)) apply_byte_swap(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteReverse)) apply_byte_reverse(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteRotate)) apply_byte_rotate(data);
+        else if constexpr (GC_IS_OPERATION(T, WordSwap)) apply_word_swap(data);
+        else if constexpr (GC_IS_OPERATION(T, WordMix)) apply_word_mix(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformXorShift)) apply_transform_xorshift(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformChaCha)) apply_transform_chacha(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformSbox)) apply_transform_sbox(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformChaCha20Poly1305)) seal_chacha_container(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformPQC)) seal_pqc_container(data);
+        else if constexpr (std::is_same_v<T, PushMode>) apply_push_mode(data);
+        else if constexpr (std::is_same_v<T, PopMode>) apply_pop_mode(data);
+        else if constexpr (std::is_same_v<T, SwitchMode>) apply_switch_mode(data);
+        else if constexpr (std::is_same_v<T, ModeCycle>) apply_mode_cycle(data);
+        else if constexpr (std::is_same_v<T, ModeFeedback>) apply_mode_feedback(data);
+        else if constexpr (GC_IS_OPERATION(T, ChunkPermute)) apply_chunk_permute(data);
+        else if constexpr (GC_IS_OPERATION(T, ChunkCascade)) apply_chunk_cascade(data);
+        else if constexpr (GC_IS_OPERATION(T, Cascade)) apply_cascade(data);
+        else if constexpr (GC_IS_OPERATION(T, Spiral)) apply_spiral(data);
+        else if constexpr (GC_IS_OPERATION(T, Interleave)) apply_interleave(data);
+        else if constexpr (GC_IS_OPERATION(T, Entangle)) apply_entangle(data);
+        else if constexpr (GC_IS_OPERATION(T, FractalPermute)) apply_fractal_permute(data);
+        else if constexpr (mixer_transform_traits<T>::kind == 1) apply_buffer_mixer<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 2) apply_dual_block_weave<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 3) apply_state_machine_mix<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 4) apply_loop_fusion<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 5) apply_block_resonance<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 6) apply_avalanche<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 7) apply_chaos_inject<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (mixer_transform_traits<T>::kind == 8) apply_instruction_cascade<typename mixer_transform_traits<T>::tuple>(data, false);
+        else if constexpr (std::is_same_v<T, ParallelScatter>) apply_parallel_scatter(data);
+        else if constexpr (std::is_same_v<T, ParallelShuffle>) apply_parallel_shuffle(data);
+        else if constexpr (std::is_same_v<T, ParallelDiffuse>) apply_parallel_diffuse(data);
+        else if constexpr (std::is_same_v<T, NoiseWhite>) apply_noise_white(data);
+        else if constexpr (std::is_same_v<T, NoisePink>) apply_noise_pink(data);
+        else if constexpr (std::is_same_v<T, NoiseBrown>) apply_noise_brown(data);
+        else if constexpr (std::is_same_v<T, NoiseGaussian>) apply_noise_gaussian(data);
+        else if constexpr (std::is_same_v<T, NoiseImpulse>) apply_noise_impulse(data);
+        else if constexpr (std::is_same_v<T, NoiseQuantum>) apply_noise_quantum(data);
+        else if constexpr (std::is_same_v<T, NoiseAdaptive>) apply_noise_adaptive(data);
+        else if constexpr (std::is_same_v<T, NoiseStructured>) apply_noise_structured(data);
+        else if constexpr (std::is_same_v<T, NoiseChaotic>) apply_noise_chaotic(data);
+        else if constexpr (std::is_same_v<T, SpiralTransform>) apply_spiral_transform(data);
+        else if constexpr (std::is_same_v<T, VoronoiTransform>) apply_voronoi_transform(data);
+        else if constexpr (std::is_same_v<T, FractalTransform>) apply_fractal_transform(data);
+        else if constexpr (std::is_same_v<T, MobiusTransform>) apply_mobius_transform(data);
+        else if constexpr (std::is_same_v<T, HyperbolicTransform>) apply_hyperbolic_transform(data);
+        else if constexpr (std::is_same_v<T, NestedSubdivide>) apply_nested_subdivide(data);
+        else if constexpr (std::is_same_v<T, StripBandWeave>) apply_strip_band_weave(data);
+        // NEW: Pool and nested ciphers. These must precede the ShapeTransform
+        // branch. Without them a nested cipher matched nothing in this chain and
+        // fell through silently, so the pipeline skipped it in BOTH directions
+        // and round-trip tests still passed.
+        else if constexpr (is_pool<T>::value) {
+            const uint64_t salt = m_prng.generate_u64();
+            const size_t k = static_cast<size_t>(
+                m_prng.generate_range_u64(0, T::count - 1));
+            dispatch_pool<T>(data, k, /*inverse=*/false, salt);
+        }
+        else if constexpr (is_genetic_cipher<T>::value) {
+            const uint64_t salt = m_prng.generate_u64();
+            run_nested_cipher<T>(data, /*inverse=*/false, salt);
+        }
+        else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
+            T transform(m_settings.shape_distribution);
+            apply_transform(&transform, data, false);
+        }
+        // A type that reaches here matches nothing and is a silent no-op. Every
+        // supported tag is listed above; add new tags before this point.
+    }
 
-Reply **continue** for the final two sections:
+    template<typename T>
+    void apply_reverse_operation_impl(container_t& data) {
+        if constexpr (stealth_growth_traits<T>::is) unapply_stealth_growth<stealth_growth_traits<T>::pct>(data);
+        else if constexpr (GC_IS_OPERATION(T, Scatter)) unapply_scatter(data);
+        else if constexpr (GC_IS_OPERATION(T, Shuffle)) unapply_shuffle(data);
+        else if constexpr (GC_IS_OPERATION(T, Diffuse)) unapply_diffuse<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, Mix)) unapply_mix<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, MixRotateXor)) apply_mix_rotate_xor(data, false);
+        else if constexpr (GC_IS_OPERATION(T, HashChainMixer)) apply_hash_chain_mixer(data, false);
+        else if constexpr (GC_IS_OPERATION(T, Permute)) unapply_permute(data);
+        else if constexpr (GC_IS_OPERATION(T, Rotate)) unapply_rotate(data);
+        else if constexpr (GC_IS_OPERATION(T, Flip)) apply_flip(data);
+        else if constexpr (GC_IS_OPERATION(T, Swap)) apply_swap(data);
+        else if constexpr (is_bitwise_not<T>::value) { unapply_bitwise_not<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_rotl<T>::value) { unapply_bitwise_rotl<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_rotr<T>::value) { unapply_bitwise_rotr<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_reverse<T>::value) { unapply_bitwise_reverse<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_swap_nibbles<T>::value) { unapply_bitwise_swap_nibbles<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_gray<T>::value) { unapply_bitwise_gray_code<typename T::grain_store>(data); }
+        else if constexpr (is_multi_gray_code<T>::value) { unapply_multi_gray_code<typename T::style_list, T::use_prng, typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_xor<T>::value) { unapply_bitwise_xor<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_and<T>::value) { unapply_bitwise_and<typename T::grain_store>(data); }
+        else if constexpr (is_bitwise_or<T>::value) { unapply_bitwise_or<typename T::grain_store>(data); }
+        else if constexpr (GC_IS_OPERATION(T, BufferBitwiseTransform)) apply_buffer_bitwise_transform(data, true);
+        else if constexpr (GC_IS_OPERATION(T, BufferBitwiseTransform128)) apply_buffer_bitwise_transform128(data, true);
+        else if constexpr (GC_IS_OPERATION(T, RadixDictionaryTransform)) apply_radix_dictionary_transform(data, true);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticNegate)) unapply_arithmetic_negate<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticAdd)) unapply_arithmetic_add<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticSub)) unapply_arithmetic_sub<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticMul)) unapply_arithmetic_mul<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ArithmeticDiv)) unapply_arithmetic_div<typename grain_operation_traits<T>::grain_store>(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteSwap)) apply_byte_swap(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteReverse)) apply_byte_reverse(data);
+        else if constexpr (GC_IS_OPERATION(T, ByteRotate)) unapply_byte_rotate(data);
+        else if constexpr (GC_IS_OPERATION(T, WordSwap)) apply_word_swap(data);
+        else if constexpr (GC_IS_OPERATION(T, WordMix)) unapply_word_mix(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformXorShift)) unapply_transform_xorshift(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformChaCha)) unapply_transform_chacha(data);
+        else if constexpr (GC_IS_OPERATION(T, TransformSbox)) unapply_transform_sbox(data);
+        // Terminal envelopes are opened by decrypt_container BEFORE the inverse
+        // pipeline runs, so there is nothing left to undo at this position.
+        else if constexpr (GC_IS_OPERATION(T, TransformChaCha20Poly1305)) { }
+        else if constexpr (GC_IS_OPERATION(T, TransformPQC)) { }
+        else if constexpr (std::is_same_v<T, PushMode>) unapply_push_mode(data);
+        else if constexpr (std::is_same_v<T, PopMode>) unapply_pop_mode(data);
+        else if constexpr (std::is_same_v<T, SwitchMode>) apply_switch_mode(data);
+        else if constexpr (std::is_same_v<T, ModeCycle>) unapply_mode_cycle(data);
+        else if constexpr (std::is_same_v<T, ModeFeedback>) apply_mode_feedback(data);
+        else if constexpr (GC_IS_OPERATION(T, ChunkPermute)) unapply_chunk_permute(data);
+        else if constexpr (GC_IS_OPERATION(T, ChunkCascade)) unapply_chunk_cascade(data);
+        else if constexpr (GC_IS_OPERATION(T, Cascade)) unapply_cascade(data);
+        else if constexpr (GC_IS_OPERATION(T, Spiral)) unapply_spiral(data);
+        else if constexpr (GC_IS_OPERATION(T, Interleave)) unapply_interleave(data);
+        else if constexpr (GC_IS_OPERATION(T, Entangle)) unapply_entangle(data);
+        else if constexpr (GC_IS_OPERATION(T, FractalPermute)) unapply_fractal_permute(data);
+        else if constexpr (mixer_transform_traits<T>::kind == 1) apply_buffer_mixer<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 2) apply_dual_block_weave<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 3) apply_state_machine_mix<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 4) apply_loop_fusion<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 5) apply_block_resonance<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 6) apply_avalanche<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 7) apply_chaos_inject<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (mixer_transform_traits<T>::kind == 8) apply_instruction_cascade<typename mixer_transform_traits<T>::tuple>(data, true);
+        else if constexpr (std::is_same_v<T, ParallelScatter>) unapply_parallel_scatter(data);
+        else if constexpr (std::is_same_v<T, ParallelShuffle>) unapply_parallel_shuffle(data);
+        else if constexpr (std::is_same_v<T, ParallelDiffuse>) unapply_parallel_diffuse(data);
+        else if constexpr (std::is_same_v<T, NoiseWhite>) apply_noise_white(data);
+        else if constexpr (std::is_same_v<T, NoisePink>) apply_noise_pink(data);
+        else if constexpr (std::is_same_v<T, NoiseBrown>) apply_noise_brown(data);
+        else if constexpr (std::is_same_v<T, NoiseGaussian>) apply_noise_gaussian(data);
+        else if constexpr (std::is_same_v<T, NoiseImpulse>) apply_noise_impulse(data);
+        else if constexpr (std::is_same_v<T, NoiseQuantum>) apply_noise_quantum(data);
+        else if constexpr (std::is_same_v<T, NoiseAdaptive>) apply_noise_adaptive(data);
+        else if constexpr (std::is_same_v<T, NoiseStructured>) apply_noise_structured(data);
+        else if constexpr (std::is_same_v<T, NoiseChaotic>) apply_noise_chaotic(data);
+        else if constexpr (std::is_same_v<T, SpiralTransform>) unapply_spiral_transform(data);
+        else if constexpr (std::is_same_v<T, VoronoiTransform>) unapply_voronoi_transform(data);
+        else if constexpr (std::is_same_v<T, FractalTransform>) unapply_fractal_transform(data);
+        else if constexpr (std::is_same_v<T, MobiusTransform>) unapply_mobius_transform(data);
+        else if constexpr (std::is_same_v<T, HyperbolicTransform>) unapply_hyperbolic_transform(data);
+        else if constexpr (std::is_same_v<T, NestedSubdivide>) unapply_nested_subdivide(data);
+        else if constexpr (std::is_same_v<T, StripBandWeave>) unapply_strip_band_weave(data);
+        // NEW: same two branches, inverse direction. Draw order (salt then index)
+        // is identical to the forward pass, so the same Pool member is selected
+        // without any recorded schedule.
+        else if constexpr (is_pool<T>::value) {
+            const uint64_t salt = m_prng.generate_u64();
+            const size_t k = static_cast<size_t>(
+                m_prng.generate_range_u64(0, T::count - 1));
+            dispatch_pool<T>(data, k, /*inverse=*/true, salt);
+        }
+        else if constexpr (is_genetic_cipher<T>::value) {
+            const uint64_t salt = m_prng.generate_u64();
+            run_nested_cipher<T>(data, /*inverse=*/true, salt);
+        }
+        else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
+            T transform(m_settings.shape_distribution);
+            apply_transform(&transform, data, true);
+        }
+    }
 
-| Section | Contents |
-|---|---|
-| **h16** | `apply_operation` / `apply_reverse_operation` wrappers, both `_impl` dispatch chains, `op_token`, mode masks, `is_mode_operation`, `simulate_mode_operation`, `prepare_mode_history`, `run_forward` / `run_inverse` — **fix 3's `bulk_guard` wired in here** — `encrypt_ops` / `decrypt_ops` |
-| **h17** | `public:` section: `operation_count`, constructors/destructor, settings and password setters, ChaCha/PQC key management, `add_transform`, file input, streaming entry points, `encrypt`/`decrypt` family, `run_on_limbs`, `pad_to_minimum_size`, file I/O (`build_payload_from_pending_files`, `save_encrypted`, `load_encrypted`, `extract_*`), utility accessors, `clear()`, closing `GeneticCipher` alias, `} // namespace` and `#endif` |
+    // ========================================================================
+    // Per-operation keystream control
+    // ========================================================================
+    // op_token() is declared in h10 as a const member folding in m_pipeline_salt.
+    // It is deliberately NOT redeclared here.
 
-Three notes on this batch.
+    static constexpr uint64_t mode_mask_before = 0xA0761D6478BD642FULL;
+    static constexpr uint64_t mode_mask_after  = 0xE7037ED1A0B428DBULL;
 
-**Fix 7 is defensive, not behavioural.** Every `make_*_permutation` returns a full-length permutation, so `unapply_permutation` was already receiving `perm.size() == n`. The identity-initialisation matters only if a caller ever passes a short perm — and it matches `apply_permutation`'s documented contract that a short perm permutes the prefix and leaves the tail alone.
+    template<typename T>
+    static constexpr bool is_mode_operation =
+        std::is_same_v<T, PushMode> || std::is_same_v<T, PopMode> ||
+        std::is_same_v<T, SwitchMode> || std::is_same_v<T, ModeCycle> ||
+        std::is_same_v<T, ModeFeedback>;
 
-**The noise family assumes scalar width.** `flip_bit` does `1ULL << bit`, which would be undefined for `bit >= 64`. That is safe in the shipped design because `encrypt_container` routes any width above 64 through `run_on_limbs`, which re-views the container as `WORD64` before any operation runs. Calling `apply_noise_*` directly on a `BLOCK` container would break — worth an assertion if you ever expose those as public entry points.
+    // Replays only the mode-stack side effects, so decryption knows the stack
+    // shape at every stage without running the data transforms.
+    template<typename T, size_t Index>
+    void simulate_mode_operation() {
+        m_prng.reseed(op_token(Index));
+        if constexpr (std::is_same_v<T, PushMode>) {
+            m_mode_stack.push_back(random_mode(m_prng.generate_range_u64(0, ModeList::count - 1)));
+        } else if constexpr (std::is_same_v<T, PopMode>) {
+            (void)m_prng.generate_u64();
+            if (m_mode_stack.size() > 1) m_mode_stack.pop_back();
+        } else if constexpr (std::is_same_v<T, SwitchMode>) {
+            if (m_mode_stack.size() >= 2) {
+                const size_t i = m_prng.generate_range_u64(0, m_mode_stack.size() - 1);
+                std::swap(m_mode_stack.back(), m_mode_stack[i]);
+            }
+            (void)m_prng.generate_u64();
+        } else if constexpr (std::is_same_v<T, ModeCycle>) {
+            if (!m_mode_stack.empty()) {
+                const size_t shift = m_prng.generate_range_u64(0, m_mode_stack.size() - 1);
+                std::rotate(m_mode_stack.begin(), m_mode_stack.begin() + shift, m_mode_stack.end());
+            }
+        } else if constexpr (std::is_same_v<T, ModeFeedback>) {
+            const BitMode mode = random_mode(m_prng.generate_u64());
+            if (!m_mode_stack.empty()) m_mode_stack.back() = mode;
+        }
+        m_mode_history[Index + 1] = m_mode_stack;
+    }
 
-**`apply_transform` is the only virtual call in the pipeline.** Everything else resolves at compile time through the `if constexpr` chains in h16. The `ShapeTransform` subclasses reach it via `is_base_of_v<ShapeTransform, T>`, which is the last branch in both chains — so a type that matches nothing earlier and is not a `ShapeTransform` falls through silently. That is the failure mode I flagged for nested ciphers earlier; it is unchanged in this bug-fix revision.
+    template<size_t... Is>
+    void prepare_mode_history(std::index_sequence<Is...>) {
+        (simulate_mode_operation<std::tuple_element_t<Is, stage_groups>, Is>(), ...);
+    }
 
-Still uncompiled — no tool budget. Once h16–h17 are in place, the first run worth doing is `GeneticCipher<BitMode::BYTE, Scatter<>, Diffuse<>, Mix<>>` round-trip, which exercises fixes 1, 2, 3, 4 and 8 together.
+    template<typename T, size_t Index>
+    void run_forward(container_t& data) {
+        if constexpr (stealth_growth_traits<T>::is &&
+                      stealth_growth_traits<T>::pct != 0) {
+            // Structural: replaces the container, so it must never execute inside
+            // a bulk window or a mode-XOR wrapper.
+            m_prng.reseed(op_token(Index));
+            apply_operation<T>(data);
+        } else if constexpr (structural_transform_traits<T>::is) {
+            // Plugin structural category (compression and similar). Same rule.
+            m_prng.reseed(op_token(Index));
+            apply_operation<T>(data);
+        } else if constexpr (is_genetic_cipher<T>::value || is_pool<T>::value) {
+            // The child opens its own bulk windows. snapshot_segments,
+            // restore_segments, reinterpret_width, get_byte and set_byte all
+            // throw while a window is open, so the parent must not hold one.
+            m_prng.reseed(op_token(Index));
+            apply_operation<T>(data);
+        } else if constexpr (GC_IS_OPERATION(T, TransformPQC) ||
+                             GC_IS_OPERATION(T, TransformChaCha20Poly1305)) {
+            m_prng.reseed(op_token(Index));
+            apply_operation<T>(data);
+        } else {
+            // FIX: a throw between begin_bulk() and end_bulk() used to leave the
+            // window open forever, deadlocking every later operation. The guard
+            // always closes it. Note this prevents deadlock, not partial
+            // mutation: on exception the container holds a partially transformed
+            // stage and the caller should discard it.
+            container_t::bulk_guard guard(data);
+            if constexpr (is_mode_operation<T>) {
+                m_prng.reseed(op_token(Index));
+                apply_operation<T>(data);
+            } else if (m_mode_stack.size() > 1) {
+                const BitMode mode = current_mode();
+                m_prng.reseed(op_token(Index) ^ mode_mask_before);
+                apply_mode_xor(data, mode);
+                m_prng.reseed(op_token(Index));
+                apply_operation<T>(data);
+                m_prng.reseed(op_token(Index) ^ mode_mask_after);
+                apply_mode_xor(data, mode);
+            } else {
+                m_prng.reseed(op_token(Index));
+                apply_operation<T>(data);
+            }
+        }
+        m_mode_history[Index + 1] = m_mode_stack;
+    }
+
+    template<typename T, size_t Index>
+    void run_inverse(container_t& data) {
+        m_mode_stack = m_mode_history[Index + 1];
+        if constexpr (stealth_growth_traits<T>::is &&
+                      stealth_growth_traits<T>::pct != 0) {
+            m_prng.reseed(op_token(Index));
+            apply_reverse_operation<T>(data);
+        } else if constexpr (structural_transform_traits<T>::is) {
+            m_prng.reseed(op_token(Index));
+            apply_reverse_operation<T>(data);
+        } else if constexpr (is_genetic_cipher<T>::value || is_pool<T>::value) {
+            m_prng.reseed(op_token(Index));
+            apply_reverse_operation<T>(data);
+        } else if constexpr (GC_IS_OPERATION(T, TransformPQC) ||
+                             GC_IS_OPERATION(T, TransformChaCha20Poly1305)) {
+            m_prng.reseed(op_token(Index));
+            apply_reverse_operation<T>(data);
+        } else {
+            container_t::bulk_guard guard(data);
+            if constexpr (is_mode_operation<T>) {
+                m_prng.reseed(op_token(Index));
+                apply_reverse_operation<T>(data);
+            } else if (m_mode_stack.size() > 1) {
+                const BitMode mode = current_mode();
+                m_prng.reseed(op_token(Index) ^ mode_mask_after);
+                apply_mode_xor(data, mode);
+                m_prng.reseed(op_token(Index));
+                apply_reverse_operation<T>(data);
+                m_prng.reseed(op_token(Index) ^ mode_mask_before);
+                apply_mode_xor(data, mode);
+            } else {
+                m_prng.reseed(op_token(Index));
+                apply_reverse_operation<T>(data);
+            }
+        }
+        m_mode_stack = m_mode_history[Index];
+    }
+
+    // Driven by stage_groups, not by the raw Operations pack: a grouped run of
+    // nested ciphers is ONE stage. For a pack with no nested ciphers the
+    // partition is the identity, so indices and keystreams are unchanged.
+    template<size_t... Is>
+    void encrypt_ops(container_t& target, std::index_sequence<Is...>) {
+        (run_forward<std::tuple_element_t<Is, stage_groups>, Is>(target), ...);
+    }
+
+    template<size_t... Is>
+    void decrypt_ops(container_t& target, std::index_sequence<Is...>) {
+        // Inverses run last-to-first, and each reseed uses the token of the stage
+        // it is undoing - not the position it occupies in this pass.
+        ( run_inverse<std::tuple_element_t<stage_count - 1 - Is, stage_groups>,
+                      stage_count - 1 - Is>(target), ... );
+    }
+
+public:
+    // Handy for diagnostics and for sizing a progress bar.
+    static constexpr size_t operation_count = sizeof...(Operations);
+    using operation_list = std::tuple<Operations...>;
+
+    GeneticCipherT()
+        : m_data(m_settings.container_chunk_size, InitialMode),
+          m_current_encrypted_offset(0) {
+        m_settings.bit_mode = InitialMode;
+        m_mode_stack.push_back(InitialMode);
+    }
+
+    explicit GeneticCipherT(const EncryptionSettings& settings)
+        : m_settings(settings),
+          m_data(settings.container_chunk_size, settings.bit_mode),
+          m_current_encrypted_offset(0) {
+        m_mode_stack.push_back(m_settings.bit_mode);
+    }
+
+    ~GeneticCipherT() {
+        clear_chacha20_poly1305_key();
+        clear_chacha20_poly1305_aad();
+        if (m_output_stream.is_open()) m_output_stream.close();
+    }
+
+    // ========================================================================
+    // Configuration Methods
+    // ========================================================================
+    void set_settings(const EncryptionSettings& settings) { m_settings = settings; }
+    EncryptionSettings& settings() { return m_settings; }
+    const EncryptionSettings& settings() const { return m_settings; }
+
+    void set_password(const_byte_span password) {
+        m_user_password.assign(password.begin(), password.end());
+        m_prng.seed(m_user_password, m_electronic_password);
+    }
+    void set_password(const std::string& password) {
+        set_password({reinterpret_cast<const uint8_t*>(password.data()), password.size()});
+    }
+
+    void set_electronic_password(const_byte_span electronic_password) {
+        m_electronic_password.assign(electronic_password.begin(), electronic_password.end());
+        m_prng.seed(m_user_password, m_electronic_password);
+    }
+    void set_electronic_password(const std::string& electronic_password) {
+        set_electronic_password({reinterpret_cast<const uint8_t*>(electronic_password.data()),
+                                 electronic_password.size()});
+    }
+
+    void set_chacha20_poly1305_key(const_byte_span key) {
+        if (key.size() != m_chacha20_poly1305_key.size())
+            throw std::invalid_argument("ChaCha20-Poly1305 requires an exact 32-byte key");
+        OPENSSL_cleanse(m_chacha20_poly1305_key.data(), m_chacha20_poly1305_key.size());
+        std::copy(key.begin(), key.end(), m_chacha20_poly1305_key.begin());
+        m_has_chacha20_poly1305_key = true;
+    }
+    void set_chacha20_poly1305_key(const std::array<uint8_t, 32>& key) {
+        set_chacha20_poly1305_key(const_byte_span(key.data(), key.size()));
+    }
+    void clear_chacha20_poly1305_key() noexcept {
+        OPENSSL_cleanse(m_chacha20_poly1305_key.data(), m_chacha20_poly1305_key.size());
+        m_has_chacha20_poly1305_key = false;
+    }
+
+    // Optional external metadata authenticated as AEAD associated data. The exact
+    // same byte sequence must be configured on decryption.
+    void set_chacha20_poly1305_aad(const_byte_span aad) {
+        m_chacha20_poly1305_aad.assign(aad.begin(), aad.end());
+    }
+    void clear_chacha20_poly1305_aad() noexcept { m_chacha20_poly1305_aad.clear(); }
+
+    void set_pqc_public_key(pqc::PKey public_key) {
+        if (!public_key || EVP_PKEY_is_a(public_key.get(), "ML-KEM-1024") != 1)
+            throw std::invalid_argument("Expected an ML-KEM-1024 public key");
+        m_pqc_public_key = pqc::public_only_copy(public_key.get());
+    }
+
+    void set_pqc_private_key(pqc::PKey private_key) {
+        if (!private_key || EVP_PKEY_is_a(private_key.get(), "ML-KEM-1024") != 1)
+            throw std::invalid_argument("Expected an ML-KEM-1024 private key");
+        pqc::PKeyCtx ctx(EVP_PKEY_CTX_new_from_pkey(nullptr, private_key.get(), nullptr));
+        pqc::require(bool(ctx), "ML-KEM private-key validation context creation failed");
+        const int result = EVP_PKEY_private_check(ctx.get());
+        if (result == 0) {
+            ERR_clear_error();
+            throw std::invalid_argument("Expected an ML-KEM-1024 private key");
+        }
+        pqc::require(result == 1, "ML-KEM private-key validation failed");
+        m_pqc_private_key = std::move(private_key);
+    }
+
+    void set_pqc_keypair(pqc::KeyPair keypair) {
+        set_pqc_public_key(std::move(keypair.public_key));
+        set_pqc_private_key(std::move(keypair.private_key));
+    }
+
+    // Custom transforms run AFTER the pipeline on encrypt and BEFORE the inverse
+    // pipeline on decrypt. That ordering is wrong for compression, which must
+    // precede encryption; use the structural_transform_traits category instead.
+    void add_transform(std::unique_ptr<ShapeTransform> transform) {
+        m_custom_transforms.push_back(std::move(transform));
+    }
+    void clear_transforms() { m_custom_transforms.clear(); }
+
+    // ========================================================================
+    // File Input Methods for Streaming
+    // ========================================================================
+    void add_input_file(const std::string& filename) {
+        if (!fs::exists(filename))
+            throw std::runtime_error("File does not exist: " + filename);
+        if (m_settings.chunk_size == 0)
+            throw std::invalid_argument("Input chunk size cannot be zero");
+
+        PendingFileInfo info;
+        info.filename        = fs::path(filename).filename().string();
+        info.original_path   = filename;
+        info.file_size       = fs::file_size(filename);
+        info.bytes_processed = 0;
+        info.total_chunks    = (info.file_size + m_settings.chunk_size - 1) / m_settings.chunk_size;
+        info.file_hash       = 0;
+        info.access_mode     = m_settings.file_access_mode;
+        info.next_chunk_index = 0;
+
+        std::ifstream file(filename, std::ios::binary);
+        if (file.is_open()) {
+            uint64_t hash = 0x9e3779b97f4a7c15ULL;
+            char buffer[4096];
+            // read() stops at the last full block, so a trailing partial block
+            // must be folded in too or the hash misses the file tail.
+            while (file.read(buffer, sizeof(buffer)) || file.gcount() > 0) {
+                std::streamsize got = file.gcount();
+                for (std::streamsize i = 0; i < got; ++i) {
+                    hash = (hash ^ static_cast<uint8_t>(buffer[i])) * 0x9e3779b97f4a7c15ULL;
+                    hash = std::rotl(hash, 13);
+                }
+                if (got < static_cast<std::streamsize>(sizeof(buffer))) break;
+            }
+            info.file_hash = hash;
+            file.close();
+        }
+        m_pending_files[filename] = info;
+    }
+
+    void add_input_files(const std::vector<std::string>& filenames) {
+        for (const auto& filename : filenames) add_input_file(filename);
+    }
+    void remove_input_file(const std::string& filename) {
+        auto it = m_pending_files.find(filename);
+        if (it != m_pending_files.end()) m_pending_files.erase(it);
+    }
+    void clear_input_files() { m_pending_files.clear(); }
+
+    // ========================================================================
+    // Streaming Encryption / Decryption
+    // ========================================================================
+    // Both write and read the same directory-first archive layout as
+    // save_encrypted() / load_encrypted().
+    void encrypt_streaming(const std::string& output_filename,
+                           std::function<void(float)> progress_callback = nullptr) {
+        if (m_pending_files.empty() && m_data.element_count() == 0)
+            throw std::runtime_error("No input files to encrypt");
+        if (progress_callback) progress_callback(0.0f);
+        save_encrypted(output_filename);
+        if (progress_callback) progress_callback(1.0f);
+    }
+
+    void decrypt_streaming(const std::string& input_filename,
+                           const std::string& output_directory,
+                           std::function<void(float)> progress_callback = nullptr) {
+        if (progress_callback) progress_callback(0.0f);
+        load_encrypted(input_filename);
+        extract_all_files(output_directory);
+        if (progress_callback) progress_callback(1.0f);
+    }
+
+    // ========================================================================
+    // Traditional In-Memory Encryption / Decryption
+    // ========================================================================
+    container_t encrypt() {
+        encrypt_in_place();
+        return m_data.clone();
+    }
+
+    // Wide elements (a multiple of 64 bits, i.e. 128) are processed as 64-bit
+    // limbs: the container is re-viewed as WORD64 (high limb first, no copy), the
+    // normal pipeline runs, and the original width is restored afterwards.
+    template<typename Fn>
+    void run_on_limbs(container_t& target, bool pad, Fn&& fn) {
+        const BitMode wide = target.global_mode();
+        if (bit_mode_to_size(wide) % MAX_SCALAR_BITS != 0)
+            throw std::invalid_argument(
+                "Elements wider than 64 bits must be a multiple of 64 bits (use 128)");
+        if (pqc_transform_count != 0 || chacha_aead_count != 0)
+            throw std::logic_error(
+                "Authenticated-encryption terminal stages support scalar (<= 64-bit) modes only");
+        if (target.element_count() == 0)
+            throw std::runtime_error(pad ? "No data to encrypt" : "No data to decrypt");
+        (void)pad;
+        target.reinterpret_width(BitMode::WORD64);
+        struct Restore {
+            container_t& t; BitMode mode;
+            ~Restore() { try { t.reinterpret_width(mode); } catch (...) {} }
+        } restore{target, wide};
+        fn(target);
+    }
+
+    void encrypt_container(container_t& target) {
+        if (bit_mode_to_size(target.global_mode()) > MAX_SCALAR_BITS) {
+            run_on_limbs(target, true, [this](container_t& t) { encrypt_container(t); });
+            return;
+        }
+        if (target.element_count() == 0)
+            throw std::runtime_error("No data to encrypt");
+        if constexpr (pqc_transform_count != 0 || chacha_aead_count != 0) {
+            if (!m_custom_transforms.empty())
+                throw std::logic_error(
+                    "Terminal AEAD stages cannot be combined with custom shape transforms");
+        }
+
+        m_mode_stack.assign(1, target.global_mode());
+        m_mode_history[0] = m_mode_stack;
+
+        // Preserve the caller's logical length for the authenticated envelope.
+        // Trimming is delayed until every inverse operation has completed.
+        if constexpr (chacha_aead_count != 0)
+            m_chacha_original_element_count = target.element_count();
+
+        // Pad BEFORE the operations run. Padding afterwards would change the
+        // element count between encryption and decryption, and every
+        // length-aware operation would invert against the wrong geometry.
+        if constexpr (chacha_aead_count != 0)
+            pad_to_minimum_size(target);
+
+        encrypt_ops(target, std::make_index_sequence<stage_count>{});
+
+        for (size_t k = 0; k < m_custom_transforms.size(); ++k) {
+            m_prng.reseed(op_token(0x10000 + k));
+            apply_transform(m_custom_transforms[k].get(), target, false);
+        }
+    }
+
+    void encrypt_in_place() { encrypt_container(m_data); }
+
+    void pad_to_minimum_size(container_t& target) {
+        size_t current_size = target.total_bytes();
+        if (current_size >= m_settings.minimum_encrypted_size) return;
+        size_t needed_bytes = m_settings.minimum_encrypted_size - current_size;
+        size_t bits_per_element = bit_mode_to_size(target.global_mode());
+        if (bits_per_element == 0 ||
+            needed_bytes > (std::numeric_limits<size_t>::max() - (bits_per_element - 1)) / 8)
+            throw std::length_error("Padding element count overflows size_t");
+        if (bits_per_element == 0 || needed_bytes > std::numeric_limits<size_t>::max() / 8)
+            throw std::length_error("Padding size overflow");
+        const size_t needed_bits = needed_bytes * 8;
+        size_t needed_elements = needed_bits / bits_per_element +
+                                 (needed_bits % bits_per_element != 0 ? 1 : 0);
+        if (needed_elements == 0) return;
+        target.append_zero_elements(needed_elements);
+    }
+
+    container_t encrypt(const container_t& data) {
+        m_data.copy_from(data);
+        return encrypt();
+    }
+
+    container_t decrypt() {
+        decrypt_in_place();
+        return m_data.clone();
+    }
+
+    void decrypt_container(container_t& target) {
+        if (bit_mode_to_size(target.global_mode()) > MAX_SCALAR_BITS) {
+            run_on_limbs(target, false, [this](container_t& t) { decrypt_container(t); });
+            return;
+        }
+        if (target.element_count() == 0)
+            throw std::runtime_error("No data to decrypt");
+
+        if constexpr (pqc_transform_count != 0 || chacha_aead_count != 0) {
+            if (!m_custom_transforms.empty())
+                throw std::logic_error(
+                    "Terminal AEAD stages cannot be combined with custom shape transforms");
+            if constexpr (pqc_transform_count != 0) open_pqc_container(target);
+            else open_chacha_container(target);
+        }
+
+        m_mode_stack.assign(1, target.global_mode());
+        m_mode_history[0] = m_mode_stack;
+        prepare_mode_history(std::make_index_sequence<stage_count>{});
+
+        for (size_t k = m_custom_transforms.size(); k-- > 0;) {
+            m_prng.reseed(op_token(0x10000 + k));
+            apply_transform(m_custom_transforms[k].get(), target, true);
+        }
+
+        decrypt_ops(target, std::make_index_sequence<stage_count>{});
+
+        if constexpr (chacha_aead_count != 0) {
+            if (m_chacha_original_element_count == 0 ||
+                m_chacha_original_element_count > target.element_count())
+                throw std::runtime_error("Invalid authenticated original element count");
+            auto values = target.to_elements();
+            values.resize(m_chacha_original_element_count);
+            container_t trimmed(m_settings.container_chunk_size, target.global_mode());
+            if (!values.empty()) trimmed.append_elements(values.data(), values.size());
+            target = std::move(trimmed);
+        }
+    }
+
+    void decrypt_in_place() { decrypt_container(m_data); }
+
+    container_t decrypt(const container_t& data) {
+        m_data.copy_from(data);
+        return decrypt();
+    }
+
+    // ========================================================================
+    // File I/O with Directory Support
+    // ========================================================================
+    // Concatenate the queued input files into m_data in a deterministic order and
+    // record each file's byte range, so extraction can slice the payload apart.
+    void build_payload_from_pending_files() {
+        if (m_pending_files.empty()) return;
+        std::vector<std::string> order;
+        order.reserve(m_pending_files.size());
+        for (const auto& [key, info] : m_pending_files) order.push_back(key);
+        std::sort(order.begin(), order.end(),
+                  [this](const std::string& a, const std::string& b) {
+            const auto& ia = m_pending_files.at(a);
+            const auto& ib = m_pending_files.at(b);
+            if (m_settings.file_access_mode == FileAccessMode::PRIORITY_BASED &&
+                ia.file_size != ib.file_size)
+                return ia.file_size > ib.file_size;
+            return ia.filename < ib.filename;
+        });
+
+        uint64_t offset = 0;
+        for (const auto& key : order) {
+            auto& info = m_pending_files.at(key);
+            std::ifstream in(info.original_path, std::ios::binary);
+            if (!in.is_open())
+                throw std::runtime_error("Cannot open input file: " + info.original_path);
+            std::vector<uint8_t> bytes(static_cast<size_t>(info.file_size));
+            if (!bytes.empty()) {
+                in.read(reinterpret_cast<char*>(bytes.data()),
+                        static_cast<std::streamsize>(bytes.size()));
+                bytes.resize(static_cast<size_t>(in.gcount()));
+            }
+            in.close();
+            m_data.append_bytes(bytes.data(), bytes.size());
+            m_directory.add_file(info.filename, bytes.size(), offset, bytes.size(),
+                                 info.file_hash, m_settings.bit_mode, info.access_mode);
+            offset += bytes.size();
+        }
+        m_pending_files.clear();
+    }
+
+    void save_encrypted(const std::string& filename) {
+        build_payload_from_pending_files();
+        if (m_data.element_count() == 0)
+            throw std::runtime_error("No data to encrypt");
+        encrypt_in_place();
+
+        auto bytes    = m_data.to_bytes();
+        auto dir_data = m_directory.serialize();
+        std::ofstream file(filename, std::ios::binary);
+        if (!file.is_open())
+            throw std::runtime_error("Cannot create output file: " + filename);
+        uint64_t dir_size = dir_data.size();
+        file.write(reinterpret_cast<const char*>(&dir_size), sizeof(dir_size));
+        file.write(reinterpret_cast<const char*>(dir_data.data()),
+                   static_cast<std::streamsize>(dir_data.size()));
+        file.write(reinterpret_cast<const char*>(bytes.data()),
+                   static_cast<std::streamsize>(bytes.size()));
+        if (!file) throw std::runtime_error("Failed writing encrypted archive");
+        file.close();
+        if (!file) throw std::runtime_error("Failed closing encrypted archive");
+    }
+
+    void load_encrypted(const std::string& filename) {
+        std::ifstream file(filename, std::ios::binary);
+        if (!file.is_open()) throw std::runtime_error("Cannot open file: " + filename);
+        file.seekg(0, std::ios::end);
+        std::streamoff file_size = file.tellg();
+        file.seekg(0, std::ios::beg);
+        if (file_size < static_cast<std::streamoff>(sizeof(uint64_t)))
+            throw std::runtime_error("Not a genetic_cipher archive: " + filename);
+
+        uint64_t dir_size;
+        file.read(reinterpret_cast<char*>(&dir_size), sizeof(dir_size));
+        // dir_size comes from the file: refuse anything that does not fit inside
+        // it instead of trying to allocate it.
+        if (dir_size > static_cast<uint64_t>(file_size) - sizeof(uint64_t))
+            throw std::runtime_error("Not a genetic_cipher archive: " + filename);
+
+        std::vector<uint8_t> dir_data(static_cast<size_t>(dir_size));
+        file.read(reinterpret_cast<char*>(dir_data.data()),
+                  static_cast<std::streamsize>(dir_size));
+        if (!file) throw std::runtime_error("Not a genetic_cipher archive: " + filename);
+        m_directory.deserialize(dir_data);
+
+        size_t total_size = static_cast<size_t>(file_size);
+        size_t data_size  = total_size - sizeof(dir_size) - dir_size;
+        file.seekg(sizeof(dir_size) + dir_size, std::ios::beg);
+        std::vector<uint8_t> buffer(data_size);
+        file.read(reinterpret_cast<char*>(buffer.data()), data_size);
+        file.close();
+
+        m_data.clear();
+        m_data.append_bytes(buffer.data(), buffer.size());
+    }
+
+    void extract_all_files(const std::string& output_dir) {
+        fs::create_directories(output_dir);
+        container_t plain;
+        plain.copy_from(m_data);
+        decrypt_container(plain);        // never mutates m_data, so repeats are safe
+
+        for (const auto& filename : m_directory.list_files()) {
+            auto entry = m_directory.get_file(filename);
+            const fs::path rel(filename);
+            if (filename.empty() || rel.is_absolute() || rel.has_parent_path() ||
+                filename.find('\\') != std::string::npos)
+                throw std::runtime_error("Unsafe archive filename");
+            const uint64_t payload_size = plain.total_bytes();
+            if (entry.encrypted_offset > payload_size ||
+                entry.original_size > payload_size - entry.encrypted_offset)
+                throw std::runtime_error("Archive file range exceeds payload");
+            std::vector<uint8_t> file_data;
+            file_data.reserve(static_cast<size_t>(entry.original_size));
+            for (uint64_t i = 0; i < entry.original_size; ++i)
+                file_data.push_back(plain.get_byte(
+                    static_cast<size_t>(entry.encrypted_offset + i)));
+            std::string out_path = (fs::path(output_dir) / filename).string();
+            std::ofstream out_file(out_path, std::ios::binary);
+            out_file.write(reinterpret_cast<const char*>(file_data.data()),
+                           static_cast<std::streamsize>(file_data.size()));
+            out_file.close();
+        }
+    }
+
+    void extract_file(const std::string& filename, const std::string& output_path) {
+        auto entry = m_directory.get_file(filename);
+        if (output_path.empty()) {
+            const fs::path rel(filename);
+            if (filename.empty() || rel.is_absolute() || rel.has_parent_path() ||
+                filename.find('\\') != std::string::npos)
+                throw std::runtime_error("Unsafe archive filename");
+        }
+        container_t plain;
+        plain.copy_from(m_data);
+        decrypt_container(plain);
+        std::vector<uint8_t> file_data;
+        file_data.reserve(static_cast<size_t>(entry.original_size));
+        for (uint64_t i = 0; i < entry.original_size; ++i)
+            file_data.push_back(plain.get_byte(
+                static_cast<size_t>(entry.encrypted_offset + i)));
+        std::string out_path = output_path.empty() ? filename : output_path;
+        std::ofstream out_file(out_path, std::ios::binary);
+        out_file.write(reinterpret_cast<const char*>(file_data.data()),
+                       static_cast<std::streamsize>(file_data.size()));
+        out_file.close();
+    }
+
+    // ========================================================================
+    // Utility Methods
+    // ========================================================================
+    container_t& data() { return m_data; }
+    const container_t& data() const { return m_data; }
+    DirectoryManager& directory() { return m_directory; }
+    const DirectoryManager& directory() const { return m_directory; }
+
+    void clear() {
+        clear_chacha20_poly1305_key();
+        clear_chacha20_poly1305_aad();
+        m_chacha_original_element_count = 0;
+        m_data.clear();
+        m_custom_transforms.clear();
+        m_mode_stack.clear();
+        m_mode_stack.push_back(m_settings.bit_mode);
+        m_directory.clear();
+        m_pending_files.clear();
+        m_current_encrypted_offset = 0;
+        m_pipeline_salt = 0;
+        m_nest_depth    = 0;
+    }
+};  // end GeneticCipherT
+
+// Original spelling, default mode list:
+//   GeneticCipher<BitMode::BYTE, Scatter<>, Diffuse<>, Mix<>>
+template<BitMode InitialMode = BitMode::BYTE, typename... Operations>
+using GeneticCipher = GeneticCipherT<DefaultBitModes, InitialMode, Operations...>;
+
+// ============================================================================
+// Standalone genetic pool
+// ============================================================================
+// Each member runs against the pool's shared container. Width re-views that
+// container for the duration of the member call; reinterpret_width requires one
+// width to divide the other, so BYTE<->NIBBLE is legal and BYTE<->13-bit throws.
+template<typename Cipher, BitMode Width = BitMode::BYTE>
+struct pool_member_t {
+    using cipher = Cipher;
+    static constexpr BitMode width = Width;
+};
+
+struct pool_width_view {
+    container_t& c;
+    BitMode orig;
+    pool_width_view(container_t& cc, BitMode want) : c(cc), orig(cc.global_mode()) {
+        if (orig != want) c.reinterpret_width(want);
+    }
+    ~pool_width_view() { if (c.global_mode() != orig) c.reinterpret_width(orig); }
+    pool_width_view(const pool_width_view&) = delete;
+    pool_width_view& operator=(const pool_width_view&) = delete;
+};
+
+template<typename... Members>
+class genetic_pool_t {
+    static_assert(sizeof...(Members) > 0, "genetic_pool_t needs members");
+    static constexpr size_t N = sizeof...(Members);
+
+    std::tuple<typename Members::cipher...> m_members;
+    container_t        m_data;
+    EncryptionSettings m_settings;
+    std::mt19937_64    m_rng;
+    uint64_t           m_seed;
+    size_t m_min_run = 1, m_max_run = 4;
+    size_t m_active = 0, m_remaining = 0;
+
+    // The selection schedule depends on the pool's own PRNG across rounds, so it
+    // must be recorded and replayed in reverse. (The in-pipeline Pool<> tag needs
+    // no record: its selection comes from the stage-reseeded cipher PRNG.)
+    struct run_record { size_t member, rounds; };
+    std::vector<run_record> m_history;
+
+    template<size_t I>
+    static void run_member(genetic_pool_t& self, size_t rounds, bool fwd) {
+        using M = std::tuple_element_t<I, std::tuple<Members...>>;
+        auto& m = std::get<I>(self.m_members);
+        m.settings() = self.m_settings;
+        pool_width_view view(self.m_data, M::width);
+        for (size_t r = 0; r < rounds; ++r) {
+            if (fwd) m.encrypt_container(self.m_data);
+            else     m.decrypt_container(self.m_data);
+        }
+    }
+
+    template<size_t... Is>
+    void dispatch(std::index_sequence<Is...>, size_t idx, size_t rounds, bool fwd) {
+        using Fn = void (*)(genetic_pool_t&, size_t, bool);
+        static constexpr Fn table[] = { &run_member<Is>... };
+        if (idx >= N) throw std::logic_error("genetic_pool_t: member index out of range");
+        table[idx](*this, rounds, fwd);
+    }
+
+    void select_next() {
+        m_active    = size_t(m_rng() % N);
+        m_remaining = m_min_run + size_t(m_rng() % (m_max_run - m_min_run + 1));
+    }
+
+    template<size_t I>
+    void seed_one(const std::string& pw, const std::string& ep) {
+        auto& m = std::get<I>(m_members);
+        m.settings() = m_settings;
+        m.set_password(pw);
+        m.set_electronic_password(ep);
+    }
+    template<size_t... Is>
+    void seed_all(const std::string& pw, const std::string& ep, std::index_sequence<Is...>) {
+        (seed_one<Is>(pw, ep), ...);
+    }
+
+public:
+    explicit genetic_pool_t(uint64_t seed = 0x9E3779B97F4A7C15ULL)
+        : m_data(4096, BitMode::BYTE), m_rng(seed), m_seed(seed) {}
+
+    EncryptionSettings& settings() { return m_settings; }
+    const EncryptionSettings& settings() const { return m_settings; }
+    container_t& data() { return m_data; }
+    const container_t& data() const { return m_data; }
+    static constexpr size_t size() { return N; }
+    size_t selected() const { return m_active; }
+
+    genetic_pool_t& container_width(BitMode m) {
+        m_data.reinterpret_width(m);
+        m_settings.bit_mode = m;
+        return *this;
+    }
+    genetic_pool_t& run_range(size_t lo, size_t hi) {
+        m_min_run = lo ? lo : 1;
+        m_max_run = hi < m_min_run ? m_min_run : hi;
+        return *this;
+    }
+    genetic_pool_t& passwords(const std::string& pw, const std::string& ep) {
+        seed_all(pw, ep, std::make_index_sequence<N>{});
+        return *this;
+    }
+
+    // Reseeds selection but PRESERVES the recorded schedule, so
+    // extract() -> load() -> decrypt() can replay it. encrypt() clears it.
+    void load(const container_t& src) {
+        m_data.copy_from(src);
+        m_rng.seed(m_seed);
+        m_active = 0; m_remaining = 0;
+    }
+    container_t extract() const { return m_data.clone(); }
+
+    void encrypt(size_t rounds) {
+        m_history.clear();
+        size_t done = 0;
+        while (done < rounds) {
+            if (!m_remaining) select_next();
+            const size_t chunk = std::min(rounds - done, m_remaining);
+            m_history.push_back({m_active, chunk});
+            dispatch(std::make_index_sequence<N>{}, m_active, chunk, true);
+            done += chunk; m_remaining -= chunk;
+        }
+    }
+
+    void decrypt(size_t rounds) {
+        if (m_history.empty())
+            throw std::logic_error("genetic_pool_t: no schedule to replay");
+        size_t done = 0;
+        for (size_t k = m_history.size(); k-- > 0 && done < rounds;) {
+            const auto& r = m_history[k];
+            const size_t chunk = std::min(rounds - done, r.rounds);
+            m_active = r.member;
+            dispatch(std::make_index_sequence<N>{}, r.member, chunk, false);
+            done += chunk;
+        }
+    }
+};
+
+} // namespace genetic_cipher
+
+#endif // GENETIC_CIPHER_HPP
