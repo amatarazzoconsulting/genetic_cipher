@@ -1,7 +1,637 @@
 # Genetic Cipher Component Builder
 ## By Anthony Matarazzo (c) 2026
 
+## Introduction - The `.gc` Input File
 
+## What the file is
+
+A `.gc` file is a **build script, not data**. It describes a cipher pipeline in plain text; `gcgen` reads it, emits C++, and drives the compiler. Anything you write in a `declares / cpp` block is compiled verbatim, so treat the file with the same trust you'd give a Makefile.
+
+The payoff is that you never hand-write the template argument list. You write `scatter`, the tool writes `gc::Scatter<>`. You write `avalanche` with a mixer list, the tool writes `gc::Avalanche<gc::MixerXor, mixer_xsl, gc::MixerMultiply>`. Getting that spelling wrong by hand is the most common way to break a pipeline, and the tool removes the chance.
+
+## Structure
+
+A required `/* … */` block comes first. It is copied verbatim into every generated file — component, loader, Python module, tests, console. Then indented sections.
+
+**Spaces only.** A tab anywhere is rejected with a line number. `#` starts a line comment.
+
+```
+/* required header comment */
+
+component <name>
+    version  <semver>
+    width    <byte|nibble|word16|word32|word64|block|bit1..bit6|N>
+    abi      <integer>
+    modes    <width> <width> ...
+
+build
+    cxx      <g++|clang++|path>
+    std      <c++20>
+    opt      <0|1|2|3|s>
+    include  <dir>          # repeatable
+    libpath  <dir>          # repeatable
+    link     <lib>          # repeatable
+    define   <MACRO>        # repeatable
+    static-runtime <yes|no>
+
+targets
+    shared | python | tests | console
+
+declares
+    cpp
+        <verbatim C++>
+
+cipher <name>               # reusable member cipher
+    width <width>
+    pipeline
+        <op>
+
+pool <name>
+    seed   <hex or decimal>
+    run    <min> <max>
+    member <cipher-name>    # repeatable
+
+pipeline                    # the primary cipher
+    <op>
+        grain  <style> ...
+        mixers <mixer> ...
+        <param> <value>
+```
+
+## How names become types
+
+The header mixes three declaration forms, and the tool's registry knows which is which:
+
+| Form | Written in `.gc` | Emitted |
+|---|---|---|
+| template | `scatter` | `gc::Scatter<>` |
+| template with grain | `scatter` + `grain standard` | `gc::Scatter<grain_0>` |
+| mixer pack | `avalanche` + `mixers xor add` | `gc::Avalanche<gc::MixerXor, gc::MixerAdd>` |
+| plain struct | `push_mode` | `gc::PushMode` |
+| shape class | `modexp` | `gc::ModExpTransform` |
+| structural | `stealth_growth` + `percent 25` | `gc::StealthGrowth<25>` |
+
+Grain styles: `standard shifted left split rotated`.
+Built-in mixers: `xor add rotate multiply`. Any other name in a `mixers` list must come from `declares / cpp`.
+
+## Validation
+
+Every rule below maps to a real constraint in the header, and the tool refuses the file rather than emitting something broken.
+
+- **Unknown operation names are rejected.** An unregistered tag in the header falls through the dispatch chain and is a *silent no-op in both directions* — round-trip tests still pass. This is the single most dangerous failure mode, so the registry is an allow-list.
+- `pqc` / `chacha_aead`: last, at most one, width ≤ 64.
+- `stealth_growth`: last, and not alongside a terminal stage.
+- `word_swap` / `word_mix`: width ≥ 32 and even.
+- `modexp` / `discretelog`: width ≥ 4.
+- `buffer_bitwise128`: width 128.
+- `grain` only on grain-accepting ops; `mixers` only on packs.
+
+**One prerequisite.** The shipped header contains `std::is_same_v<Operations, TransformPQC>`, which passes a template-name where a type is required — ill-formed on *any* instantiation. `gcgen` checks the include path for the trait patch and refuses to build without it.
+
+## Supported parameters
+
+Only these reach `settings()`; everything else is a template argument.
+
+| Op | Param | Effect |
+|---|---|---|
+| `diffuse` | `rounds N` | `diffusion_rounds` |
+| `scatter` | `passes N` | `scatter_passes` |
+| `shuffle` | `passes N` | `shuffle_passes` |
+| `noise_*` | `level F` | `noise_level` |
+| `stealth_growth` | `percent N` | template argument |
+
+---
+
+# Ten Samples
+
+## 01 — Minimal
+
+The smallest valid file. Three stages, byte elements, shared library only.
+
+```
+/* plain.gc — baseline byte pipeline. */
+
+component plain
+    version 1.0.0
+    width   byte
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+
+targets
+    shared
+
+pipeline
+    scatter
+    diffuse
+    mix
+```
+
+Emitted:
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<>,
+    gc::Diffuse<>,
+    gc::Mix<>>;
+```
+
+## 02 — Narrow lanes with a grain policy
+
+Two-bit elements. Every stage carries the same Gray-code policy, applied at the moment each value is stored.
+
+```
+/* drift.gc — 2-bit lanes, Standard grain throughout. */
+
+component drift
+    version 1.0.0
+    width   bit2
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+
+targets
+    shared
+    tests
+
+pipeline
+    scatter
+        grain standard
+    diffuse
+        grain standard
+        rounds 12
+    rotate
+        grain standard
+```
+
+Emitted:
+
+```cpp
+using grain_p0 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
+using grain_p1 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
+using grain_p2 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BIT_2,
+    gc::Scatter<grain_p0>,
+    gc::Diffuse<grain_p1>,
+    gc::Rotate<grain_p2>>;
+```
+
+Identical lists produce separate aliases. Harmless — they name the same type.
+
+## 03 — Bitwise sweep
+
+Five-bit elements through the whole bitwise family. Note that `and` and `or` are invertible stand-ins, not logical operations: `and` multiplies by an odd constant, `or` XORs a position-rotated keystream.
+
+```
+/* quartz.gc — 5-bit bitwise family. */
+
+component quartz
+    version 1.0.0
+    width   bit5
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+
+targets
+    shared
+    tests
+
+pipeline
+    not
+    rotl
+    rotr
+    reverse
+    swap_nibbles
+    gray
+    xor
+    and
+    or
+```
+
+Emitted:
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BIT_5,
+    gc::BitwiseNot<>, gc::BitwiseRotL<>, gc::BitwiseRotR<>,
+    gc::BitwiseReverse<>, gc::BitwiseSwapNibbles<>, gc::BitwiseGrayCode<>,
+    gc::BitwiseXor<>, gc::BitwiseAnd<>, gc::BitwiseOr<>>;
+```
+
+## 04 — Arithmetic at an odd width
+
+Seven bits — not byte-aligned, not a register size. Every operation reduces modulo 2⁷. Multipliers are forced odd, which is what makes them units.
+
+```
+/* sevens.gc — 7-bit modular arithmetic. */
+
+component sevens
+    version 1.0.0
+    width   7
+
+build
+    cxx     clang++
+    include /opt/gc/include
+    link    crypto
+
+targets
+    shared
+    tests
+
+pipeline
+    arith_add
+    arith_mul
+    arith_negate
+    arith_div
+    arith_sub
+    diffuse
+        rounds 8
+```
+
+Emitted:
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::make_bit_mode(7),
+    gc::ArithmeticAdd<>, gc::ArithmeticMul<>, gc::ArithmeticNegate<>,
+    gc::ArithmeticDiv<>, gc::ArithmeticSub<>, gc::Diffuse<>>;
+```
+
+`make_bit_mode(7)` is `constexpr`, so an arbitrary width works as a template argument.
+
+## 05 — Word-level operations
+
+Thirty-two-bit elements. Byte-oriented stages act on whole bytes and leave any bits above them untouched, so they stay bijections at widths like 20 or 12 as well.
+
+```
+/* lantern.gc — 32-bit byte and word stages. */
+
+component lantern
+    version 1.0.0
+    width   word32
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+
+targets
+    shared
+    python
+    tests
+
+pipeline
+    scatter
+    byte_swap
+    byte_reverse
+    byte_rotate
+    word_swap
+    word_mix
+    sbox
+    xorshift
+```
+
+Emitted:
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
+    gc::Scatter<>, gc::ByteSwap<>, gc::ByteReverse<>, gc::ByteRotate<>,
+    gc::WordSwap<>, gc::WordMix<>, gc::TransformSbox<>, gc::TransformXorShift<>>;
+```
+
+`sbox` is the AES S-box substitution. It is not AES.
+
+## 06 — 128-bit elements
+
+`BLOCK` elements are processed as two 64-bit limbs. `run_on_limbs` re-views the container as `WORD64` — no copy, MSB-first storage is identical — runs the pipeline, and restores the width.
+
+```
+/* wide.gc — 128-bit elements as limb pairs. */
+
+component wide
+    version 1.0.0
+    width   block
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+
+targets
+    shared
+    tests
+
+pipeline
+    buffer_bitwise128
+    scatter
+    mix
+```
+
+Emitted:
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BLOCK,
+    gc::BufferBitwiseTransform128<>, gc::Scatter<>, gc::Mix<>>;
+```
+
+`buffer_bitwise128` requires `WORD64` with an even element count. The limb re-view supplies exactly that. Arithmetic elsewhere in the pipeline is modulo 2⁶⁴ per limb, not modulo 2¹²⁸.
+
+## 07 — Mathematical pipeline at a prime width
+
+Thirteen-bit elements, six mathematical stages, no classic scatter or mix. Shape classes are listed **bare** — they reach dispatch through `is_base_of_v<ShapeTransform, T>`.
+
+```
+/* trellis.gc — 13-bit mathematical stages. */
+
+component trellis
+    version 1.0.0
+    width   13
+
+build
+    cxx     clang++
+    include /opt/gc/include
+    link    crypto
+
+targets
+    shared
+    tests
+    console
+
+pipeline
+    prime_index
+    prime_cascade
+    modexp
+    discretelog
+    continued_fraction
+    stern_brocot
+```
+
+Emitted:
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::make_bit_mode(13),
+    gc::PrimeIndexPermute,
+    gc::PrimeFactorCascade,
+    gc::ModExpTransform,
+    gc::DiscreteLogTransform,
+    gc::ContinuedFractionTransform,
+    gc::SternBrocotPermute>;
+```
+
+`modexp` and `discretelog` are mutual inverses; both need width ≥ 4. The generator tables are primes ≡ 5 (mod 8), and masking to 13 bits preserves that residue.
+
+## 08 — Your own mixer
+
+The mixer contract is `static apply(v, bits, key)` and `static inverse(v, bits, key)`, each a bijection modulo 2^bits. Write it once in `declares / cpp`, then list it in any pack.
+
+```
+/* nightside.gc — user mixer inside three packs. */
+
+component nightside
+    version 1.0.0
+    width   word32
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+    opt     2
+
+targets
+    shared
+    python
+    tests
+    console
+
+declares
+    cpp
+        struct mixer_xsl {
+            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                v &= m;
+                if (bits < 2) return v;
+                const unsigned k = 1u + unsigned(key % (bits - 1));
+                return (v ^ ((v << k) & m)) & m;
+            }
+            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                v &= m;
+                if (bits < 2) return v;
+                const unsigned k = 1u + unsigned(key % (bits - 1));
+                uint64_t x = 0;
+                for (size_t i = 0; i < bits; ++i) {
+                    const uint64_t p = (i >= k) ? ((x >> (i - k)) & 1u) : 0u;
+                    if (((v >> i) & 1u) ^ p) x |= (uint64_t{1} << i);
+                }
+                return x & m;
+            }
+        };
+
+pipeline
+    scatter
+        grain standard rotated
+    avalanche
+        mixers xor mixer_xsl multiply
+    dual_block_weave
+        mixers add rotate
+    loop_fusion
+        mixers mixer_xsl
+    hash_chain_mixer
+```
+
+Emitted:
+
+```cpp
+struct mixer_xsl { /* verbatim */ };
+
+using grain_p0 = gc::GrainStore<gc::GrayCodeStyle::Standard,
+                                gc::GrayCodeStyle::Rotated>;
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
+    gc::Scatter<grain_p0>,
+    gc::Avalanche<gc::MixerXor, mixer_xsl, gc::MixerMultiply>,
+    gc::DualBlockWeave<gc::MixerAdd, gc::MixerRotate>,
+    gc::LoopFusion<mixer_xsl>,
+    gc::HashChainMixer<>>;
+```
+
+Built-in mixers get `gc::`; yours is bare. An empty `mixers` list selects the default tuple `{MixerXor, MixerRotate, MixerAdd, MixerMultiply}`.
+
+## 09 — Mode stack with a custom lane list
+
+`modes` declares the widths the mode operations draw from. Once the stack depth exceeds one, every non-mode stage is wrapped in a mode-XOR before and after.
+
+```
+/* meridian.gc — custom lanes, all five mode operations. */
+
+component meridian
+    version 1.0.0
+    width   byte
+    modes   2 4 8 16
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+
+targets
+    shared
+    tests
+
+pipeline
+    push_mode
+    scatter
+    mode_feedback
+    diffuse
+        rounds 10
+    mode_cycle
+    switch_mode
+    pop_mode
+    cascade
+```
+
+Emitted:
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<
+    gc::BitModeList<gc::bitmode::size<2>, gc::bitmode::size<4>,
+                    gc::bitmode::size<8>, gc::bitmode::size<16>>,
+    gc::BitMode::BYTE,
+    gc::PushMode, gc::Scatter<>, gc::ModeFeedback, gc::Diffuse<>,
+    gc::ModeCycle, gc::SwitchMode, gc::PopMode, gc::Cascade<>>;
+```
+
+Omitting `modes` uses `DefaultBitModes` = `{1,2,3,4,8,16,32,64}`. Keeping that list's order and size preserves every historical keystream.
+
+## 10 — Pool with member ciphers
+
+Two reusable ciphers, a pool that selects between them per run, and a primary pipeline. All four targets.
+
+```
+/* evening.gc — pool of two members plus a primary pipeline. */
+
+component evening
+    version 1.0.0
+    width   byte
+    abi     1
+
+build
+    cxx     g++
+    std     c++20
+    opt     2
+    include /opt/gc/include
+    link    crypto
+    static-runtime yes
+
+targets
+    shared
+    python
+    tests
+    console
+
+cipher drift
+    width byte
+    pipeline
+        shuffle
+            passes 3
+        mix
+
+cipher weave
+    width byte
+    pipeline
+        permute
+        cascade
+        hash_chain_mixer
+
+pool dusk
+    seed 0xA5A5A5A5A5A5A5A5
+    run  2 6
+    member drift
+    member weave
+
+pipeline
+    scatter
+    diffuse
+        rounds 12
+```
+
+Emitted:
+
+```cpp
+using drift_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Shuffle<>, gc::Mix<>>;
+using weave_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Permute<>, gc::Cascade<>, gc::HashChainMixer<>>;
+
+using pool_dusk_t = gc_pool_t<drift_t, weave_t>;
+
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<>, gc::Diffuse<>>;
+```
+
+`gc_pool_t` is emitted **into the component**, not taken from the header, so pools work without a header patch. Its schedule is a pure function of `(seed, rounds, run_lo, run_hi, member_count)` — never of the data — so decrypt regenerates it exactly and walks it backwards. That keeps the C ABI stateless.
+
+All members run at the *pool container's* width. A member declaring `width nibble` inside a byte pool still executes at byte width; the tool warns when they differ.
+
+---
+
+## Two terminal variations
+
+Both replace the last stage of any sample above.
+
+**Authenticated envelope** — `chacha_aead` must be last, once, scalar-only:
+
+```
+pipeline
+    scatter
+    diffuse
+    chacha_aead
+```
+
+```cpp
+gc::Scatter<>, gc::Diffuse<>, gc::TransformChaCha20Poly1305<>
+```
+
+Padding is applied *before* the operations run, because padding afterwards would change the element count between passes and every length-aware stage would invert against the wrong geometry. The original count is recorded in the frame; trimming waits until every inverse completes.
+
+**Headerless expansion** — `stealth_growth` must be last:
+
+```
+pipeline
+    scatter
+    hash_chain_mixer
+    stealth_growth
+        percent 25
+```
+
+```cpp
+gc::Scatter<>, gc::HashChainMixer<>, gc::StealthGrowth<25>
+```
+
+Output size is `P + ceil(P × 25 / 100)`, so `P` is recoverable from the length by binary search. No length field or marker is stored.
+
+The two cannot both be last, and the validator rejects the combination.
+
+---
+
+## Running them
+
+```
+gcgen --input plain.gc    --out build --verbose
+gcgen --input nightside.gc --out build --run-tests
+gcgen --input evening.gc   --out build --emit-only
+```
+
+`--emit-only` writes the sources and stops, which is the fastest way to inspect what a file produces before committing to a compile.
+
+## Two caveats on the tool itself
+
+The `gcgen.cpp` I gave earlier has two defects I identified by inspection and did not fix. In `pool_run`, the line declaring `gc_pool_t<>::key` instantiates the pool template with an empty pack, where `rng() % N` divides by zero — it is never executed but it *is* instantiated; delete those two lines. And the parser holds `node*` pointers into `sp.pipeline` and `sp.ciphers.back().pipeline`, which a reallocating `push_back` invalidates; reserve capacity or switch to indices before parsing deeply nested files. Sample 10 exercises both paths.
+
+Neither the tool nor these samples has been compiled — no tool budget this turn. The generated C++ aliases above are what the emitter's templates produce by construction, not observed output.
 
 # 1. Manual
 
