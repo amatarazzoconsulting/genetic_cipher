@@ -4331,6 +4331,12 @@ private:
                   "Select only one terminal authenticated-encryption stage");
     static_assert(nested_terminal_ok<Operations...>::value,
                   "Terminal AEAD/PQC stages are not allowed inside nested ciphers or Pools");
+    // StealthGrowth replaces the container with BYTE-mode storage. That
+    // loses the original 128-bit logical view when run_on_limbs() has
+    // temporarily reinterpreted BLOCK elements as WORD64 lanes.
+    static constexpr bool has_stealth_growth =
+         (false || ... || (stealth_growth_traits<Operations>::is &&
+                           stealth_growth_traits<Operations>::pct != 0));
 
     // ---- stages, salt, nesting ---------------------------------------------
     using stage_groups = partition_stages_t<Operations...>;
@@ -7562,13 +7568,24 @@ private:
     template<typename T>
     void apply_operation(container_t& d) {
         if constexpr (grain_operation_traits<T>::is) {
-            apply_operation_impl<T>(d);
-            if constexpr (!(grain_operation_traits<T>::kind == GrainOperationKind::Diffuse ||
-                            grain_operation_traits<T>::kind == GrainOperationKind::Mix ||
-                            (grain_operation_traits<T>::kind >= GrainOperationKind::ArithmeticNegate &&
-                             grain_operation_traits<T>::kind <= GrainOperationKind::ArithmeticDiv)))
-                apply_grain_stage<typename grain_operation_traits<T>::grain_store>(d);
-        } else {
+            using G = typename grain_operation_traits<T>::grain_store;
+
+            // Terminal AEAD must authenticate the GrainStore-transformed
+            // plaintext. Applying GrainStore after sealing corrupts the
+            // envelope before decrypt_container() can authenticate/open it.
+            if constexpr (is_pqc_terminal<T>::value || is_chacha_terminal<T>::value) {
+                apply_grain_stage<G>(d);
+                apply_operation_impl<T>(d);
+            } else {
+                apply_operation_impl<T>(d);
+                if constexpr (!(grain_operation_traits<T>::kind == GrainOperationKind::Diffuse ||
+                                grain_operation_traits<T>::kind == GrainOperationKind::Mix ||
+                                (grain_operation_traits<T>::kind >= GrainOperationKind::ArithmeticNegate &&
+                                 grain_operation_traits<T>::kind <= GrainOperationKind::ArithmeticDiv)))
+                    apply_grain_stage<G>(d);
+            }
+
+            } else {
             apply_operation_impl<T>(d);
         }
     }
@@ -8135,6 +8152,10 @@ public:
         if (pqc_transform_count != 0 || chacha_aead_count != 0)
             throw std::logic_error(
                 "Authenticated-encryption terminal stages support scalar (<= 64-bit) modes only");
+        if constexpr (has_stealth_growth) {
+            throw std::logic_error(
+                "StealthGrowth is not supported with wide (128-bit) element modes");
+        }
         if (target.element_count() == 0)
             throw std::runtime_error(pad ? "No data to encrypt" : "No data to decrypt");
         (void)pad;
