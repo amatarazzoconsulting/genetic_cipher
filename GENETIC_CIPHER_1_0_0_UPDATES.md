@@ -1,4 +1,4 @@
-# Genetic Cipher 6.3.0 — implementation update
+# Genetic Cipher 1.0.0 — implementation update
 
 > **Experimental software.** These changes improve reversibility, feature coverage, and integration testing. They do not constitute an independent cryptographic audit or make the general Genetic Cipher mixer pipeline a production-secure cipher. For confidentiality and integrity, use the new ChaCha20-Poly1305 terminal stage or another vetted AEAD design, with correct key management.
 
