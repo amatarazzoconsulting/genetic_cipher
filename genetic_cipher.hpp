@@ -118,8 +118,8 @@ constexpr size_t MAX_CONCURRENT_CHUNKS = 16;
 // ============================================================================
 // Version Information
 // ============================================================================
-constexpr uint32_t VERSION_MAJOR = 6;
-constexpr uint32_t VERSION_MINOR = 3;
+constexpr uint32_t VERSION_MAJOR = 2;
+constexpr uint32_t VERSION_MINOR = 0;
 constexpr uint32_t VERSION_PATCH = 0;
 
 // ============================================================================
