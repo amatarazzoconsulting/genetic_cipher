@@ -86,8 +86,8 @@ constexpr size_t MAX_CONCURRENT_CHUNKS = 16;
 // The directory serialises this value and compares it for exact equality on
 // load, so changing it invalidates every existing archive. The corrections in
 // this revision do not alter the wire format, so the version is unchanged.
-constexpr uint32_t VERSION_MAJOR = 6;
-constexpr uint32_t VERSION_MINOR = 3;
+constexpr uint32_t VERSION_MAJOR = 2;
+constexpr uint32_t VERSION_MINOR = 0;
 constexpr uint32_t VERSION_PATCH = 0;
 
 // ============================================================================
