@@ -55,7 +55,7 @@ Getting one wrong in hand-written C++ is either a compile error or, worse, a **s
 
 ## 2. Prerequisite: the header fix
 
-The shipped `genetic_cipher.hpp` v6.3.0 contains, in four places inside `GeneticCipherT`:
+The shipped `genetic_cipher.hpp` v1.0.0 contains, in four places inside `GeneticCipherT`:
 
 ```cpp
 std::is_same_v<Operations, TransformPQC>
@@ -681,7 +681,7 @@ Pool member widths must divide the pool container width. `drift` declares `nibbl
 
 ### 12.5 Nested ciphers do not work as template operations
 
-In the shipped header a `GeneticCipher<...>` in the operation pack matches nothing in `apply_operation_impl` and falls through silently. **Composition lives in the emitted core, not the header** — that is what stages are for. The pool machinery in the sample-syntax doc (`Pool<...>`, `genetic_pool_t`) is an extension that requires the patch described there; it is not part of the shipped 6.3.0 header.
+In the shipped header a `GeneticCipher<...>` in the operation pack matches nothing in `apply_operation_impl` and falls through silently. **Composition lives in the emitted core, not the header** — that is what stages are for. The pool machinery in the sample-syntax doc (`Pool<...>`, `genetic_pool_t`) is an extension that requires the patch described there; it is not part of the shipped 1.0.0 header.
 
 ---
 
