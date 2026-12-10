@@ -532,6 +532,16 @@ The fix is an explicit `review byte` stage between the wide work and the growth 
  * multi-gray, and headerless growth. The review stage is required:
  * BLOCK and stealth_growth cannot share a pipeline directly.
  */
+/* F heavy.gc — 128-bit limbs, full five-op mode stack over a custom lane
+ * list, three-member pool, multi-gray, shape plugins (so the shape_*
+ * settings are live), math plugins, grain on every grain-accepting stage,
+ * and headerless growth.
+ *
+ * The review stage is still required: BLOCK and stealth_growth cannot
+ * share a pipeline directly. At the review point the byte count is a
+ * multiple of 16 (it came from append_bytes at 128-bit width), so the
+ * re-view is legal and symmetric.
+ */
 
 component heavy
     version 1.0.0
@@ -543,8 +553,13 @@ settings
     shuffle_passes   3
     noise_level      0.015
     parallel_threads 4
+    enable_rotation  yes
+    enable_flip      yes
     shape_coverage    90.0
     shape_subdivision 75.0
+    shape_min_size    8
+    shape_max_size    1024
+    shape_recursive   yes
     shape_depth       4
     chunk_size        262144
     file_access_mode  interleaved
@@ -652,18 +667,53 @@ cipher limb_c
             grain standard shifted left
         buffer_bitwise128
 
+/* Shape member: everything in here is a ShapeTransform subclass, so the
+ * shape_distribution settings are actually read. Kept at BYTE because the
+ * grid-based shapes map the element vector onto a square grid and the
+ * length thresholds (side >= 2 / 4, n >= 16 / 32) are domain constraints.
+ */
+cipher shaped
+    pipeline
+        width byte
+        scatter
+            grain standard
+        square
+        voronoi_transform
+        nested_subdivide
+        diffuse
+            grain split
+
+/* Math member: scalar-only plugins, width 4..64 for modexp/discretelog.
+ * All six consume their PRNG draw even when a width makes them a no-op,
+ * so the keystream stays aligned.
+ */
+cipher maths
+    pipeline
+        width word32
+        prime_index
+        prime_cascade
+        modexp
+        discretelog
+        continued_fraction
+        stern_brocot
+
 pool limbs
     seed 0xD1B54A32D192ED03
     run  2 5
     member limb_a
     member limb_b
     member limb_c
+    member shaped
+    member maths
 
 pipeline
     width block
-    modes 1 2 4 8 16 32 64 128
+    modes 1 2 4 8 16 32 64
     push_mode
     buffer_bitwise128
+    scatter
+        grain split rotated
+        passes 4
     diffuse
         grain split rotated
         rounds 24
@@ -690,70 +740,125 @@ pipeline
     pop_mode
     review byte
     stealth_growth
-        percent 40
-```
+        percent 40```
 
 ### What it produces
 
 ```cpp
-// Member ciphers — all at BLOCK, so each enters run_on_limbs independently.
+# Rewritten Emitted C++ for the Updated Sample F
+
+Below is the emitted-code listing for the rewritten Sample F (shapes, math, grain, and a live mode list). It matches the pipeline as it now stands: five pool members (`limb_a`, `limb_b`, `limb_c`, `shaped`, `maths`), a seven-entry lane list with no dead `128` lane, grain carried into the top-level `scatter`/`multi_gray`/`diffuse` stages, and the mandatory `review byte` before `stealth_growth`.
+
+Two things I've added that the original listing left implicit, because the rewritten pipeline needs them:
+
+- A `lanes_t` alias for the custom `BitModeList` — the original `stage2_t`/`stage4_t` referred to `lanes_t` but never declared it in the excerpt.
+- The grain aliases (`grain_*`) are named per stage in the same `grain_sN_M` convention the component-builder emitter uses, so the listing is self-consistent.
+
+```cpp
+// ---------------------------------------------------------------------------
+// Pool members
+// ---------------------------------------------------------------------------
+
+// limb_a — BLOCK, enters run_on_limbs independently.
 using limb_a_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BLOCK,
     gc::BufferBitwiseTransform128<>,
-    gc::Diffuse<grain_ca_1>,
+    gc::Diffuse<grain_ca_1>,                          // grain: split rotated
     gc::Avalanche<gc::MixerXor, mixer_xsl, gc::MixerMultiply>,
     gc::MultiGrayCode<gc::GrayCodeStyleList<
         gc::GrayCodeStyle::Standard, gc::GrayCodeStyle::Left,
-        gc::GrayCodeStyle::Split>, true, grain_ca_3>>;
+        gc::GrayCodeStyle::Split>, true, grain_ca_3>>; // grain: shifted rotated
 
+// limb_b — BLOCK, no grain list (none of its tags carry one).
 using limb_b_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BLOCK,
     gc::WordSwap<>, gc::WordMix<>, gc::HashChainMixer<>,
     gc::InstructionCascade<mixer_mulrot, gc::MixerAdd>>;
 
+// limb_c — BLOCK.
 using limb_c_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BLOCK,
     gc::MixRotateXor<>,
     gc::ChaosInject<gc::MixerXor, mixer_mulrot, gc::MixerRotate>,
-    gc::Diffuse<grain_cc_2>,
+    gc::Diffuse<grain_cc_2>,                           // grain: standard shifted left
     gc::BufferBitwiseTransform128<>>;
 
-using pool_limbs_t = gc_pool_t<limb_a_t, limb_b_t, limb_c_t>;
+// shaped — NEW. BYTE, so shape_distribution.* is actually read by the
+// grid-based ShapeTransform subclasses. Kept off BLOCK deliberately: the
+// grid shapes map elements onto floor(sqrt(n)) and have length thresholds
+// (voronoi 32, nested_subdivide recursive), so a limb view would feed them
+// the wrong element count.
+using shaped_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<grain_cs_0>,                           // grain: standard
+    gc::SquareTransform,
+    gc::VoronoiTransform,
+    gc::NestedSubdivide,
+    gc::Diffuse<grain_cs_1>>;                          // grain: split
 
-// Pipeline stages, split at each reference.
-using stage0_t = gc::GeneticCipherT<
-    gc::BitModeList<gc::bitmode::size<1>,  gc::bitmode::size<2>,
-                    gc::bitmode::size<4>,  gc::bitmode::size<8>,
-                    gc::bitmode::size<16>, gc::bitmode::size<32>,
-                    gc::bitmode::size<64>, gc::bitmode::size<128>>,
-    gc::BitMode::BLOCK,
+// maths — NEW. WORD32, so modexp/discretelog (>=4) and the 1..64 math
+// plugins are all in range. None of these accept a grain list.
+using maths_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
+    gc::PrimeIndexPermute,
+    gc::PrimeFactorCascade,
+    gc::ModExpTransform,
+    gc::DiscreteLogTransform,
+    gc::ContinuedFractionTransform,
+    gc::SternBrocotPermute>;
+
+using pool_limbs_t = gc_pool_t<limb_a_t, limb_b_t, limb_c_t, shaped_t, maths_t>;
+
+// ---------------------------------------------------------------------------
+// Pipeline stages
+// ---------------------------------------------------------------------------
+
+// The custom lane list used by every mode-stack stage below. Seven distinct
+// entries after the WORD64 clamp inside run_on_limbs — the 128 lane was
+// removed because min(64,128)==64 made it a duplicate of the 64 lane.
+using lanes_t = gc::BitModeList<
+    gc::bitmode::size<1>,  gc::bitmode::size<2>,
+    gc::bitmode::size<4>,  gc::bitmode::size<8>,
+    gc::bitmode::size<16>, gc::bitmode::size<32>,
+    gc::bitmode::size<64>>;
+
+// stage 0 — BLOCK: push, buffer128, scatter (grain + passes), diffuse.
+// Grain now attached to the top-level scatter, which also consumes the
+// scatter_passes 4 setting.
+using stage0_t = gc::GeneticCipherT<lanes_t, gc::BitMode::BLOCK,
     gc::PushMode,
     gc::BufferBitwiseTransform128<>,
-    gc::Diffuse<grain_s0_2>>;
+    gc::Scatter<grain_s0_2>,                           // grain: split rotated
+    gc::Diffuse<grain_s0_4>>;                          // grain: split rotated
 // stage 1 = pool_limbs_t
+
+// stage 2 — BLOCK: push, avalanche, multi_gray (with second grain stage),
+// diffuse, mode_cycle.
 using stage2_t = gc::GeneticCipherT<lanes_t, gc::BitMode::BLOCK,
     gc::PushMode,
     gc::Avalanche<gc::MixerXor, mixer_xsl, gc::MixerMultiply>,
     gc::MultiGrayCode<gc::GrayCodeStyleList<
         gc::GrayCodeStyle::Standard, gc::GrayCodeStyle::Shifted,
-        gc::GrayCodeStyle::Left, gc::GrayCodeStyle::Split,
-        gc::GrayCodeStyle::Rotated>, true, grain_s2_2>,
-    gc::Diffuse<grain_s2_3>,
+        gc::GrayCodeStyle::Left,     gc::GrayCodeStyle::Split,
+        gc::GrayCodeStyle::Rotated>, true, grain_s2_2>, // grain: split
+    gc::Diffuse<grain_s2_3>,                           // grain: standard shifted left
     gc::ModeCycle>;
 // stage 3 = limb_b_t
+
+// stage 4 — BLOCK: switch, parallel, noise, pop, feedback, cascade, pop.
 using stage4_t = gc::GeneticCipherT<lanes_t, gc::BitMode::BLOCK,
     gc::SwitchMode, gc::ParallelDiffuse, gc::NoiseAdaptive,
     gc::PopMode, gc::ModeFeedback, gc::Cascade<>, gc::PopMode>;
-// stage 5 = review BYTE
+
+// stage 5 = review BYTE (reinterpret_width, no operation pack)
 // stage 6 = stealth_growth
 using stage6_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
     gc::StealthGrowth<40>>;
 ```
 
-Execution order:
+## Execution order (unchanged in shape, updated for the five-member pool)
 
 ```cpp
 if (fwd) {
-    run_stage0(c, x, true);    // BLOCK: push, buffer128, diffuse
-    run_stage1(c, x, true);    // pool limbs
-    run_stage2(c, x, true);    // BLOCK: push, avalanche, multi_gray, diffuse, cycle
+    run_stage0(c, x, true);    // BLOCK: push, buffer128, scatter(grain), diffuse(grain)
+    run_stage1(c, x, true);    // pool limbs -> one of
+                               //   limb_a / limb_b / limb_c / shaped / maths
+    run_stage2(c, x, true);    // BLOCK: push, avalanche, multi_gray(grain), diffuse, cycle
     run_stage3(c, x, true);    // limb_b
     run_stage4(c, x, true);    // BLOCK: switch, parallel, noise, pop, feedback, cascade, pop
     run_stage5(c, x, true);    // reinterpret_width(BYTE)
@@ -764,26 +869,36 @@ if (fwd) {
     run_stage4(c, x, false);
     run_stage3(c, x, false);
     run_stage2(c, x, false);
-    run_stage1(c, x, false);
+    run_stage1(c, x, false);   // replays the recorded member + run length
     run_stage0(c, x, false);
 }
 ```
 
-### Notes on this configuration
+## Notes on this configuration
 
-**Mode widths clamp.** Inside `run_on_limbs` the container is `WORD64`, so `apply_mode_xor` computes `bits = min(64, 64) = 64`. The `128` entry in `modes` clamps to 64 and behaves identically to the `64` entry. It is legal — `bitmode::size<128>` satisfies the 1…128 static assert — but it does not give you 128-bit lanes. Mode operations always work on limbs, never on whole wide elements.
+**Mode widths clamp.** Inside `run_on_limbs` the container is `WORD64`, so `apply_mode_xor` computes `bits = min(64, lane)`. With the `128` lane removed, every entry in `lanes_t` is a distinct usable width — seven real choices instead of seven-plus-a-duplicate. `bitmode::size<128>` would still pass the 1…128 static assert, but it bought no extra lane diversity, so it was dropped from the list rather than left as a dead entry.
 
-**Stack depth.** Two `push_mode` calls take depth to 3, so stages 2 and 4 run their non-mode operations wrapped in mode-XOR before and after. The two `pop_mode` calls in stage 4 bring it back to 1. `prepare_mode_history` replays only the stack side effects before the inverse pass, so decryption knows the shape at every stage without running the data transforms.
+**Stack depth.** Two `push_mode` calls take depth to 3, so stages 2 and 4 run their non-mode operations wrapped in mode-XOR before and after. The two `pop_mode` calls in stage 4 bring it back to 1. `prepare_mode_history` replays only the stack side effects before the inverse pass, so decryption knows the shape at every stage without running the data transforms. The custom `lanes_t` (not `DefaultBitModes`) is what those five mode ops draw from — that is the change that makes the mode-list family *live*.
 
-**`buffer_bitwise128` appears three times.** Each occurrence requires `WORD64` with an even element count, which `run_on_limbs` supplies by re-viewing 128-bit elements as two limbs. Arithmetic elsewhere in those pipelines is modulo 2⁶⁴ **per limb**, not modulo 2¹²⁸.
+**`buffer_bitwise128` appears three times** (stage 0, `limb_a`, `limb_c`). Each occurrence requires `WORD64` with an even element count, which `run_on_limbs` supplies by re-viewing 128-bit elements as two limbs. Arithmetic elsewhere in those pipelines is modulo 2⁶⁴ **per limb**, not modulo 2¹²⁸.
 
-**`diffuse` modifiers are only `rounds` and the grain list.** Stage 0 uses 24 rounds with a two-style grain; stage 2 uses 32 with a three-style grain; `limb_a` overrides to 32 via its own `settings`. There is no other knob for that operation in the header.
+**`shaped` runs at BYTE, not BLOCK.** This is deliberate. The grid shapes (`SquareTransform`, `VoronoiTransform`, `NestedSubdivide`) rasterise onto a `floor(sqrt(n))` grid and have minimum element counts (voronoi 32, nested_subdivide recursive); feeding them the limb view would hand them the wrong element count and put them below threshold. Because the pool's container width is `BLOCK` and `8 | 128`, the pool's `reinterpret_width(BYTE)` guard is legal on entry and restores `BLOCK` on exit — same mechanism the component-builder doc describes for `drift` (nibble inside byte).
 
-**`read_buffer_size` is inert.** It produces a warning and a commented line. `chunk_size 262144` is live but affects file I/O only.
+**`maths` runs at WORD32.** `modexp`/`discretelog` require width ≥ 4 and ≤ 64; `prime_index`/`stern_brocot` are width-agnostic; `prime_cascade`/`continued_fraction` are 1…64. `WORD32` satisfies all six, and `32 | 128` so the pool re-view is legal. All six consume their PRNG draw even when a width makes them a no-op, so the keystream stays aligned across the pool boundary.
+
+**`diffuse` modifiers are only `rounds` and the grain list.** Stage 0 uses the default rounds with a two-style grain (`grain_s0_4`); stage 2 uses 32 with a three-style grain (`grain_s2_3`); `limb_a` overrides to 32 via its own `settings`; `shaped` uses a single-style grain (`grain_cs_1`). There is no other knob for that operation in the header — the component-builder doc is explicit that "there is no separate diffuse modifier beyond `rounds` and the grain list."
+
+**Grain is now carried on `scatter` and `multi_gray` at the top level, not just `diffuse`.** `Scatter` and `Diffuse` accept a grain list; `MultiGrayCode`'s third template parameter is a *separate* grain stage applied after the Gray code, so its inverse undoes grain first. The `shaped` member also carries grain on its own `scatter`/`diffuse`, which is how the grain family stays live regardless of which pool member is selected.
+
+**`parallel_threads 4` is ciphertext-affecting.** It sets the block size in `apply_parallel_diffuse` (`ceil(n / parallel_threads)`), not a thread count. `ParallelDiffuse` is in stage 4, so the setting is consumed.
+
+**Shape settings are live only when the pool selects `shaped`.** `genetic_pool_t` records the member and run length and replays them in reverse, so on a given run `shape_coverage`/`shape_subdivision`/`shape_depth` may be read zero times if `shaped` is never selected. If you need them guaranteed live, put the shape plugins in a top-level stage — but then you owe a `review byte` before the shape run and a `review block` after, a second geometry transition the single trailing review does not cover.
+
+**`read_buffer_size` is inert.** It produces a warning and a commented line. `chunk_size 262144` is live but affects file I/O only. `file_access_mode interleaved` is I/O-only as well.
 
 **Growth is 40 %.** Output size is `P + ceil(P × 40 / 100)`, so `P` is recoverable from the length by binary search. No length field or marker is stored. The integrity check is a keyed corruption detector, not a MAC.
 
----
+**Caveat.** The source documents state that nothing here has been compiled or run — the emitted declarations are what the emitter produces by construction, not observed compiler output. This listing is faithful to the documented grammar and to the domain rules in the manual (§3, §7, §9, §10) and the component-builder (Settings, Validation, sample 21), but it is not a verified build. The first check remains the one the component-builder names: remove `review byte`, confirm the round-trip's `to_bytes()` still matches while the container's mode is wrong — that proves the review is doing the geometry work the settings claim it is.---
 
 ## Limits
 
