@@ -352,8 +352,8 @@ struct EncryptionSettings {
     double noise_level            = 0.1;
     bool   enable_adaptive_noise  = true;
     bool   enable_white_noise     = true;
-    bool   enable_pink_noise      = false;
-    bool   enable_brown_noise     = false;
+    bool   enable_pink_noise      = true;
+    bool   enable_brown_noise     = true;
     bool   enable_gaussian_noise  = false;
     bool   enable_impulse_noise   = false;
     bool   enable_quantum_noise   = false;
@@ -3992,6 +3992,11 @@ template<typename SL, bool UP, typename G>
 struct is_multi_gray_code<MultiGrayCode<SL, UP, G>> : std::true_type {};
 
 template<typename G = GrainStore<>> struct BufferBitwiseTransform    : GrainOperationTag<G, GrainOperationKind::BufferBitwiseTransform> {};
+// NOTE: Despite the name, BufferBitwiseTransform128 operates on pairs of 64-bit
+// lanes: the container must be in a 64-bit element mode (BitMode::WORD64) and
+// hold an even number of elements. Any other width or an odd element count
+// throws std::invalid_argument at runtime. Use BufferBitwiseTransform for
+// arbitrary widths.
 template<typename G = GrainStore<>> struct BufferBitwiseTransform128 : GrainOperationTag<G, GrainOperationKind::BufferBitwiseTransform128> {};
 template<typename G = GrainStore<>> struct RadixDictionaryTransform  : GrainOperationTag<G, GrainOperationKind::RadixDictionaryTransform> {};
 
@@ -5264,7 +5269,9 @@ private:
         const size_t bits = bit_mode_to_size(data.global_mode());
         if (bits == 0 || bits > 64)
             throw std::logic_error("MixRotateXor supports element widths of 1..64 bits");
-        if (bits < 2) return;
+        if (bits < 2)
+            throw std::invalid_argument(
+                "MixRotateXor requires an element width of at least 2 bits (current: 1 bit)");
         const uint64_t mask = element_mask(bits);
         for (size_t i = 0; i < data.element_count(); ++i) {
             const unsigned amount = static_cast<unsigned>(
@@ -5868,7 +5875,11 @@ private:
     void apply_buffer_bitwise_transform128(container_t& data, bool inverse) {
         if (bit_mode_to_size(data.global_mode()) != 64 || (data.element_count() & 1U))
             throw std::invalid_argument(
-                "BufferBitwiseTransform128 requires complete pairs of 64-bit lanes");
+                "BufferBitwiseTransform128 requires a 64-bit element width and an even "
+                "element count (complete 128-bit pairs). Current width: " +
+                std::to_string(bit_mode_to_size(data.global_mode())) + " bits, elements: " +
+                std::to_string(data.element_count()) +
+                ". Use BufferBitwiseTransform for other widths.");
         const modular128_t mod(128);
         auto random128 = [this]() -> u128 {
             return {m_prng.generate_u64(), m_prng.generate_u64()};
@@ -6052,7 +6063,10 @@ private:
     void apply_byte_swap(container_t& data) {
         const size_t bits  = bit_mode_to_size(data.global_mode());
         const size_t bytes = bits / 8;
-        if (bytes < 2) return;
+        if (bytes < 2)
+            throw std::invalid_argument(
+                "ByteSwap requires an element width of at least 16 bits (current: " +
+                std::to_string(bits) + " bits)");
         const uint64_t whole = whole_byte_mask(bits);
         for (size_t i = 0; i < data.element_count(); ++i) {
             uint64_t val = data.get_element(i);
@@ -6068,7 +6082,10 @@ private:
     void apply_byte_reverse(container_t& data) {
         const size_t bits  = bit_mode_to_size(data.global_mode());
         const size_t bytes = bits / 8;
-        if (bytes < 1) return;
+        if (bytes < 1)
+            throw std::invalid_argument(
+                "ByteReverse requires an element width of at least 8 bits (current: " +
+                std::to_string(bits) + " bits)");
         const uint64_t whole = whole_byte_mask(bits);
         for (size_t i = 0; i < data.element_count(); ++i) {
             uint64_t val = data.get_element(i);
@@ -6089,7 +6106,10 @@ private:
     void apply_byte_rotate(container_t& data) {
         const size_t bits  = bit_mode_to_size(data.global_mode());
         const size_t bytes = bits / 8;
-        if (bytes < 2) return;
+        if (bytes < 2)
+            throw std::invalid_argument(
+                "ByteRotate requires an element width of at least 16 bits (current: " +
+                std::to_string(bits) + " bits)");
         const uint64_t whole = whole_byte_mask(bits);
         unsigned rot = static_cast<unsigned>(m_prng.generate_range_u64(1, bytes - 1));
         for (size_t i = 0; i < data.element_count(); ++i) {
@@ -6107,7 +6127,10 @@ private:
     void unapply_byte_rotate(container_t& data) {
         const size_t bits  = bit_mode_to_size(data.global_mode());
         const size_t bytes = bits / 8;
-        if (bytes < 2) return;
+        if (bytes < 2)
+            throw std::invalid_argument(
+                "ByteRotate requires an element width of at least 16 bits (current: " +
+                std::to_string(bits) + " bits)");
         const uint64_t whole = whole_byte_mask(bits);
         unsigned rot = static_cast<unsigned>(m_prng.generate_range_u64(1, bytes - 1));
         unsigned inv_rot = static_cast<unsigned>((bytes - rot) % bytes);
@@ -6125,7 +6148,10 @@ private:
 
     void apply_word_swap(container_t& data) {
         size_t bits = bit_mode_to_size(data.global_mode());
-        if (bits < 32 || (bits & 1)) return;
+        if (bits < 32 || (bits & 1))
+            throw std::invalid_argument(
+                "WordSwap requires an even element width of at least 32 bits (current: " +
+                std::to_string(bits) + " bits)");
         size_t half = bits / 2;
         uint64_t hmask = element_mask(half);
         for (size_t i = 0; i < data.element_count(); ++i) {
@@ -6138,7 +6164,10 @@ private:
 
     void apply_word_mix(container_t& data) {
         size_t bits = bit_mode_to_size(data.global_mode());
-        if (bits < 32 || (bits & 1)) return;
+        if (bits < 32 || (bits & 1))
+            throw std::invalid_argument(
+                "WordMix requires an even element width of at least 32 bits (current: " +
+                std::to_string(bits) + " bits)");
         size_t half = bits / 2;
         uint64_t hmask = element_mask(half);
         for (size_t i = 0; i < data.element_count(); ++i) {
@@ -6153,7 +6182,10 @@ private:
 
     void unapply_word_mix(container_t& data) {
         size_t bits = bit_mode_to_size(data.global_mode());
-        if (bits < 32 || (bits & 1)) return;
+        if (bits < 32 || (bits & 1))
+            throw std::invalid_argument(
+                "WordMix requires an even element width of at least 32 bits (current: " +
+                std::to_string(bits) + " bits)");
         size_t half = bits / 2;
         uint64_t hmask = element_mask(half);
         for (size_t i = 0; i < data.element_count(); ++i) {
@@ -6173,6 +6205,12 @@ private:
     // on write would destroy bits that the inverse needs to recover.
     void apply_transform_xorshift(container_t& data) {
         size_t bits = bit_mode_to_size(data.global_mode());
+        // Shifts of 13, 7 and 17 are all masked away at widths <= 7, which would
+        // leave the data unchanged.
+        if (bits <= 7)
+            throw std::invalid_argument(
+                "TransformXorShift requires an element width of at least 8 bits (current: " +
+                std::to_string(bits) + " bits)");
         uint64_t mask = element_mask(bits);
         for (size_t i = 0; i < data.element_count(); ++i) {
             uint64_t val = data.get_element(i) & mask;
@@ -6185,6 +6223,10 @@ private:
 
     void unapply_transform_xorshift(container_t& data) {
         size_t bits = bit_mode_to_size(data.global_mode());
+        if (bits <= 7)
+            throw std::invalid_argument(
+                "TransformXorShift requires an element width of at least 8 bits (current: " +
+                std::to_string(bits) + " bits)");
         uint64_t mask = element_mask(bits);
         for (size_t i = 0; i < data.element_count(); ++i) {
             uint64_t val = data.get_element(i) & mask;
@@ -6246,7 +6288,10 @@ private:
     void apply_transform_sbox(container_t& data) {
         const size_t bits  = bit_mode_to_size(data.global_mode());
         const size_t bytes = bits / 8;
-        if (bytes == 0) return;
+        if (bytes == 0)
+            throw std::invalid_argument(
+                "TransformSbox requires an element width of at least 8 bits (current: " +
+                std::to_string(bits) + " bits)");
         const uint64_t whole = whole_byte_mask(bits);
         const auto& sbox = aes_sbox();
         for (size_t i = 0; i < data.element_count(); ++i) {
@@ -6263,7 +6308,10 @@ private:
     void unapply_transform_sbox(container_t& data) {
         const size_t bits  = bit_mode_to_size(data.global_mode());
         const size_t bytes = bits / 8;
-        if (bytes == 0) return;
+        if (bytes == 0)
+            throw std::invalid_argument(
+                "TransformSbox requires an element width of at least 8 bits (current: " +
+                std::to_string(bits) + " bits)");
         const uint64_t whole = whole_byte_mask(bits);
         const auto& inv = aes_inv_sbox();
         for (size_t i = 0; i < data.element_count(); ++i) {
@@ -6365,7 +6413,10 @@ private:
         size_t n = data.element_count();
         const size_t chunk_size = 64;
         size_t full_chunks = n / chunk_size;
-        if (full_chunks < 2) return;
+        if (full_chunks < 2)
+            throw std::invalid_argument(
+                "ChunkPermute requires at least 128 elements (two 64-element chunks); got " +
+                std::to_string(n));
         auto perm = m_prng.generate_permutation(full_chunks);
         std::vector<uint64_t> values(n);
         for (size_t i = 0; i < n; ++i) values[i] = data.get_element(i);
@@ -6381,7 +6432,10 @@ private:
         size_t n = data.element_count();
         const size_t chunk_size = 64;
         size_t full_chunks = n / chunk_size;
-        if (full_chunks < 2) return;
+        if (full_chunks < 2)
+            throw std::invalid_argument(
+                "ChunkPermute requires at least 128 elements (two 64-element chunks); got " +
+                std::to_string(n));
         auto perm = m_prng.generate_permutation(full_chunks);
         std::vector<uint64_t> values(n);
         for (size_t i = 0; i < n; ++i) values[i] = data.get_element(i);
@@ -6396,6 +6450,9 @@ private:
     void apply_chunk_cascade(container_t& data) {
         size_t n = data.element_count();
         const size_t chunk_size = 32;
+        if (n <= chunk_size)
+            throw std::invalid_argument(
+                "ChunkCascade requires more than 32 elements; got " + std::to_string(n));
         for (size_t i = 0; i + chunk_size < n; i += chunk_size) {
             for (size_t j = 0; j < chunk_size && i + chunk_size + j < n; ++j) {
                 data.set_element(i + j,
@@ -6409,7 +6466,10 @@ private:
         const size_t chunk_size = 32;
         size_t last = 0;
         while (last + chunk_size < n) last += chunk_size;
-        if (last == 0) return;
+        if (n <= chunk_size)
+            throw std::invalid_argument(
+                "ChunkCascade requires more than 32 elements; got " + std::to_string(n));
+
         for (size_t i = last; i > 0; i -= chunk_size) {
             for (size_t j = 0; j < chunk_size && i + chunk_size + j < n; ++j) {
                 data.set_element(i + j,
@@ -6658,7 +6718,11 @@ private:
     template<typename MixerTuple>
     void apply_buffer_mixer(container_t& data, bool inverse) {
         const size_t n = data.element_count();
-        const size_t block = 256;
+        if (n < 2)
+            throw std::invalid_argument(
+                "BufferMixer requires at least 2 elements; got " + std::to_string(n));
+        // Scale the block down for short buffers so they are still mixed.
+        const size_t block = std::min<size_t>(256, n / 2);
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
         for (size_t off = 0; off + block < n; off += block * 2) {
@@ -6685,7 +6749,11 @@ private:
         const size_t n = data.element_count();
         const size_t bits = bit_mode_to_size(data.global_mode());
         const uint64_t mask = element_mask(bits);
-        const size_t block = 128;
+        if (n < 2)
+            throw std::invalid_argument(
+                "DualBlockWeave requires at least 2 elements; got " + std::to_string(n));
+        // Scale the block down for short buffers so they are still woven.
+        const size_t block = std::min<size_t>(128, n / 2);
         for (size_t off = 0; off + block * 2 <= n; off += block * 2) {
             for (size_t i = 0; i < block; ++i) {
                 const uint64_t k = m_prng.generate_u64();
