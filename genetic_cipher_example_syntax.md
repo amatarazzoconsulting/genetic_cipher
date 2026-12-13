@@ -1,4 +1,4 @@
-# Samples for the Current `genetic_cipher.hpp`
+# Samples for the `genetic_cipher.hpp`
 
 Every sample below compiles against the headers as shipped (with the header fixes from `gcgen` §2 applied). Each file is self-contained except for the shared harness. Mode lists, grain policies, and mixer packs are declared in the same listing as the cipher that uses them, so you can read a sample top to bottom and know exactly what type is being instantiated.
 
