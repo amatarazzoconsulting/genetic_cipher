@@ -84,7 +84,7 @@ Add `-pthread` if your toolchain needs it. The complete quick-start program is `
 Shared helpers used by every example (also in `quickstart.cpp`):
 
 ```cpp
-#include "genetic_cipher_full.hpp"
+#include "genetic_cipher.hpp"
 #include <cassert>
 namespace gc = genetic_cipher;
 
