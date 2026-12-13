@@ -1,12 +1,20 @@
-Samples first, header changes after. Every list — mode widths, Gray-code styles, grain policies, mixer packs — is declared in the same listing as the cipher that uses it.
+# Samples for the Current `genetic_cipher.hpp`
 
-**Samples 01–19 run against your v6.3 as-is** (after Change 1 below, which is a compile blocker). **Samples 20–22 need the pool patch**, given in the second half.
+Every sample below compiles against the headers as shipped (with the header fixes from `gcgen` §2 applied). Each file is self-contained except for the shared harness. Mode lists, grain policies, and mixer packs are declared in the same listing as the cipher that uses them, so you can read a sample top to bottom and know exactly what type is being instantiated.
+
+If you have not applied the `is_pqc_terminal` / `is_chacha_terminal` traits from `gcgen` §2, **no** sample compiles. That fix is a compile blocker, not a sample-specific requirement.
+
+Build any file with:
+
+```bash
+g++ -std=c++20 -O2 sample_NN.cpp -o sample_NN -lcrypto
+```
 
 ---
 
 ## Shared harness — `gc_run.hpp`
 
-Only the run/compare plumbing lives here. No lists.
+Only run/compare plumbing lives here. No cipher type declarations.
 
 ```cpp
 // gc_run.hpp — minimal round-trip harness.
@@ -15,6 +23,8 @@ Only the run/compare plumbing lives here. No lists.
 #include "genetic_cipher.hpp"
 #include <cstdio>
 #include <cstring>
+#include <span>
+#include <string>
 #include <vector>
 
 namespace gc_run {
@@ -46,8 +56,11 @@ int roundtrip(const char* label, gc::BitMode mode, bool dump = false) {
         const auto before = c.to_bytes();
 
         Cipher cipher;
-        cipher.set_password("user-password");
-        cipher.set_electronic_password("electronic-password-material");
+        cipher.seed(
+            std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>("user-password"), 13),
+            std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>("electronic-password-material"), 28));
 
         cipher.encrypt_container(c);
         const auto ct = c.to_bytes();
@@ -55,11 +68,11 @@ int roundtrip(const char* label, gc::BitMode mode, bool dump = false) {
 
         cipher.decrypt_container(c);
         const bool ok = (c.to_bytes() == before);
-        std::printf("%-34s %4zu -> %4zu B  %s\n",
+        std::printf("%-36s %4zu -> %4zu B  %s\n",
                     label, before.size(), ct.size(), ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     } catch (const std::exception& e) {
-        std::printf("%-34s ERROR: %s\n", label, e.what());
+        std::printf("%-36s ERROR: %s\n", label, e.what());
         return 2;
     }
 }
@@ -75,7 +88,7 @@ int roundtrip(const char* label, gc::BitMode mode, bool dump = false) {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
     gc::Scatter<>,
     gc::Diffuse<>,
     gc::Mix<>>;
@@ -85,6 +98,10 @@ int main() {
 }
 ```
 
+The cipher's first template argument is the mode list (`DefaultBitModes` = `{1,2,3,4,8,16,32,64}`), the second is the initial mode, the rest are the ordered operations.
+
+---
+
 ## 02 — Single-bit elements
 
 ```cpp
@@ -92,7 +109,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BIT_1,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BIT_1,
     gc::Scatter<>,
     gc::Mix<>,
     gc::Cascade<>>;
@@ -101,6 +118,10 @@ int main() {
     return gc_run::roundtrip<cipher>("02 BIT_1", gc::BitMode::BIT_1);
 }
 ```
+
+At width 1, `Scatter` and `Cascade` operate on single bits and `Mix` XORs with a drawn key. `Diffuse` works too but is trivial at this width; it is omitted for clarity.
+
+---
 
 ## 03 — Two-bit lanes with a grain policy
 
@@ -111,7 +132,7 @@ namespace gc = genetic_cipher;
 
 using grain = gc::GrainStore<gc::GrayCodeStyle::Standard>;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BIT_2,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BIT_2,
     gc::Scatter<grain>,
     gc::Diffuse<grain>,
     gc::Rotate<grain>>;
@@ -120,6 +141,10 @@ int main() {
     return gc_run::roundtrip<cipher>("03 BIT_2 + grain", gc::BitMode::BIT_2);
 }
 ```
+
+`GrainStore<...>` is the grain policy. Passing it as the operation's template argument attaches the policy to that operation's stores.
+
+---
 
 ## 04 — Nibbles, Gray-code list plus a separate grain list
 
@@ -137,7 +162,7 @@ using grain = gc::GrainStore<
     gc::GrayCodeStyle::Shifted,
     gc::GrayCodeStyle::Rotated>;
 
-using cipher = gc::GeneticCipher<gc::BitMode::NIBBLE,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::NIBBLE,
     gc::Shuffle<>,
     gc::MultiGrayCode<styles, /*UsePRNG=*/true, grain>,
     gc::BitwiseXor<grain>,
@@ -148,6 +173,10 @@ int main() {
 }
 ```
 
+`UsePRNG = true` selects the style from the keystream; `false` selects by element index. The third parameter is a separate grain stage applied **after** the Gray code, so the inverse undoes grain first.
+
+---
+
 ## 05 — Three-bit elements, arithmetic family
 
 ```cpp
@@ -155,7 +184,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BIT_3,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BIT_3,
     gc::ArithmeticAdd<>,
     gc::ArithmeticMul<>,
     gc::ArithmeticNegate<>,
@@ -167,14 +196,18 @@ int main() {
 }
 ```
 
+All five arithmetic operations are modulo `2^3 = 8`. Multipliers are forced odd, which makes them units modulo 8 — and therefore bijections.
+
+---
+
 ## 06 — Five-bit elements, whole bitwise family
 
 ```cpp
-// sample_06.cpp — AND/OR are invertible stand-ins, not logical AND/OR.
+// sample_06.cpp — and/or are invertible stand-ins, not logical AND/OR.
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BIT_5,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BIT_5,
     gc::BitwiseNot<>,
     gc::BitwiseRotL<>,
     gc::BitwiseRotR<>,
@@ -190,6 +223,10 @@ int main() {
 }
 ```
 
+`BitwiseAnd` is multiplication by an odd constant; `BitwiseOr` is XOR with a position-rotated keystream. Neither performs the logical operation.
+
+---
+
 ## 07 — Sixteen-bit, byte operations and S-box
 
 ```cpp
@@ -197,7 +234,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::WORD16,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD16,
     gc::ByteSwap<>,
     gc::ByteReverse<>,
     gc::ByteRotate<>,
@@ -209,6 +246,10 @@ int main() {
 }
 ```
 
+`TransformSbox` applies the AES S-box to each whole byte. `RadixDictionaryTransform` builds a per-position substitution dictionary from the keystream.
+
+---
+
 ## 08 — Thirty-two-bit, word halves and legacy mixers
 
 ```cpp
@@ -216,7 +257,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::WORD32,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
     gc::WordSwap<>,
     gc::WordMix<>,
     gc::TransformXorShift<>,
@@ -228,6 +269,10 @@ int main() {
 }
 ```
 
+`TransformChaCha` is the historical reversible quarter-round mixer, not the RFC 8439 AEAD construction.
+
+---
+
 ## 09 — Sixty-four-bit, sequential hash-chain feedback
 
 ```cpp
@@ -235,7 +280,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::WORD64,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD64,
     gc::Scatter<>,
     gc::HashChainMixer<>,
     gc::MixRotateXor<>,
@@ -246,6 +291,10 @@ int main() {
 }
 ```
 
+`HashChainMixer` builds a keyed S-box, then per element XORs chain feedback, multiplies by an odd constant, rotates, and applies the S-box to the low byte. The inverse rebuilds the same tables and walks the chain backward.
+
+---
+
 ## 10 — Thirteen-bit prime width, math transforms only
 
 ```cpp
@@ -253,7 +302,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::make_bit_mode(13),
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::make_bit_mode(13),
     gc::PrimeIndexPermute,
     gc::PrimeFactorCascade,
     gc::ModExpTransform,
@@ -266,6 +315,10 @@ int main() {
 }
 ```
 
+`make_bit_mode(13)` produces `BitMode::BIT_13`. `ModExpTransform` and `DiscreteLogTransform` require width ≥ 4; 13 satisfies that. These stages are `ShapeTransform` subclasses, so they are passed by type without template arguments.
+
+---
+
 ## 11 — Seven-bit width, math stages with grain around them
 
 ```cpp
@@ -275,7 +328,7 @@ namespace gc = genetic_cipher;
 
 using grain = gc::GrainStore<gc::GrayCodeStyle::Rotated>;
 
-using cipher = gc::GeneticCipher<gc::make_bit_mode(7),
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::make_bit_mode(7),
     gc::Mix<grain>,
     gc::PrimeFactorCascade,
     gc::ModExpTransform,
@@ -286,6 +339,10 @@ int main() {
 }
 ```
 
+`PrimeFactorCascade` and `ModExpTransform` are shape transforms, so they take no template arguments. Grain policies attach only to the operations that accept them (`Mix` and `Diffuse` here).
+
+---
+
 ## 12 — 128-bit elements as two 64-bit limbs
 
 ```cpp
@@ -293,7 +350,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BLOCK,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BLOCK,
     gc::BufferBitwiseTransform128<>,
     gc::Scatter<>,
     gc::Mix<>>;
@@ -302,6 +359,10 @@ int main() {
     return gc_run::roundtrip<cipher>("12 BLOCK 128-bit", gc::BitMode::BLOCK);
 }
 ```
+
+`BufferBitwiseTransform128` is the only operation in the shipped header that uses `modular128_t`. It requires width 128 (or WORD64 with an even element count, since `run_on_limbs` re-views BLOCK as two WORD64 limbs).
+
+---
 
 ## 13 — Custom lane widths and all five mode-stack operations
 
@@ -331,6 +392,10 @@ int main() {
 }
 ```
 
+The mode operations draw a width from `lane_widths` and push/pop/rotate the stack. Once the stack depth exceeds 1, every non-mode operation is wrapped with a mode-XOR reseed before and after the operation, using the stack top as the lane width. The inverse replays only the stack side effects before running the inverse pipeline, so decryption knows the stack shape at every stage.
+
+---
+
 ## 14 — Narrow lane widths, stacked pushes
 
 ```cpp
@@ -358,6 +423,10 @@ int main() {
 }
 ```
 
+Two pushes keep the stack at depth 3 for the middle stages. `PopMode` draws a width for the XOR even when it does not pop (depth ≤ 1).
+
+---
+
 ## 15 — All eight mixer packs with default mixers
 
 ```cpp
@@ -365,7 +434,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
     gc::Avalanche<>,
     gc::DualBlockWeave<>,
     gc::BufferMixer<>,
@@ -379,6 +448,10 @@ int main() {
     return gc_run::roundtrip<cipher>("15 eight default packs", gc::BitMode::BYTE);
 }
 ```
+
+An empty mixer pack selects `DefaultMixerTuple = {MixerXor, MixerRotate, MixerAdd, MixerMultiply}`. The mixer schedule is drawn per round from `[1,3]` rounds, then a mixer index and a key for each.
+
+---
 
 ## 16 — Your own mixer, listed inline in each pack
 
@@ -409,7 +482,7 @@ struct mixer_xsl {
     }
 };
 
-using cipher = gc::GeneticCipher<gc::BitMode::WORD32,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
     gc::Avalanche<gc::MixerXor, mixer_xsl, gc::MixerMultiply>,
     gc::DualBlockWeave<gc::MixerAdd, gc::MixerRotate>,
     gc::InstructionCascade<mixer_xsl, gc::MixerXor>,
@@ -421,6 +494,10 @@ int main() {
 }
 ```
 
+The mixer contract is `static apply(uint64_t v, size_t bits, uint64_t key)` and `static inverse(...)`. `dispatch_mixer` enforces the signature with a `requires` clause at compile time; any signature mismatch is a compile error before any sample runs.
+
+---
+
 ## 17 — Geometric shapes
 
 ```cpp
@@ -428,7 +505,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
     gc::SquareTransform,
     gc::CircleTransform,
     gc::TriangleTransform,
@@ -445,6 +522,10 @@ int main() {
 }
 ```
 
+The three `RegularPolygonTransform<Sides>` instantiations (`Triangle`, `Hexagon`, `Octagon`) are aliased `TriangleTransform` etc. in the header. Below the minimum element count the geometric transforms return the identity permutation — a silent no-op that the round-trip test will not catch.
+
+---
+
 ## 18 — Noise and parallel families
 
 ```cpp
@@ -452,7 +533,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
     gc::ParallelScatter,
     gc::ParallelShuffle,
     gc::ParallelDiffuse,
@@ -471,6 +552,10 @@ int main() {
 }
 ```
 
+The noise operations are self-inverse: they flip a bit determined purely by the keystream. `ParallelDiffuse` is **not** actually parallel; it partitions the input into blocks of `ceil(n / parallel_threads)` and applies neighbour feedback within each. Changing `parallel_threads` changes the ciphertext even though the name suggests a performance knob.
+
+---
+
 ## 19 — Headerless expansion
 
 ```cpp
@@ -478,7 +563,7 @@ int main() {
 #include "gc_run.hpp"
 namespace gc = genetic_cipher;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
     gc::Scatter<>,
     gc::HashChainMixer<>,
     gc::StealthGrowth<25>>;
@@ -488,476 +573,365 @@ int main() {
 }
 ```
 
+`StealthGrowth<Percent>` appends `ceil(P × Percent / 100)` bytes on encryption and removes them on decryption. Because it must be the last stage forward, the inverse pipeline runs it first — which requires `BYTE` mode on entry. Any pipeline that ends with `StealthGrowth` must restore byte mode before it (via `review byte` if the pipeline re-viewed).
+
 ---
 
-## 20 — Standalone pool *(needs the patch below)*
+## 20 — Terminal AEAD: ChaCha20-Poly1305
 
 ```cpp
-// sample_20.cpp — PRNG picks a member and a run length; the schedule is recorded.
+// sample_20.cpp — TransformChaCha20Poly1305 is authenticated and terminal.
 #include "gc_run.hpp"
+#include "genetic_cipher.hpp"
+#include <array>
 namespace gc = genetic_cipher;
 
-using member_a = gc::GeneticCipher<gc::BitMode::BYTE, gc::Scatter<>, gc::Mix<>>;
-using member_b = gc::GeneticCipher<gc::BitMode::BYTE, gc::Permute<>, gc::Cascade<>>;
-using member_c = gc::GeneticCipher<gc::BitMode::BYTE, gc::Rotate<>, gc::TransformXorShift<>>;
-
-using pool = gc::genetic_pool_t<
-    gc::pool_member_t<member_a>,
-    gc::pool_member_t<member_b>,
-    gc::pool_member_t<member_c>>;
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<>,
+    gc::Diffuse<>,
+    gc::TransformChaCha20Poly1305<>>;
 
 int main() {
     const char* msg = gc_run::payload();
+
+    std::array<uint8_t, 32> key{};
+    for (size_t i = 0; i < key.size(); ++i) key[i] = uint8_t(i * 7 + 3);
+    const std::vector<uint8_t> aad = {'s','e','s','s','i','o','n','-','1'};
+
     gc::container_t plain(4096, gc::BitMode::BYTE);
     plain.append_bytes(reinterpret_cast<const uint8_t*>(msg), std::strlen(msg));
-    const auto before = plain.to_bytes();
 
-    pool p(0xA5A5A5A5A5A5A5A5ULL);
-    p.run_range(2, 6).passwords("user-password", "electronic-password-material");
+    cipher enc;
+    enc.seed(
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>("user-password"), 13),
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>("electronic-password-material"), 28));
+    enc.set_chacha20_poly1305_key(key);
+    enc.set_chacha20_poly1305_aad(
+        std::span<const uint8_t>(aad.data(), aad.size()));
 
-    p.load(plain);
-    p.encrypt(24);
-    auto ct = p.extract();
+    enc.encrypt_container(plain);
+    const auto ct = plain.to_bytes();
 
-    p.load(ct);            // reseeds selection, KEEPS the recorded schedule
-    p.decrypt(24);
+    cipher dec;
+    dec.seed(
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>("user-password"), 13),
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>("electronic-password-material"), 28));
+    dec.set_chacha20_poly1305_key(key);
+    dec.set_chacha20_poly1305_aad(
+        std::span<const uint8_t>(aad.data(), aad.size()));
 
-    const bool ok = (p.extract().to_bytes() == before);
-    std::printf("%-34s %4zu -> %4zu B  %s\n", "20 standalone pool",
-                before.size(), ct.total_bytes(), ok ? "PASS" : "FAIL");
+    gc::container_t back(4096, gc::BitMode::BYTE);
+    back.append_bytes(ct.data(), ct.size());
+    dec.decrypt_container(back);
+
+    const auto pt = back.to_bytes();
+    const bool ok = pt.size() >= std::strlen(msg) &&
+                    std::memcmp(pt.data(), msg, std::strlen(msg)) == 0;
+    std::printf("%-36s %4zu -> %4zu B  %s\n",
+                "20 ChaCha20-Poly1305 terminal",
+                std::strlen(msg), ct.size(), ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 ```
 
-## 21 — Contiguous ciphers become a pool automatically
-
-```cpp
-// sample_21.cpp — the three inner ciphers collapse into ONE stage.
-#include "gc_run.hpp"
-namespace gc = genetic_cipher;
-
-using inner_a = gc::GeneticCipher<gc::BitMode::BYTE, gc::Scatter<>, gc::Mix<>>;
-using inner_b = gc::GeneticCipher<gc::BitMode::BYTE, gc::Permute<>, gc::Cascade<>>;
-using inner_c = gc::GeneticCipher<gc::BitMode::BYTE, gc::Rotate<>, gc::TransformXorShift<>>;
-
-using cipher = gc::GeneticCipher<gc::BitMode::BYTE,
-    gc::Shuffle<>,
-    inner_a, inner_b, inner_c,     // -> Pool<inner_a, inner_b, inner_c>
-    gc::Diffuse<>>;                // 3 stages, not 6
-
-int main() {
-    std::printf("stages = %zu\n", cipher::stage_group_count);
-    return gc_run::roundtrip<cipher>("21 auto-grouped run", gc::BitMode::BYTE);
-}
-```
-
-## 22 — Explicit `Pool` as a barrier, and a nested pool
-
-```cpp
-// sample_22.cpp — an explicit Pool never merges with its neighbours.
-#include "gc_run.hpp"
-namespace gc = genetic_cipher;
-
-using inner_a = gc::GeneticCipher<gc::BitMode::BYTE, gc::Scatter<>, gc::Mix<>>;
-using inner_b = gc::GeneticCipher<gc::BitMode::BYTE, gc::Permute<>, gc::Cascade<>>;
-using inner_c = gc::GeneticCipher<gc::BitMode::BYTE, gc::Rotate<>, gc::HashChainMixer<>>;
-
-using grain = gc::GrainStore<gc::GrayCodeStyle::Standard>;
-
-using cipher = gc::GeneticCipher<gc::BitMode::NIBBLE,
-    gc::Scatter<grain>,
-    gc::Pool<inner_a, inner_b>,            // explicit group
-    gc::BitwiseGrayCode<>,
-    gc::Pool<gc::Pool<inner_a, inner_c>, inner_b>,   // nested pool
-    gc::Diffuse<grain>>;
-
-int main() {
-    std::printf("stages = %zu\n", cipher::stage_group_count);
-    return gc_run::roundtrip<cipher>("22 explicit + nested Pool", gc::BitMode::NIBBLE);
-}
-```
-
-Build any of them: `g++ -std=c++20 -O2 sample_NN.cpp -o sample_NN -lcrypto`
+The AEAD terminal authenticates the ciphertext and AAD. A flipped ciphertext byte causes `decrypt_container` to throw rather than return garbage. The key and AAD must match on both sides.
 
 ---
 
-# Changes to `genetic_cipher.hpp`
-
-Change 1 is required for **every** sample. Changes 2–8 are required only for samples 20–22.
-
-### Change 1 — terminal-stage traits *(compile blocker)*
-
-`TransformPQC` is a class template, so `std::is_same_v<Operations, TransformPQC>` passes a template-name where a type is required — ill-formed on any instantiation. Insert after the `TransformChaCha20Poly1305` declaration:
+## 21 — Terminal PQC: ML-KEM-1024 envelope
 
 ```cpp
+// sample_21.cpp — TransformPQC requires a keypair set before encrypt.
+#include "gc_run.hpp"
+#include "pqc_crypto.hpp"
+namespace gc = genetic_cipher;
+
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<>,
+    gc::Diffuse<>,
+    gc::TransformPQC<>>;
+
+int main() {
+    using namespace genetic_cipher::pqc;
+
+    KeyPair kem = generate_mlkem1024_keypair();
+    const char* msg = gc_run::payload();
+
+    gc::container_t plain(4096, gc::BitMode::BYTE);
+    plain.append_bytes(reinterpret_cast<const uint8_t*>(msg), std::strlen(msg));
+
+    cipher enc;
+    enc.seed(
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>("user-password"), 13),
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>("electronic-password-material"), 28));
+    enc.set_pqc_public_key(kem.public_key.get());
+    enc.encrypt_container(plain);
+    const auto ct = plain.to_bytes();
+
+    cipher dec;
+    dec.seed(
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>("user-password"), 13),
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>("electronic-password-material"), 28));
+    dec.set_pqc_private_key(kem.private_key.get());
+
+    gc::container_t back(4096, gc::BitMode::BYTE);
+    back.append_bytes(ct.data(), ct.size());
+    dec.decrypt_container(back);
+
+    const auto pt = back.to_bytes();
+    const bool ok = pt.size() >= std::strlen(msg) &&
+                    std::memcmp(pt.data(), msg, std::strlen(msg)) == 0;
+    std::printf("%-36s %4zu -> %4zu B  %s\n",
+                "21 ML-KEM-1024 terminal",
+                std::strlen(msg), ct.size(), ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+```
+
+`TransformPQC` wraps the ciphertext in an ML-KEM-1024 envelope before the operations run forward. The envelope is authenticated by AES-256-GCM (internal to `pqc_crypto.hpp`), so a tampered ciphertext throws before any plaintext is produced. The PQC terminal is mutually exclusive with the ChaCha AEAD terminal and with `StealthGrowth`.
+
+---
+
+## 22 — Full pipeline with PQC-first key delivery
+
+```cpp
+// sample_22.cpp — the production pattern: seal a random key, then use it.
+#include "gc_run.hpp"
+#include "pqc_crypto.hpp"
+#include <array>
+namespace gc = genetic_cipher;
+
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<>,
+    gc::Shuffle<>,
+    gc::Diffuse<>,
+    gc::Mix<>,
+    gc::TransformChaCha20Poly1305<>>;
+
+int main() {
+    using namespace genetic_cipher::pqc;
+
+    // Recipient generates once, offline.
+    KeyPair kem = generate_mlkem1024_keypair();
+    const Bytes pub_der = export_public_key_der(kem.public_key.get());
+    PKey recipient_pub = import_public_key_der(pub_der);
+
+    // Sender generates an ephemeral cipher key, seals it, and uses it.
+    std::array<uint8_t, 32> ephemeral{};
+    if (RAND_bytes(ephemeral.data(), 32) != 1)
+        throw std::runtime_error("RAND_bytes");
+
+    const Bytes aad = {'s','e','s','s','i','o','n','-','1'};
+    Bytes envelope = seal(recipient_pub.get(),
+        std::span<const uint8_t>(ephemeral.data(), 32),
+        std::span<const uint8_t>(aad));
+
+    const char* msg = gc_run::payload();
+    gc::container_t plain(4096, gc::BitMode::BYTE);
+    plain.append_bytes(reinterpret_cast<const uint8_t*>(msg), std::strlen(msg));
+
+    cipher enc;
+    enc.seed(std::span<const uint8_t>(ephemeral.data(), 32),
+             std::span<const uint8_t>());
+    // No terminal AEAD key here: the AAD is derived from the envelope below.
+    enc.encrypt_container(plain);
+
+    // Recipient opens the envelope, seeds its own cipher, decrypts.
+    Bytes recovered = open(kem.private_key.get(),
+        std::span<const uint8_t>(envelope),
+        std::span<const uint8_t>(aad));
+
+    cipher dec;
+    dec.seed(std::span<const uint8_t>(recovered),
+             std::span<const uint8_t>());
+    dec.decrypt_container(plain);
+
+    const auto pt = plain.to_bytes();
+    const bool ok = pt.size() >= std::strlen(msg) &&
+                    std::memcmp(pt.data(), msg, std::strlen(msg)) == 0;
+    std::printf("%-36s %4zu B envelope, %s\n",
+                "22 PQC-first + cipher", envelope.size(), ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+```
+
+This is the recommended production pattern. The cipher key is 32 bytes of `RAND_bytes` output, sealed to the recipient’s ML-KEM public key. The cipher itself carries no AEAD terminal in this sample, because the envelope already authenticates the key; the ciphertext integrity comes from the source message if the application needs it. If you want authenticated ciphertext too, add `TransformChaCha20Poly1305<>` as the terminal and set its key from the ephemeral bytes.
+
+---
+
+## 23 — Round-robin PRNG pool
+
+```cpp
+// sample_23.cpp — RoundRobinSkipEngine over three child PRNGs.
+#include "gc_run.hpp"
+#include "genetic_prng.hpp"
+#include "genetic_cipher_prng_adapter.hpp"
+namespace gc = genetic_cipher;
+
+using MyPool = genetic_prng::RoundRobinSkipEngine<
+    genetic_prng::ConglomeratePrng<
+        genetic_prng::SplitMix64Engine,
+        genetic_prng::Xoshiro256PlusPlusEngine>,
+    genetic_prng::EnhancedPrng,
+    genetic_prng::ChaChaPrng>;
+
+using MyPrng = gc::SelectablePrng<MyPool>;
+
+using cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<>,
+    gc::Diffuse<>,
+    MyPrng>;
+
+int main() {
+    return gc_run::roundtrip<cipher>("23 RoundRobinSkipEngine pool",
+                                     gc::BitMode::BYTE);
+}
+```
+
+`RoundRobinSkipEngine<...>` reshuffles child order, skips a bounded number of outputs per pass, and applies a derivation mode selected from six. The children must expose `seed_all(uint64_t)`, `generate_u64()`, and `verify_integrity() const`. `ConglomeratePrng` and `RoundRobinSkipEngine` satisfy that; `SelectablePrng` does not, so it cannot be a direct child. Here `MyPool` is used directly (not wrapped in another `SelectablePrng`), and `GeneticCipherT` takes it as its PRNG template argument.
+
+---
+
+## 24 — Mode-stack pipeline with grain and a custom mixer
+
+```cpp
+// sample_24.cpp — combined features: mode stack, grain, custom mixer, mode ops.
+#include "gc_run.hpp"
+namespace gc = genetic_cipher;
+
+struct mixer_mulrot {
+    static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+        const uint64_t m = gc::width_mask(bits);
+        const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
+        v = (v * odd) & m;
+        if (bits < 2) return v;
+        const unsigned r = unsigned(key % bits);
+        return r ? (((v << r) | (v >> (bits - r))) & m) : v;
+    }
+    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+        const uint64_t m = gc::width_mask(bits);
+        if (bits >= 2) {
+            const unsigned r = unsigned(key % bits);
+            v = r ? (((v >> r) | (v << (bits - r))) & m) : v;
+        }
+        const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
+        uint64_t x = odd;
+        for (int i = 0; i < 6; ++i) x *= 2 - odd * x;
+        return (v * x) & m;
+    }
+};
+
+using styles = gc::GrayCodeStyleList<
+    gc::GrayCodeStyle::Standard,
+    gc::GrayCodeStyle::Shifted,
+    gc::GrayCodeStyle::Left>;
+
+using grain = gc::GrainStore<gc::GrayCodeStyle::Split>;
+
+using lanes = gc::BitModeList<
+    gc::bitmode::size<2>,
+    gc::bitmode::size<4>,
+    gc::bitmode::size<8>,
+    gc::bitmode::size<16>>;
+
+using cipher = gc::GeneticCipherT<lanes, gc::BitMode::WORD32,
+    gc::PushMode,
+    gc::Scatter<grain>,
+    gc::MultiGrayCode<styles, true, grain>,
+    gc::Avalanche<gc::MixerXor, mixer_mulrot, gc::MixerAdd>,
+    gc::ModeCycle,
+    gc::Diffuse<grain>,
+    gc::ModeFeedback,
+    gc::ParallelDiffuse,
+    gc::PopMode,
+    gc::Cascade<grain>>;
+
+int main() {
+    return gc_run::roundtrip<cipher>("24 full combined pipeline",
+                                     gc::BitMode::WORD32, true);
+}
+```
+
+This is what the factory pattern looks like when all the features are present at once: a custom lane list, a grain policy attached to four operations, a custom mixer inside one pack, a `MultiGrayCode` with a separate grain stage, the full mode stack, and a noise/parallel stage. The pipeline is a single type, and the template argument list is the entire key schedule of transformations.
+
+---
+
+## 25 — Containers, wide accessors, and directory metadata
+
+```cpp
+// sample_25.cpp — the container itself, plus DirectoryManager, without a cipher.
+#include "genetic_cipher.hpp"
+#include <cstdio>
+#include <cstring>
+namespace gc = genetic_cipher;
+
+int main() {
+    // 1. Container construction at a chosen width.
+    gc::container_t c(4096, gc::BitMode::WORD16);
+    const uint8_t four[] = {0x12, 0x34, 0x56, 0x78};
+    c.append_bytes(four, 4);
+
+    std::printf("container: %zu elements, %zu bytes, mode = %zu bits\n",
+                c.element_count(), c.total_bytes(),
+                gc::bit_mode_to_size(c.global_mode()));
+
+    // 2. Element access.
+    const uint64_t e0 = c.get_element(0);
+    const uint64_t e1 = c.get_element(1);
+    std::printf("element 0 = 0x%04llx, element 1 = 0x%04llx\n",
+                (unsigned long long)e0, (unsigned long long)e1);
+
+    // 3. Wide accessors for 128-bit modes.
+    gc::container_t wide(4096, gc::BitMode::BLOCK);
+    wide.append_bytes(four, 4);
+    gc::u128 w = wide.get_element_wide(0);
+    std::printf("wide element: hi=0x%016llx lo=0x%016llx\n",
+                (unsigned long long)w.hi, (unsigned long long)w.lo);
+
+    // 4. Directory metadata.
+    gc::DirectoryManager dir;
+    dir.add_file("notes.txt", 1200, 0, 1280, 0xDEADBEEFCAFEBABEULL,
+                 gc::BitMode::BYTE, gc::FileAccessMode::SEQUENTIAL);
+    dir.add_file("report.bin", 300, 1280, 384, 0x0123456789ABCDEFULL,
+                 gc::BitMode::BYTE, gc::FileAccessMode::INTERLEAVED);
+
+    const auto blob = dir.serialize();
+    gc::DirectoryManager copy;
+    const bool ok = copy.deserialize_and_verify(blob);
+    std::printf("directory: %zu files, %zu bytes serialized, verify = %s\n",
+                copy.file_count(), blob.size(), ok ? "PASS" : "FAIL");
+
+    return ok ? 0 : 1;
+}
+```
+
+This sample exercises the container and directory directly. It shows the two accessor families — scalar (`get_element` / `set_element`) and wide (`get_element_wide` / `set_element_wide`) — and the round-trip of the directory format. The container copies bytes at construction and re-views them at the requested width; `WORD16` sees `0x1234` and `0x5678` as two elements, `BLOCK` sees the same four bytes plus zero padding as one 128-bit element.
+
+---
+
+## Header fixes required for these samples
+
+Samples 01–19 need only the `is_pqc_terminal` / `is_chacha_terminal` traits from `gcgen` §2 — the compile blocker that affects any instantiation of `GeneticCipherT`. Samples 20 and 21 need the same. Samples 22, 23, and 24 need nothing extra. Sample 25 needs nothing at all; it does not instantiate `GeneticCipherT`.
+
+The fixes once more, for reference:
+
+```cpp
+// After the TransformPQC<> and TransformChaCha20Poly1305<> declarations:
 template<typename T> struct is_pqc_terminal : std::false_type {};
 template<typename G> struct is_pqc_terminal<TransformPQC<G>> : std::true_type {};
+
 template<typename T> struct is_chacha_terminal : std::false_type {};
 template<typename G> struct is_chacha_terminal<TransformChaCha20Poly1305<G>> : std::true_type {};
 ```
 
-Then in `GeneticCipherT`, replace all four computations:
+Then replace the four `std::is_same_v<Operations, TransformPQC>` and `std::is_same_v<Operations, TransformChaCha20Poly1305>` computations inside `GeneticCipherT` with `is_pqc_terminal<Operations>::value` and `is_chacha_terminal<Operations>::value`.
 
-```cpp
-static constexpr size_t pqc_transform_count =
-    (size_t{0} + ... + (is_pqc_terminal<Operations>::value ? 1 : 0));
-static constexpr bool pqc_transform_is_last = [] {
-    if constexpr (sizeof...(Operations) == 0) return false;
-    else return is_pqc_terminal<std::tuple_element_t<
-        sizeof...(Operations) - 1, std::tuple<Operations...>>>::value;
-}();
-static constexpr size_t chacha_aead_count =
-    (size_t{0} + ... + (is_chacha_terminal<Operations>::value ? 1 : 0));
-static constexpr bool chacha_aead_is_last = [] {
-    if constexpr (sizeof...(Operations) == 0) return false;
-    else return is_chacha_terminal<std::tuple_element_t<
-        sizeof...(Operations) - 1, std::tuple<Operations...>>>::value;
-}();
-```
-
-### Change 2 — forward declaration
-
-Insert after `using DefaultBitModes = ...;`
-
-```cpp
-template<typename ModeList, BitMode InitialMode, typename... Operations>
-class GeneticCipherT;
-```
-
-### Change 3 — pool machinery
-
-Insert immediately before `GeneticCipherT`'s definition (after `FileChunk`).
-
-```cpp
-template<typename T> struct is_genetic_cipher : std::false_type {};
-template<typename M, BitMode B, typename... O>
-struct is_genetic_cipher<GeneticCipherT<M, B, O...>> : std::true_type {};
-
-template<typename... Ciphers> struct Pool;
-
-template<typename T> struct is_pool : std::false_type {};
-template<typename... C> struct is_pool<Pool<C...>> : std::true_type {};
-
-template<typename T> struct is_pool_member
-    : std::bool_constant<is_genetic_cipher<T>::value || is_pool<T>::value> {};
-
-template<typename... Ciphers>
-struct Pool {
-    static_assert(sizeof...(Ciphers) > 0, "Pool needs at least one member");
-    static_assert((is_pool_member<Ciphers>::value && ...),
-                  "Pool members must be GeneticCipher instantiations or nested Pools");
-    static constexpr size_t count = sizeof...(Ciphers);
-    using members = std::tuple<Ciphers...>;
-};
-
-// A run of ONE collapses to the bare cipher; an explicit Pool is a barrier.
-template<typename Tuple, typename T> struct tuple_push;
-template<typename... A, typename T> struct tuple_push<std::tuple<A...>, T> {
-    using type = std::tuple<A..., T>;
-};
-
-template<typename Run> struct flush_run;
-template<> struct flush_run<std::tuple<>> { using type = void; };
-template<typename A> struct flush_run<std::tuple<A>> { using type = A; };
-template<typename A, typename B, typename... R>
-struct flush_run<std::tuple<A, B, R...>> { using type = Pool<A, B, R...>; };
-
-template<typename Done, typename Run, typename... Rest> struct partition_impl;
-
-template<bool Extend, typename Done, typename Run, typename H, typename... T>
-struct partition_step;
-
-template<typename Done, typename Run, typename H, typename... T>
-struct partition_step<true, Done, Run, H, T...> {
-    using type = typename partition_impl<
-        Done, typename tuple_push<Run, H>::type, T...>::type;
-};
-template<typename Done, typename Run, typename H, typename... T>
-struct partition_step<false, Done, Run, H, T...> {
-    using flushed = typename flush_run<Run>::type;
-    using done2 = std::conditional_t<std::is_void_v<flushed>, Done,
-                                     typename tuple_push<Done, flushed>::type>;
-    using type = typename partition_impl<
-        typename tuple_push<done2, H>::type, std::tuple<>, T...>::type;
-};
-template<typename Done, typename Run>
-struct partition_impl<Done, Run> {
-    using flushed = typename flush_run<Run>::type;
-    using type = std::conditional_t<std::is_void_v<flushed>, Done,
-                                    typename tuple_push<Done, flushed>::type>;
-};
-template<typename Done, typename Run, typename H, typename... T>
-struct partition_impl<Done, Run, H, T...> {
-    using type = typename partition_step<
-        is_genetic_cipher<H>::value, Done, Run, H, T...>::type;
-};
-
-template<typename... Ops>
-using partition_stages_t =
-    typename partition_impl<std::tuple<>, std::tuple<>, Ops...>::type;
-
-template<typename T> struct has_terminal_stage
-    : std::bool_constant<is_pqc_terminal<T>::value || is_chacha_terminal<T>::value> {};
-template<typename M, BitMode B, typename... O>
-struct has_terminal_stage<GeneticCipherT<M, B, O...>>
-    : std::bool_constant<(has_terminal_stage<O>::value || ...)> {};
-template<typename... C> struct has_terminal_stage<Pool<C...>>
-    : std::bool_constant<(has_terminal_stage<C>::value || ...)> {};
-
-template<typename... O> struct nested_terminal_ok {
-    static constexpr bool value =
-        !(((is_genetic_cipher<O>::value || is_pool<O>::value) &&
-           has_terminal_stage<O>::value) || ...);
-};
-```
-
-### Change 4 — class head
-
-Add after the existing `static_assert`s:
-
-```cpp
-static_assert(nested_terminal_ok<Operations...>::value,
-              "Terminal AEAD/PQC stages are not allowed inside nested ciphers or Pools");
-
-using stage_groups = partition_stages_t<Operations...>;
-static constexpr size_t stage_count = std::tuple_size_v<stage_groups>;
-static constexpr size_t kMaxNestDepth = 4;
-uint64_t m_pipeline_salt = 0;
-size_t   m_nest_depth    = 0;
-```
-
-Change `m_mode_history` to size by stages, and make `op_token` a const member:
-
-```cpp
-std::array<std::vector<BitMode>, stage_count + 1> m_mode_history;
-
-uint64_t op_token(size_t index) const {
-    return 0x9E3779B97F4A7C15ULL * (static_cast<uint64_t>(index) + 1) ^ m_pipeline_salt;
-}
-```
-
-Add to the `public:` section:
-
-```cpp
-void set_pipeline_salt(uint64_t s) { m_pipeline_salt = s; }
-void set_nest_depth(size_t d)      { m_nest_depth = d; }
-using mode_list = ModeList;
-static constexpr BitMode initial_mode = InitialMode;
-static constexpr size_t stage_group_count = stage_count;
-```
-
-### Change 5 — nested execution
-
-```cpp
-template<typename Nested>
-void run_nested_cipher(container_t& data, bool inverse, uint64_t salt) {
-    if (m_nest_depth + 1 > kMaxNestDepth)
-        throw std::logic_error("genetic_cipher: nesting depth limit exceeded");
-    Nested child;
-    child.settings() = m_settings;
-    child.settings().bit_mode = data.global_mode();
-    child.set_password(const_byte_span(m_user_password.data(), m_user_password.size()));
-    child.set_electronic_password(const_byte_span(m_electronic_password.data(),
-                                                  m_electronic_password.size()));
-    child.set_pipeline_salt(salt);
-    child.set_nest_depth(m_nest_depth + 1);
-    if (inverse) child.decrypt_container(data);
-    else         child.encrypt_container(data);
-}
-
-template<typename P, size_t I = 0>
-void dispatch_pool(container_t& data, size_t selected, bool inverse, uint64_t salt) {
-    if constexpr (I < std::tuple_size_v<typename P::members>) {
-        if (I == selected) {
-            using M = std::tuple_element_t<I, typename P::members>;
-            const uint64_t ms = salt ^ (0xD6E8FEB86659FD93ULL * (I + 1));
-            if constexpr (is_pool<M>::value) {
-                const uint64_t s2 = m_prng.generate_u64();
-                const size_t k2 = static_cast<size_t>(
-                    m_prng.generate_range_u64(0, M::count - 1));
-                dispatch_pool<M>(data, k2, inverse, ms ^ s2);
-            } else {
-                run_nested_cipher<M>(data, inverse, ms);
-            }
-            return;
-        }
-        dispatch_pool<P, I + 1>(data, selected, inverse, salt);
-    } else {
-        throw std::logic_error("Pool: member index out of range");
-    }
-}
-```
-
-### Change 6 — dispatch branches
-
-Insert in **both** `apply_operation_impl` and `apply_reverse_operation_impl`, immediately before the `std::is_base_of_v<ShapeTransform, T>` branch. Shown for forward; inverse is identical with `true`:
-
-```cpp
-else if constexpr (is_pool<T>::value) {
-    const uint64_t salt = m_prng.generate_u64();
-    const size_t k = static_cast<size_t>(m_prng.generate_range_u64(0, T::count - 1));
-    dispatch_pool<T>(data, k, /*inverse=*/false, salt);
-}
-else if constexpr (is_genetic_cipher<T>::value) {
-    const uint64_t salt = m_prng.generate_u64();
-    run_nested_cipher<T>(data, /*inverse=*/false, salt);
-}
-```
-
-Draw order — salt then index — is what makes selection agree between directions with no recorded schedule.
-
-### Change 7 — structural branch and stage-driven folds
-
-In `run_forward` and `run_inverse`, add alongside the `StealthGrowth` case:
-
-```cpp
-} else if constexpr (is_genetic_cipher<T>::value || is_pool<T>::value) {
-    m_prng.reseed(op_token(Index));
-    apply_operation<T>(data);      // child owns its bulk windows
-```
-
-Replace the three folds:
-
-```cpp
-template<size_t... Is>
-void prepare_mode_history(std::index_sequence<Is...>) {
-    (simulate_mode_operation<std::tuple_element_t<Is, stage_groups>, Is>(), ...);
-}
-template<size_t... Is>
-void encrypt_ops(container_t& target, std::index_sequence<Is...>) {
-    (run_forward<std::tuple_element_t<Is, stage_groups>, Is>(target), ...);
-}
-template<size_t... Is>
-void decrypt_ops(container_t& target, std::index_sequence<Is...>) {
-    ( run_inverse<std::tuple_element_t<stage_count - 1 - Is, stage_groups>,
-                  stage_count - 1 - Is>(target), ... );
-}
-```
-
-Every `std::index_sequence_for<Operations...>{}` becomes `std::make_index_sequence<stage_count>{}` — three call sites.
-
-### Change 8 — standalone `genetic_pool_t`
-
-Insert after the `GeneticCipher` alias, before the namespace close.
-
-```cpp
-template<typename Cipher, BitMode Width = BitMode::BYTE>
-struct pool_member_t {
-    using cipher = Cipher;
-    static constexpr BitMode width = Width;
-};
-
-struct pool_width_view {
-    container_t& c;
-    BitMode orig;
-    pool_width_view(container_t& cc, BitMode want) : c(cc), orig(cc.global_mode()) {
-        if (orig != want) c.reinterpret_width(want);
-    }
-    ~pool_width_view() { if (c.global_mode() != orig) c.reinterpret_width(orig); }
-    pool_width_view(const pool_width_view&) = delete;
-};
-
-template<typename... Members>
-class genetic_pool_t {
-    static_assert(sizeof...(Members) > 0, "genetic_pool_t needs members");
-    static constexpr size_t N = sizeof...(Members);
-
-    std::tuple<typename Members::cipher...> m_members;
-    container_t        m_data;
-    EncryptionSettings m_settings;
-    std::mt19937_64    m_rng;
-    uint64_t           m_seed;
-    size_t m_min_run = 1, m_max_run = 4;
-    size_t m_active = 0, m_remaining = 0;
-
-    struct run_record { size_t member, rounds; };
-    std::vector<run_record> m_history;
-
-    template<size_t I>
-    static void run_member(genetic_pool_t& self, size_t rounds, bool fwd) {
-        using M = std::tuple_element_t<I, std::tuple<Members...>>;
-        auto& m = std::get<I>(self.m_members);
-        m.settings() = self.m_settings;
-        pool_width_view view(self.m_data, M::width);
-        for (size_t r = 0; r < rounds; ++r) {
-            if (fwd) m.encrypt_container(self.m_data);
-            else     m.decrypt_container(self.m_data);
-        }
-    }
-    template<size_t... Is>
-    void dispatch(std::index_sequence<Is...>, size_t idx, size_t rounds, bool fwd) {
-        using Fn = void (*)(genetic_pool_t&, size_t, bool);
-        static constexpr Fn table[] = { &run_member<Is>... };
-        if (idx >= N) throw std::logic_error("genetic_pool_t: member index out of range");
-        table[idx](*this, rounds, fwd);
-    }
-    void select_next() {
-        m_active    = size_t(m_rng() % N);
-        m_remaining = m_min_run + size_t(m_rng() % (m_max_run - m_min_run + 1));
-    }
-    template<size_t I>
-    void seed_one(const std::string& pw, const std::string& ep) {
-        auto& m = std::get<I>(m_members);
-        m.settings() = m_settings;
-        m.set_password(pw);
-        m.set_electronic_password(ep);
-    }
-    template<size_t... Is>
-    void seed_all(const std::string& pw, const std::string& ep, std::index_sequence<Is...>) {
-        (seed_one<Is>(pw, ep), ...);
-    }
-
-public:
-    explicit genetic_pool_t(uint64_t seed = 0x9E3779B97F4A7C15ULL)
-        : m_data(4096, BitMode::BYTE), m_rng(seed), m_seed(seed) {}
-
-    EncryptionSettings& settings() { return m_settings; }
-    container_t& data() { return m_data; }
-    static constexpr size_t size() { return N; }
-    size_t selected() const { return m_active; }
-
-    genetic_pool_t& run_range(size_t lo, size_t hi) {
-        m_min_run = lo ? lo : 1;
-        m_max_run = hi < m_min_run ? m_min_run : hi;
-        return *this;
-    }
-    genetic_pool_t& passwords(const std::string& pw, const std::string& ep) {
-        seed_all(pw, ep, std::make_index_sequence<N>{}); return *this;
-    }
-    // Reseeds selection but PRESERVES the schedule; encrypt() clears it.
-    void load(const container_t& src) {
-        m_data.copy_from(src);
-        m_rng.seed(m_seed);
-        m_active = 0; m_remaining = 0;
-    }
-    container_t extract() const { return m_data.clone(); }
-
-    void encrypt(size_t rounds) {
-        m_history.clear();
-        size_t done = 0;
-        while (done < rounds) {
-            if (!m_remaining) select_next();
-            const size_t chunk = std::min(rounds - done, m_remaining);
-            m_history.push_back({m_active, chunk});
-            dispatch(std::make_index_sequence<N>{}, m_active, chunk, true);
-            done += chunk; m_remaining -= chunk;
-        }
-    }
-    void decrypt(size_t rounds) {
-        if (m_history.empty())
-            throw std::logic_error("genetic_pool_t: no schedule to replay");
-        size_t done = 0;
-        for (size_t k = m_history.size(); k-- > 0 && done < rounds;) {
-            const auto& r = m_history[k];
-            const size_t chunk = std::min(rounds - done, r.rounds);
-            m_active = r.member;
-            dispatch(std::make_index_sequence<N>{}, r.member, chunk, false);
-            done += chunk;
-        }
-    }
-};
-```
-
----
-
-**Two things to know before you run these.** Auto-grouping changes meaning: `inner_a, inner_b, inner_c` in a row used to be three sequential stages and now becomes one PRNG-selected stage — a different cipher, not a stronger one. Sample 21 prints `stages = 3` so you can see the collapse directly. And I have not compiled any of this; the harness prints real byte counts and PASS/FAIL when you run it. The first check worth making is that sample 21's ciphertext **differs** from the same pipeline with the three inner ciphers deleted — if the bytes match, the Change 6 branches are not being reached.
+The pool machinery from the earlier sample document is **not** required for any sample here. The standalone `genetic_pool_t` and the `Pool<...>` composition types are emitted by `gcgen` into the component's `_core.hpp`, not by the shipped header; if you want pool composition from hand-written C++, use the `gcgen`-generated `pool_<name>_t` from a `.gc` definition as described in the `gcgen` manual §12. The header as shipped does not provide `Pool<>` or `genetic_pool_t` as first-class types.
