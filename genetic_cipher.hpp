@@ -79,6 +79,9 @@ inline T read_pod(const uint8_t*& p) {
 using byte_span       = std::span<uint8_t>;
 using const_byte_span = std::span<const uint8_t>;
 
+// Used by dispatchers to reject an unregistered extension at compile time.
+template<typename> inline constexpr bool dependent_false_v = false;
+
 constexpr size_t MAX_CONCURRENT_CHUNKS = 16;
 
 // ============================================================================
@@ -446,6 +449,15 @@ private:
         if (entry.filename.empty())
             throw std::invalid_argument("Directory entry needs a filename");
         auto it = m_files.find(entry.filename);
+        // Enforce path uniqueness in the shared insertion point so callers of
+        // either add_file overload cannot silently replace a different source
+        // file that happens to have the same basename.
+        if (it != m_files.end() &&
+            it->second.original_path != entry.original_path) {
+            throw std::invalid_argument(
+                "Directory basename collision: " + entry.filename +
+                " already maps to " + it->second.original_path);
+        }
         uint64_t new_total = m_total_size;
         if (it != m_files.end()) {
             if (it->second.original_size > new_total)
@@ -481,16 +493,6 @@ public:
         entry.access_mode      = access_mode;
         entry.timestamp        = std::chrono::system_clock::now();
 
-        // FIX: the key is the basename, so "a/notes.txt" and "b/notes.txt"
-        // silently replaced one another and one file was lost from the archive.
-        // Re-adding the SAME source path is still allowed (it is an update).
-        auto existing = m_files.find(entry.filename);
-        if (existing != m_files.end() &&
-            existing->second.original_path != entry.original_path) {
-            throw std::invalid_argument(
-                "Directory basename collision: " + entry.filename +
-                " already maps to " + existing->second.original_path);
-        }
         install(std::move(entry));
     }
 
@@ -840,7 +842,7 @@ private:
     bool     m_bulk_uniform      = true;
     std::atomic<bool> m_bulk_active{false};
     std::atomic<std::thread::id> m_bulk_owner{};
-    std::mutex m_bulk_mutex;                     // held for the whole window
+    mutable std::mutex m_bulk_mutex;             // held for the whole window
 
     // ---- optional file form and stealth payload ---------------------------
     std::string m_backing_path;                  // empty => memory only
@@ -1348,6 +1350,10 @@ public:
     }
 
     uint64_t get_element_locked(uint64_t element_index) const {
+        // Serialize non-owner access with the complete bulk window. Without this
+        // gate, a writer could mutate node storage after begin_bulk() snapshots
+        // it but before end_bulk() writes the owner's buffer back.
+        std::unique_lock bulk_gate(m_bulk_mutex);
         std::shared_lock lock(m_list_mutex);
         auto [node, offset] = find_node_at_element(element_index);
         if (!node) return 0;
@@ -1368,6 +1374,9 @@ public:
     }
 
     void set_element_locked(uint64_t element_index, uint64_t value) {
+        // Lock order: bulk -> list. The bulk owner uses the in-memory fast path
+        // and never enters this function while holding m_bulk_mutex.
+        std::unique_lock bulk_gate(m_bulk_mutex);
         std::unique_lock lock(m_list_mutex);
         auto [node, offset] = find_node_at_element(element_index);
         if (!node) return;
@@ -1787,10 +1796,19 @@ public:
     }
 
     std::vector<uint64_t> read_tagged_chunk(const std::string& tag) const {
-        node_t* node = find_node_by_tag(tag);
+        // Pin node lifetime before resolving the tag. Do not call
+        // find_node_by_tag() here: it takes tag -> map locks, while writers use
+        // list -> map/tag. Resolve the id under tag lock, release it, then map.
+        std::shared_lock list_lock(m_list_mutex);
+        uint64_t node_id = 0;
+        {
+            std::shared_lock tag_lock(m_tag_mutex);
+            auto it = m_tag_to_node.find(tag);
+            if (it == m_tag_to_node.end()) return {};
+            node_id = it->second;
+        }
+        node_t* node = find_node_by_id(node_id);
         if (!node) return {};
-        // FIX: this read used to run with no list lock at all.
-        std::shared_lock lock(m_list_mutex);
         require_scalar_width(node->mode);
         std::vector<uint64_t> result(node->element_count);
         for (size_t i = 0; i < node->element_count; ++i)
@@ -4977,10 +4995,19 @@ private:
     }
 
     void apply_permutation(container_t& data, const std::vector<size_t>& perm) {
-        std::vector<uint64_t> temp(data.element_count());
-        for (size_t i = 0; i < temp.size(); ++i)
-            temp[i] = data.get_element(i < perm.size() ? perm[i] : i);
-        for (size_t i = 0; i < temp.size(); ++i) data.set_element(i, temp[i]);
+        const size_t n = data.element_count();
+        const size_t covered = std::min(perm.size(), n);
+        std::vector<uint8_t> seen(covered, uint8_t{0});
+        for (size_t i = 0; i < covered; ++i) {
+            if (perm[i] >= covered || seen[perm[i]])
+                throw std::invalid_argument(
+                    "apply_permutation: prefix must be a permutation of [0, perm.size())");
+            seen[perm[i]] = 1;
+        }
+        std::vector<uint64_t> temp(n);
+        for (size_t i = 0; i < n; ++i)
+            temp[i] = data.get_element(i < covered ? perm[i] : i);
+        for (size_t i = 0; i < n; ++i) data.set_element(i, temp[i]);
     }
 
     // FIX 7: the inverse vector used to be zero-initialised. apply_permutation()
@@ -4995,7 +5022,14 @@ private:
         std::vector<size_t> inverse(n);
         std::iota(inverse.begin(), inverse.end(), size_t{0});
         const size_t covered = std::min(perm.size(), n);
-        for (size_t i = 0; i < covered; ++i) inverse[perm[i]] = i;
+        std::vector<uint8_t> seen(covered, uint8_t{0});
+        for (size_t i = 0; i < covered; ++i) {
+            if (perm[i] >= covered || seen[perm[i]])
+                throw std::invalid_argument(
+                    "unapply_permutation: prefix must be a permutation of [0, perm.size())");
+            seen[perm[i]] = 1;
+            inverse[perm[i]] = i;
+        }
         apply_permutation(data, inverse);
     }
 
@@ -7720,8 +7754,10 @@ private:
             T transform(m_settings.shape_distribution);
             apply_transform(&transform, data, false);
         }
-        // A type that reaches here matches nothing and is a silent no-op. Every
-        // supported tag is listed above; add new tags before this point.
+        else {
+            static_assert(dependent_false_v<T>,
+                "Unregistered GeneticCipher operation: add forward dispatch and its inverse");
+        }
     }
 
     template<typename T>
@@ -7822,6 +7858,10 @@ private:
         else if constexpr (std::is_base_of_v<ShapeTransform, T>) {
             T transform(m_settings.shape_distribution);
             apply_transform(&transform, data, true);
+        }
+        else {
+            static_assert(dependent_false_v<T>,
+                "Unregistered GeneticCipher operation: add inverse dispatch");
         }
     }
 
