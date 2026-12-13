@@ -18,8 +18,6 @@
 // - "Pseudo-Random Number Generators for Vector Processors and Multicore Processors" (randomvector.pdf)
 // - "Chaotic Random Number Generators with Random Cycle Lengths" (chaosran.pdf)
 // - "Calculation Methods for Wallenius' Noncentral Hypergeometric Distribution" (nchyp1.pdf)
-//
-// Implementation by Anthony Matarazzo (c) 2026 MIT License
 
 #ifndef GENETIC_PRNG_HPP
 #define GENETIC_PRNG_HPP
