@@ -447,6 +447,170 @@ gc::make_bit_mode(n); gc::width_mask(n); gc::width_mask128(n); gc::bit_mode_to_s
 gc::u128_add / u128_sub / u128_mul / u128_and / u128_or / u128_xor / u128_shl / u128_shr
 ```
 
+
+```cpp
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <iostream>
+namespace gc = genetic_cipher;
+
+// helpers used by every example
+static gc::container_t from_text(const std::string& s, gc::BitMode m = gc::BitMode::BYTE) {
+    gc::container_t c(4096, m);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+template <class C> static void keys(C& c) {
+    c.set_password("my password");
+    c.set_electronic_password("my second secret");
+}
+#define OK(x) do { if(!(x)){ std::cerr<<"QUICKSTART FAILED: "#x" line "<<__LINE__<<"\n"; return 1; } } while(0)
+
+int main() {
+    const std::string msg = "Hello, Genetic Cipher!";
+
+    { // 1. Minimal
+        using Cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+                                         gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+        Cipher enc; keys(enc);
+        gc::container_t ct = enc.encrypt(from_text(msg));
+        Cipher dec; keys(dec);
+        gc::container_t pt = dec.decrypt(ct);
+        OK(to_text(pt, msg.size()) == msg);
+    }
+    { // 2. Any width 1..128
+        constexpr auto W = gc::make_bit_mode(64);          // or gc::BitMode::WORD64
+        using Cipher = gc::GeneticCipher<W, gc::Rotate<>, gc::ArithmeticAdd<>, gc::BitwiseXor<>>;
+        Cipher enc; keys(enc); enc.settings().bit_mode = W;
+        auto ct = enc.encrypt(from_text(msg, W));
+        Cipher dec; keys(dec); dec.settings().bit_mode = W;
+        OK(to_text(dec.decrypt(ct), msg.size()) == msg);
+    }
+    { // 3. Gray-code styles via GrainStore
+        using G = gc::GrainStore<gc::GrayCodeStyle::Standard, gc::GrayCodeStyle::Rotated>;
+        using Cipher = gc::GeneticCipher<gc::BitMode::WORD32,
+                           gc::BitwiseGrayCode<G>, gc::ArithmeticMul<G>, gc::Scatter<G>>;
+        Cipher enc; keys(enc); enc.settings().bit_mode = gc::BitMode::WORD32;
+        auto ct = enc.encrypt(from_text(msg, gc::BitMode::WORD32));
+        Cipher dec; keys(dec); dec.settings().bit_mode = gc::BitMode::WORD32;
+        OK(to_text(dec.decrypt(ct), msg.size()) == msg);
+        using SL = gc::GrayCodeStyleList<gc::GrayCodeStyle::Standard, gc::GrayCodeStyle::Left>;
+        using Multi = gc::GeneticCipher<gc::BitMode::BYTE, gc::MultiGrayCode<SL, /*cascade=*/true>>;
+        Multi m; keys(m); (void)m.encrypt(from_text(msg));
+    }
+    { // 4. Noise (toggle sources in settings)
+        using Cipher = gc::GeneticCipher<gc::BitMode::WORD32, gc::BitwiseXor<>, gc::NoiseWhite, gc::NoisePink,
+                                         gc::NoiseGaussian, gc::Diffuse<>>;
+        Cipher enc; keys(enc); enc.settings().bit_mode = gc::BitMode::WORD32;
+        enc.settings().noise_level = 0.2; enc.settings().enable_pink_noise = true;
+        auto ct = enc.encrypt(from_text(msg, gc::BitMode::WORD32));
+        Cipher dec; keys(dec); dec.settings() = enc.settings();
+        OK(to_text(dec.decrypt(ct), msg.size()) == msg);
+    }
+    { // 5. Mode stack: change element width mid-pipeline
+        using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>, gc::PushMode,
+                           gc::ArithmeticAdd<>, gc::Scatter<>, gc::PopMode, gc::Diffuse<>>;
+        Cipher enc; keys(enc); auto ct = enc.encrypt(from_text(msg));
+        Cipher dec; keys(dec); OK(to_text(dec.decrypt(ct), msg.size()) == msg);
+    }
+    { // 6. StealthGrowth<percent>: ciphertext grows by ~percent plus a keyed integrity tag
+        using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>, gc::Scatter<>, gc::StealthGrowth<25>>;
+        Cipher enc; keys(enc); auto ct = enc.encrypt(from_text(msg));
+        Cipher dec; keys(dec); OK(to_text(dec.decrypt(ct), msg.size()) == msg);
+        Cipher bad; bad.set_password("wrong"); bad.set_electronic_password("my second secret");
+        bool threw = false; try { bad.decrypt(ct); } catch (const std::exception&) { threw = true; }
+        OK(threw);
+    }
+    { // 7. Authenticated encryption: ChaCha20-Poly1305 terminal
+        using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::Scatter<>, gc::Diffuse<>,
+                                         gc::TransformChaCha20Poly1305<>>;
+        std::array<uint8_t, 32> key{}; for (int i = 0; i < 32; ++i) key[i] = uint8_t(i);   // use a real random key!
+        const uint8_t aad[] = {'v', '1'};
+        Cipher enc; keys(enc); enc.set_chacha20_poly1305_key(key); enc.set_chacha20_poly1305_aad(aad);
+        auto ct = enc.encrypt(from_text(msg));
+        Cipher dec; keys(dec); dec.set_chacha20_poly1305_key(key); dec.set_chacha20_poly1305_aad(aad);
+        OK(to_text(dec.decrypt(ct), msg.size()) == msg);       // tampering/wrong key/AAD => exception
+    }
+    { // 8. Post-quantum envelope: ML-KEM-1024
+        using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::Scatter<>, gc::TransformPQC<>>;
+        auto kp = gc::pqc::generate_mlkem1024_keypair();
+        EVP_PKEY_up_ref(kp.public_key.get());                   // PKey is move-only; share the handle
+        Cipher enc; keys(enc); enc.set_pqc_public_key(gc::pqc::PKey(kp.public_key.get()));
+        auto ct = enc.encrypt(from_text(msg));
+        Cipher dec; keys(dec); dec.set_pqc_private_key(std::move(kp.private_key));
+        OK(to_text(dec.decrypt(ct), msg.size()) == msg);
+    }
+    { // 9. Compose ciphers: nested cipher and Pool
+        using Inner  = gc::GeneticCipher<gc::BitMode::WORD16, gc::BitwiseXor<>, gc::Scatter<>>;
+        using Nested = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseNot<>, Inner, gc::Diffuse<>>;
+        using Pooled = gc::GeneticCipher<gc::BitMode::BYTE,
+                           gc::Pool<gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>>,
+                                    gc::GeneticCipher<gc::BitMode::BYTE, gc::Rotate<>>>>;
+        Nested n1; keys(n1); auto c1 = n1.encrypt(from_text(msg)); Nested n2; keys(n2); OK(to_text(n2.decrypt(c1), msg.size()) == msg);
+        Pooled p1; keys(p1); auto c2 = p1.encrypt(from_text(msg)); Pooled p2; keys(p2); OK(to_text(p2.decrypt(c2), msg.size()) == msg);
+    }
+    { // 10. Custom shape transforms (plugged in at runtime)
+        using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>>;
+        Cipher enc; keys(enc); enc.add_transform(std::make_unique<gc::CircleTransform>());
+        enc.add_transform(std::make_unique<gc::ModExpTransform>());
+        auto ct = enc.encrypt(from_text(msg));
+        Cipher dec; keys(dec); dec.add_transform(std::make_unique<gc::CircleTransform>());
+        dec.add_transform(std::make_unique<gc::ModExpTransform>());
+        OK(to_text(dec.decrypt(ct), msg.size()) == msg);
+    }
+    { // 11. Files: encrypt to an archive, extract later
+        namespace fs = std::filesystem;
+        auto dir = fs::temp_directory_path() / "gc_quickstart"; fs::remove_all(dir); fs::create_directories(dir / "out");
+        { std::ofstream(dir / "notes.txt") << "secret notes"; }
+        using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+        Cipher enc; keys(enc);
+        enc.settings().file_access_mode = gc::FileAccessMode::INTERLEAVED;
+        enc.add_input_file((dir / "notes.txt").string());
+        enc.save_encrypted((dir / "vault.gcz").string());
+        Cipher dec; keys(dec);
+        dec.load_encrypted((dir / "vault.gcz").string());
+        dec.extract_all_files((dir / "out").string());              // or dec.extract_file("notes.txt", path)
+        std::ifstream f(dir / "out" / "notes.txt"); std::string s((std::istreambuf_iterator<char>(f)), {});
+        OK(s == "secret notes");
+        fs::remove_all(dir);
+    }
+    { // 12. In-place operation on the cipher's own buffer
+        using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>, gc::Diffuse<>>;
+        Cipher c; keys(c); c.data().copy_from(from_text(msg));
+        c.encrypt_in_place(); c.decrypt_in_place();
+        OK(to_text(c.data(), msg.size()) == msg);
+    }
+    { // 13. Tuning settings
+        using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>, gc::Scatter<>>;
+        Cipher c; keys(c);
+        auto& s = c.settings();
+        s.key_derivation_rounds = 10000;  s.noise_level = 0.1;    s.scatter_passes = 3;
+        s.diffusion_rounds = 10;          s.container_chunk_size = 4096;
+        s.async_workers = 2;              s.enable_stealth_overlay = false;
+        s.minimum_encrypted_size = 4096;  // pads only in the ChaCha20-Poly1305 mode
+        (void)c.encrypt(from_text(msg));
+    }
+    { // 14. Using the PRNG and container directly
+        gc::CryptographicPRNG rng; std::string p = "pw", e = "ep";
+        rng.seed({(const uint8_t*)p.data(), p.size()}, {(const uint8_t*)e.data(), e.size()});
+        uint64_t x = rng.generate_u64(); (void)x; (void)rng.generate_range_u64(1, 6);
+        (void)rng.generate_double(); (void)rng.generate_permutation(10); (void)rng.generate_bytes(16);
+        gc::container_t c(4096, gc::make_bit_mode(5));            // 5-bit elements
+        uint64_t v[] = {1, 2, 31}; c.append_elements(v, 3);
+        OK(c.get_element(2) == 31 && c.element_count() == 3);
+        gc::container_t w(4096, gc::BitMode::BLOCK); w.append_zero_elements(1);
+        w.set_element_wide(0, {0x1, 0x2}); OK((w.get_element_wide(0) == gc::u128{0x1, 0x2}));
+    }
+    std::cout << "all quick-start examples OK\n";
+}
+
+```
+
+
 ---
 
 ## License
