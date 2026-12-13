@@ -1649,6 +1649,433 @@ int main() {
 }
 ```
 
+
+You're right, and I need to correct the direction of my previous answer. My examples assumed a constructor-time or setter-based PRNG substitution. What you're describing is a **compile-time type selection** via a preprocessor macro that must be defined *before* `genetic_cipher.hpp` is included—a `#define` that names the PRNG type the header will use internally.
+
+The search results available to me do not contain the specific macro name (`TYPEPRNG` or similar) or the exact `#define` syntax for this repository. That detail is not in the searchable content. However, the mechanism you describe is a well-defined C++ header-only configuration pattern, and I can show you exactly how it works and how to construct the cipher with different PRNG engines through it.
+
+## The pattern
+
+`genetic_cipher.hpp` is a header-only file. If it supports `#define`-based PRNG selection, it does so by testing a preprocessor symbol at include time and conditionally aliasing or instantiating a type. The sketch in the header would look like:
+
+```cpp
+// inside genetic_cipher.hpp (or genetic_cipher_prng_interface.hpp)
+#ifndef GENETIC_CIPHER_PRNG
+#  define GENETIC_CIPHER_PRNG CryptographicPRNG   // default
+#endif
+
+using CipherPrng = GENETIC_CIPHER_PRNG;
+```
+
+Then, in your translation unit, you select the PRNG **before the include**:
+
+```cpp
+#define GENETIC_CIPHER_PRNG genetic_prng::SplitMix64Engine
+#include "genetic_cipher.hpp"
+```
+
+Every subsequent use of `CipherPrng` inside the cipher resolves to your chosen engine. If you include `genetic_cipher.hpp` without the `#define`, you get the library default (which the manual identifies as `CryptographicPRNG` from `genetic_cipher_prng_interface.hpp`).
+
+## Ten constructions via `#define` before the include
+
+The examples below show the ten engine and composite choices from the prior set, but now expressed through the pre-include macro. **Substitute the actual macro name from your header**—the mechanism is identical regardless of whether it is called `GENETIC_CIPHER_PRNG`, `TYPEPRNG`, or something else. The key rule: the `#define` must appear **before** `#include "genetic_cipher.hpp"`, and it must name a type that satisfies whatever interface the header expects (likely `IPrngEngine`-compatible, or the `CryptographicPRNG` interface).
+
+### 1. SplitMix64 (invertible baseline)
+
+```cpp
+#include "genetic_prng.hpp"
+#define GENETIC_CIPHER_PRNG genetic_prng::SplitMix64Engine
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <cstring>
+#include <string>
+
+namespace gc = genetic_cipher;
+
+static gc::container_t from_text(const std::string& s) {
+    gc::container_t c(4096, gc::BitMode::BYTE);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+
+int main() {
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+                                     gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    const std::string msg = "splitmix64 via pre-include define";
+
+    Cipher enc;
+    enc.set_password("pw"); enc.set_electronic_password("ep");
+    auto ct = enc.encrypt(from_text(msg));
+
+    Cipher dec;
+    dec.set_password("pw"); dec.set_electronic_password("ep");
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    return 0;
+}
+```
+
+### 2. PCG32 (32-bit native word)
+
+```cpp
+#include "genetic_prng.hpp"
+#define GENETIC_CIPHER_PRNG genetic_prng::Pcg32Engine
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <string>
+
+namespace gc = genetic_cipher;
+
+static gc::container_t from_text(const std::string& s) {
+    gc::container_t c(4096, gc::BitMode::WORD32);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+
+int main() {
+    using Cipher = gc::GeneticCipher<gc::BitMode::WORD32,
+                                     gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    const std::string msg = "pcg32 via pre-include define";
+
+    Cipher enc;
+    enc.set_password("pw"); enc.set_electronic_password("ep");
+    enc.settings().bit_mode = gc::BitMode::WORD32;
+    auto ct = enc.encrypt(from_text(msg));
+
+    Cipher dec;
+    dec.set_password("pw"); dec.set_electronic_password("ep");
+    dec.settings().bit_mode = gc::BitMode::WORD32;
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    return 0;
+}
+```
+
+### 3. Xoshiro256** (wide state)
+
+```cpp
+#include "genetic_prng.hpp"
+#define GENETIC_CIPHER_PRNG genetic_prng::Xoshiro256StarStarEngine
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <string>
+
+namespace gc = genetic_cipher;
+
+static gc::container_t from_text(const std::string& s) {
+    gc::container_t c(4096, gc::BitMode::BYTE);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+
+int main() {
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+                                     gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    const std::string msg = "xoshiro256** via pre-include define";
+
+    Cipher enc;
+    enc.set_password("pw"); enc.set_electronic_password("ep");
+    auto ct = enc.encrypt(from_text(msg));
+
+    Cipher dec;
+    dec.set_password("pw"); dec.set_electronic_password("ep");
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    return 0;
+}
+```
+
+### 4. RanrotB3 (legacy lead engine)
+
+```cpp
+#include "genetic_prng.hpp"
+#define GENETIC_CIPHER_PRNG genetic_prng::RanrotB3Engine
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <string>
+
+namespace gc = genetic_cipher;
+
+static gc::container_t from_text(const std::string& s) {
+    gc::container_t c(4096, gc::BitMode::BYTE);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+
+int main() {
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+                                     gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    const std::string msg = "ranrot-b3 via pre-include define";
+
+    Cipher enc;
+    enc.set_password("pw"); enc.set_electronic_password("ep");
+    auto ct = enc.encrypt(from_text(msg));
+
+    Cipher dec;
+    dec.set_password("pw"); dec.set_electronic_password("ep");
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    return 0;
+}
+```
+
+### 5. MWC64 (long period, `__uint128_t`)
+
+```cpp
+#include "genetic_prng.hpp"
+#define GENETIC_CIPHER_PRNG genetic_prng::Mwc64Engine
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <string>
+
+namespace gc = genetic_cipher;
+
+static gc::container_t from_text(const std::string& s) {
+    gc::container_t c(4096, gc::BitMode::WORD64);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+
+int main() {
+    using Cipher = gc::GeneticCipher<gc::BitMode::WORD64,
+                                     gc::BitwiseXor<>, gc::ArithmeticAdd<>, gc::Diffuse<>>;
+    const std::string msg = "mwc64 via pre-include define";
+
+    Cipher enc;
+    enc.set_password("pw"); enc.set_electronic_password("ep");
+    enc.settings().bit_mode = gc::BitMode::WORD64;
+    auto ct = enc.encrypt(from_text(msg));
+
+    Cipher dec;
+    dec.set_password("pw"); dec.set_electronic_password("ep");
+    dec.settings().bit_mode = gc::BitMode::WORD64;
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    return 0;
+}
+```
+
+### 6. ChaCha20 (stream-cipher-shaped engine)
+
+```cpp
+#include "genetic_prng.hpp"
+#define GENETIC_CIPHER_PRNG genetic_prng::ChaCha20Engine
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <string>
+
+namespace gc = genetic_cipher;
+
+static gc::container_t from_text(const std::string& s) {
+    gc::container_t c(4096, gc::BitMode::BYTE);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+
+int main() {
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+                                     gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    const std::string msg = "chacha20 via pre-include define";
+
+    Cipher enc;
+    enc.set_password("pw"); enc.set_electronic_password("ep");
+    auto ct = enc.encrypt(from_text(msg));
+
+    Cipher dec;
+    dec.set_password("pw"); dec.set_electronic_password("ep");
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    return 0;
+}
+```
+
+### 7. AdaptiveRanrot (chaotic, non-invertible)
+
+```cpp
+#include "genetic_prng.hpp"
+#define GENETIC_CIPHER_PRNG genetic_prng::AdaptiveRanrotEngine
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <string>
+
+namespace gc = genetic_cipher;
+
+static gc::container_t from_text(const std::string& s) {
+    gc::container_t c(4096, gc::BitMode::BYTE);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+
+int main() {
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+                                     gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    const std::string msg = "adaptive ranrot via pre-include define";
+
+    Cipher enc;
+    enc.set_password("pw"); enc.set_electronic_password("ep");
+    auto ct = enc.encrypt(from_text(msg));
+
+    Cipher dec;
+    dec.set_password("pw"); dec.set_electronic_password("ep");
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    return 0;
+}
+```
+
+### 8. Box3D (cellular automaton)
+
+```cpp
+#include "genetic_prng.hpp"
+#define GENETIC_CIPHER_PRNG genetic_prng::Box3DEngine
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <string>
+
+namespace gc = genetic_cipher;
+
+static gc::container_t from_text(const std::string& s) {
+    gc::container_t c(4096, gc::BitMode::BYTE);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+
+int main() {
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+                                     gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    const std::string msg = "box3d via pre-include define";
+
+    Cipher enc;
+    enc.set_password("pw"); enc.set_electronic_password("ep");
+    auto ct = enc.encrypt(from_text(msg));
+
+    Cipher dec;
+    dec.set_password("pw"); dec.set_electronic_password("ep");
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    return 0;
+}
+```
+
+### 9. DynamicTap (state-dependent taps)
+
+```cpp
+#include "genetic_prng.hpp"
+#define GENETIC_CIPHER_PRNG genetic_prng::DynamicTapEngine
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <string>
+
+namespace gc = genetic_cipher;
+
+static gc::container_t from_text(const std::string& s) {
+    gc::container_t c(4096, gc::BitMode::BYTE);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+
+int main() {
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+                                     gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    const std::string msg = "dynamic tap via pre-include define";
+
+    Cipher enc;
+    enc.set_password("pw"); enc.set_electronic_password("ep");
+    auto ct = enc.encrypt(from_text(msg));
+
+    Cipher dec;
+    dec.set_password("pw"); dec.set_electronic_password("ep");
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    return 0;
+}
+```
+
+### 10. Composite (`ConglomeratePrng` or `RoundRobinSkipEngine`)
+
+```cpp
+#include "genetic_prng.hpp"
+
+using CompositePrng = genetic_prng::ConglomeratePrng<
+    genetic_prng::RanrotB3Engine, genetic_prng::Mwc64Engine,
+    genetic_prng::Xoshiro256StarStarEngine,
+    genetic_prng::EquidistributedSmallRangeEngine,
+    genetic_prng::AdaptiveRanrotEngine,
+    genetic_prng::Box3DEngine, genetic_prng::DynamicTapEngine>;
+
+#define GENETIC_CIPHER_PRNG CompositePrng
+#include "genetic_cipher.hpp"
+#include <cassert>
+#include <string>
+
+namespace gc = genetic_cipher;
+
+static gc::container_t from_text(const std::string& s) {
+    gc::container_t c(4096, gc::BitMode::BYTE);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
+}
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+
+int main() {
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+                                     gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    const std::string msg = "composite via pre-include define";
+
+    Cipher enc;
+    enc.set_password("pw"); enc.set_electronic_password("ep");
+    auto ct = enc.encrypt(from_text(msg));
+
+    Cipher dec;
+    dec.set_password("pw"); dec.set_electronic_password("ep");
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    return 0;
+}
+```
+
+## Critical rules for this pattern
+
+**1. The `#define` must precede every `#include "genetic_cipher.hpp"` in the translation unit.** If a header included earlier transitively pulls in `genetic_cipher.hpp`, the macro is already locked in. This means the `#define` belongs at the very top of the `.cpp` file, before any project headers.
+
+**2. Every translation unit that includes the header must see the same `#define`.** A single binary with one TU defining `SplitMix64Engine` and another defining `Xoshiro256StarStarEngine` will violate the ODR for `CipherPrng` and produce undefined behavior. If you need multiple constructions in one binary, each must live in its own shared library or executable, or the header must support runtime injection (the constructor/setter route from my previous answer).
+
+**3. The macro must expand to a complete type name**, not a template-id requiring argument deduction. `CompositePrng` in Example 10 is aliased first, then named in the `#define`, precisely because a multi-argument template-id cannot be written in a single macro expansion portably.
+
+**4. Substitute the real macro name.** My examples use `GENETIC_CIPHER_PRNG` as a placeholder. The actual symbol is whatever the header tests—check the top of `genetic_cipher.hpp` or `genetic_cipher_prng_interface.hpp` for the `#ifndef` / `#define` guard. The mechanism is the same regardless of the name.
+
+**5. Round-trip requires the same `#define` on both sides.** Because the PRNG choice determines the keystream, encryption and decryption must be compiled with the same macro definition. This is stricter than the password rule—it is a build-time invariant, not a runtime one.
+
+
 ---
 
 ## 12. Discrepancies between the documents and the code
