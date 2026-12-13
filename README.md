@@ -25,7 +25,7 @@ You pick an element width from 1 to 128 bits and an ordered list of transforms (
 
 ## Review and test report
 
-This README replaces an earlier one whose samples used an older API and no longer compiled. Everything below was re-verified against `genetic_cipher_full.hpp` and `pqc_crypto.hpp`.
+This README replaces an earlier one whose samples used an older API and no longer compiled. Everything below was re-verified against `genetic_cipher.hpp` and `pqc_crypto.hpp`.
 
 ### Bugs found and fixed
 
