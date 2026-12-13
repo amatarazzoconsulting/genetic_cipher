@@ -1649,10 +1649,7 @@ int main() {
 }
 ```
 
-
-You're right, and I need to correct the direction of my previous answer. My examples assumed a constructor-time or setter-based PRNG substitution. What you're describing is a **compile-time type selection** via a preprocessor macro that must be defined *before* `genetic_cipher.hpp` is included—a `#define` that names the PRNG type the header will use internally.
-
-The search results available to me do not contain the specific macro name (`TYPEPRNG` or similar) or the exact `#define` syntax for this repository. That detail is not in the searchable content. However, the mechanism you describe is a well-defined C++ header-only configuration pattern, and I can show you exactly how it works and how to construct the cipher with different PRNG engines through it.
+## Sample 21. PRNGs integrated into template
 
 ## The pattern
 
