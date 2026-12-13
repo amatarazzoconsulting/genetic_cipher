@@ -23,6 +23,7 @@
 #define GENETIC_CIPHER_HPP
 
 #include "pqc_crypto.hpp"
+#include "genetic_cipher_prng_interface.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2294,7 +2295,7 @@ public:
 // ============================================================================
 // Bidirectional Cryptographically Secure PRNG
 // ============================================================================
-class CryptographicPRNG {
+class CryptographicPRNG : public PrngInterface {
 private:
     std::array<uint64_t, 16> m_state;
     std::vector<uint64_t> m_cache_forward;
@@ -2633,6 +2634,14 @@ public:
     }
 };
 
+// Compile-time PRNG selection. The default remains the original CSPRNG.
+// Generated components may define GENETIC_CIPHER_PRNG_TYPE before including
+// this header to opt into an alternate adapter.
+#ifndef GENETIC_CIPHER_PRNG_TYPE
+# define GENETIC_CIPHER_PRNG_TYPE CryptographicPRNG
+#endif
+using configured_prng_t = GENETIC_CIPHER_PRNG_TYPE;
+
 // Stages container elements as unsigned 64-bit words while retaining the
 // container's active scalar width for reversible radix-digit substitutions.
 class RadixDictionaryBuffer {
@@ -2661,7 +2670,7 @@ public:
     uint64_t get(size_t index) const { return m_words.at(index); }
     void     set(size_t index, uint64_t value) { m_words.at(index) = value; }
 
-    void transform(CryptographicPRNG& prng, bool inverse) {
+    void transform(PrngInterface& prng, bool inverse) {
         constexpr std::array<size_t, 4> digit_widths{1, 2, 4, 8};
         std::array<size_t, digit_widths.size()> candidates{};
         size_t candidate_count = 0;
@@ -2989,7 +2998,7 @@ struct ShapePermutation {
 
 inline void add_shape_rotation(std::vector<ShapePermutation>& operations,
                                std::vector<size_t> indices,
-                               CryptographicPRNG& prng) {
+                               PrngInterface& prng) {
     if (indices.size() < 2) return;
     const auto shift = static_cast<size_t>(
         prng.generate_range_u64(1, indices.size() - 1));
@@ -3065,13 +3074,13 @@ inline void apply_shape_permutations(container_t& data,
 // Shape Transform Base Class
 // ============================================================================
 struct ShapeContext {
-    CryptographicPRNG& prng;
+    PrngInterface& prng;
     const DistributionParams& params;
     size_t  total_elements;
     BitMode bit_mode;
     size_t  current_round;
 
-    ShapeContext(CryptographicPRNG& p, const DistributionParams& par,
+    ShapeContext(PrngInterface& p, const DistributionParams& par,
                  size_t total, BitMode mode)
         : prng(p), params(par), total_elements(total), bit_mode(mode),
           current_round(0) {}
@@ -4364,7 +4373,7 @@ public:
     static constexpr size_t  stage_group_count = stage_count;
 
 private:
-    CryptographicPRNG  m_prng;
+    configured_prng_t  m_prng;
     EncryptionSettings m_settings;
     container_t        m_data;
     std::vector<uint8_t> m_user_password;
@@ -4581,7 +4590,7 @@ private:
         return (bits >= 64) ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
     }
 
-    static uint64_t random_element_value(CryptographicPRNG& prng, size_t bits,
+    static uint64_t random_element_value(PrngInterface& prng, size_t bits,
                                          bool nonzero = false) {
         if (bits == 0 || bits > 64)
             throw std::invalid_argument("Random element width must be 1..64 bits");
@@ -4597,7 +4606,7 @@ private:
         return value;
     }
 
-    static uint64_t random_odd_element_value(CryptographicPRNG& prng, size_t bits) {
+    static uint64_t random_odd_element_value(PrngInterface& prng, size_t bits) {
         if (bits == 0 || bits > 64)
             throw std::invalid_argument("Odd multiplier width must be 1..64 bits");
         const uint64_t mask = element_mask(bits);
