@@ -325,6 +325,68 @@ inline Bytes open(EVP_PKEY* recipient_mlkem_private_key, View envelope, View ext
     return plain;
 }
 
+// ChaCha20-Poly1305 envelope (used by TransformChaCha20Poly1305):
+// nonce[12] | ciphertext | tag[16]; AAD is authenticated but not stored.
+inline Bytes chacha20poly1305_seal(View key, View plaintext, View aad = {}) {
+    if (key.size() != 32) throw std::invalid_argument("ChaCha20-Poly1305 key size");
+    if (plaintext.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        aad.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::length_error("ChaCha20-Poly1305 input too large");
+    std::array<std::uint8_t, 12> nonce{};
+    require(RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) == 1, "CSPRNG nonce generation failed");
+    EVP_CIPHER_CTX* raw = EVP_CIPHER_CTX_new();
+    require(raw != nullptr, "ChaCha20-Poly1305 context allocation failed");
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(raw, EVP_CIPHER_CTX_free);
+    require(EVP_EncryptInit_ex(ctx.get(), EVP_chacha20_poly1305(), nullptr, nullptr, nullptr) == 1, "ChaCha20-Poly1305 init failed");
+    require(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr) == 1, "ChaCha20-Poly1305 nonce setup failed");
+    require(EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key.data(), nonce.data()) == 1, "ChaCha20-Poly1305 key setup failed");
+    int n = 0;
+    if (!aad.empty()) require(EVP_EncryptUpdate(ctx.get(), nullptr, &n, aad.data(), static_cast<int>(aad.size())) == 1, "ChaCha20-Poly1305 AAD failed");
+    Bytes out(12 + plaintext.size() + 16);
+    std::memcpy(out.data(), nonce.data(), 12);
+    int written = 0;
+    if (!plaintext.empty()) {
+        require(EVP_EncryptUpdate(ctx.get(), out.data() + 12, &n, plaintext.data(), static_cast<int>(plaintext.size())) == 1, "ChaCha20-Poly1305 encrypt failed");
+        written = n;
+    }
+    require(EVP_EncryptFinal_ex(ctx.get(), out.data() + 12 + written, &n) == 1, "ChaCha20-Poly1305 final failed");
+    written += n;
+    require(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_GET_TAG, 16, out.data() + 12 + written) == 1, "ChaCha20-Poly1305 tag extraction failed");
+    out.resize(12 + static_cast<std::size_t>(written) + 16);
+    return out;
+}
+
+inline Bytes chacha20poly1305_open(View key, View envelope, View aad = {}) {
+    if (key.size() != 32) throw std::invalid_argument("ChaCha20-Poly1305 key size");
+    if (envelope.size() < 12 + 16) throw std::runtime_error("Truncated ChaCha20-Poly1305 envelope");
+    const std::size_t clen = envelope.size() - 12 - 16;
+    if (clen > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        aad.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::length_error("ChaCha20-Poly1305 input too large");
+    EVP_CIPHER_CTX* raw = EVP_CIPHER_CTX_new();
+    require(raw != nullptr, "ChaCha20-Poly1305 context allocation failed");
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(raw, EVP_CIPHER_CTX_free);
+    require(EVP_DecryptInit_ex(ctx.get(), EVP_chacha20_poly1305(), nullptr, nullptr, nullptr) == 1, "ChaCha20-Poly1305 init failed");
+    require(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr) == 1, "ChaCha20-Poly1305 nonce setup failed");
+    require(EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, key.data(), envelope.data()) == 1, "ChaCha20-Poly1305 key setup failed");
+    int n = 0;
+    if (!aad.empty()) require(EVP_DecryptUpdate(ctx.get(), nullptr, &n, aad.data(), static_cast<int>(aad.size())) == 1, "ChaCha20-Poly1305 AAD failed");
+    Bytes out(clen + 16);
+    int written = 0;
+    if (clen) {
+        require(EVP_DecryptUpdate(ctx.get(), out.data(), &n, envelope.data() + 12, static_cast<int>(clen)) == 1, "ChaCha20-Poly1305 decrypt failed");
+        written = n;
+    }
+    std::array<std::uint8_t, 16> tag{};
+    std::memcpy(tag.data(), envelope.data() + 12 + clen, 16);
+    require(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_TAG, 16, tag.data()) == 1, "ChaCha20-Poly1305 tag setup failed");
+    if (EVP_DecryptFinal_ex(ctx.get(), out.data() + written, &n) != 1)
+        throw std::runtime_error("ChaCha20-Poly1305 authentication failed (wrong key, AAD, or modified data)");
+    written += n;
+    out.resize(static_cast<std::size_t>(written));
+    return out;
+}
+
 inline Bytes mldsa87_sign(EVP_PKEY* private_key, View message) {
     if (!private_key) throw std::invalid_argument("Missing ML-DSA-87 private key");
     MdCtx ctx(EVP_MD_CTX_new());
