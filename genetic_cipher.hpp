@@ -24,6 +24,7 @@
 
 #include "pqc_crypto.hpp"
 #include "genetic_cipher_prng_interface.hpp"
+#include "genetic_seed.hpp"
 
 #include <algorithm>
 #include <array>
@@ -370,7 +371,13 @@ struct EncryptionSettings {
     bool   preserve_timestamps    = true;
     size_t read_buffer_size       = 65536;
     bool   enable_avalanche_boost = true;
+    // Password-stretch iterations. Only consulted on the dynamic-seed path
+    // (set_seed() used, or seed_bytes != 0); the legacy path ignores it.
     size_t key_derivation_rounds  = 10000;
+    // Dynamic seed width in bytes: 0 = automatic (sized from the PRNG), else a
+    // power of two in [16, 1 MiB]. Non-zero opts into the dynamic-seed path
+    // (SHAKE256, electronic password as root).
+    size_t seed_bytes             = 0;
     bool   delete_input_after_encryption = false;
     size_t minimum_encrypted_size = 4096;
 
@@ -2330,6 +2337,15 @@ private:
     std::vector<uint8_t> m_electronic_password_buffer;
     size_t m_ep_position;
     bool   m_is_seeded;
+    // Dynamic-seed mode: key/nonce come from SHAKE256 material, not the
+    // legacy byte-mixing KDF.
+    bool   m_wide = false;
+    genetic_seed::SeedMaterial m_master;
+
+    void install_key_nonce(const uint8_t* key32, const uint8_t* nonce12) {
+        std::copy(key32, key32 + 32, m_key.begin());
+        std::copy(nonce12, nonce12 + 12, m_nonce.begin());
+    }
 
     static void quarter_round(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
         a += b; d ^= a; d = std::rotl(d, 16);
@@ -2440,6 +2456,7 @@ public:
 
     void seed(const_byte_span user_password, const_byte_span electronic_password) {
         std::unique_lock lock(m_mutex);
+        m_wide = false;
         m_electronic_password_buffer.assign(electronic_password.begin(),
                                             electronic_password.end());
         m_ep_position = 0;
@@ -2479,11 +2496,51 @@ public:
         m_is_seeded = true;
     }
 
+    // ChaCha20 consumes a 256-bit key and 96-bit nonce: 44 bytes -> 64.
+    size_t seed_bytes_required() const override { return 64; }
+    size_t seed_width() const noexcept { return m_master.size(); }
+
+    // Dynamic-width seeding. Wider material than 256 bits is compressed by
+    // SHAKE256 into the ChaCha20 key; it cannot add key strength beyond 256 bits.
+    void seed_wide(const_byte_span user_password, const_byte_span electronic_password,
+                   const_byte_span api_seed, const genetic_seed::SeedParams& params) override {
+        const size_t n = genetic_seed::resolve_seed_bytes(params.seed_bytes, 64);
+        auto master = genetic_seed::SeedMaterial::derive(
+            electronic_password, api_seed, user_password, n, params.kdf_rounds);
+        auto kn = genetic_seed::expand(master.bytes(), "chacha/key-nonce", 0, 64);
+
+        std::unique_lock lock(m_mutex);
+        m_master = std::move(master);
+        m_wide = true;
+        m_electronic_password_buffer.clear();   // legacy cursor is inert here
+        m_ep_position = 0;
+        install_key_nonce(kn.data(), kn.data() + 32);
+        genetic_seed::secure_zero(kn.data(), kn.size());
+        m_base_key = m_key; m_base_nonce = m_nonce;
+        m_counter = 0; m_initial_counter = 0; m_direction = 1;
+        m_cache_index = 0; m_cache_forward.clear(); m_cache_backward.clear();
+        init_state();
+        generate_block_forward();
+        m_is_seeded = true;
+    }
+
     // Re-derive the whole generator from the stored base key plus a token.
     // Independent of stream position, so forward and inverse see identical output
     // without replaying the generator backwards.
     void reseed(uint64_t token) {
         std::unique_lock lock(m_mutex);
+        if (m_wide) {
+            auto kn = m_master.derive_token(token, 64);
+            install_key_nonce(kn.data(), kn.data() + 32);
+            genetic_seed::secure_zero(kn.data(), kn.size());
+            m_counter = 0; m_initial_counter = 0; m_direction = 1;
+            m_cache_index = 0; m_cache_forward.clear(); m_cache_backward.clear();
+            m_ep_position = 0;
+            init_state();
+            generate_block_forward();
+            m_is_seeded = true;
+            return;
+        }
         std::array<uint8_t, 32> km = m_base_key;
         uint8_t token_bytes[8];
         std::memcpy(token_bytes, &token, sizeof(token_bytes));
@@ -4396,6 +4453,37 @@ private:
     container_t        m_data;
     std::vector<uint8_t> m_user_password;
     std::vector<uint8_t> m_electronic_password;
+    // Dynamic seed: the caller-supplied "API seed" (any length) and the
+    // configuration the PRNG was last seeded with.
+    std::vector<uint8_t> m_api_seed;
+    bool   m_has_api_seed   = false;
+    bool   m_seed_dirty     = false;
+    struct SeedSig { bool wide = false; size_t bytes = 0; size_t rounds = 0;
+                     bool operator==(const SeedSig&) const = default; };
+    SeedSig m_seed_sig{};
+
+    bool seed_is_wide() const { return m_has_api_seed || m_settings.seed_bytes != 0; }
+    SeedSig current_seed_sig() const {
+        return seed_is_wide() ? SeedSig{true, m_settings.seed_bytes, m_settings.key_derivation_rounds}
+                              : SeedSig{};
+    }
+    void seed_prng() {
+        m_seed_sig = current_seed_sig();
+        m_seed_dirty = false;
+        if (!m_seed_sig.wide) { m_prng.seed(m_user_password, m_electronic_password); return; }
+        genetic_seed::SeedParams params;
+        params.seed_bytes = m_settings.seed_bytes;
+        params.kdf_rounds = m_settings.key_derivation_rounds;
+        m_prng.seed_wide(m_user_password, m_electronic_password, m_api_seed, params);
+    }
+    // Legacy mode reseeds eagerly (unchanged). Dynamic mode defers: three
+    // setters would otherwise pay the password stretch three times.
+    void on_key_material_changed() {
+        if (seed_is_wide()) m_seed_dirty = true; else seed_prng();
+    }
+    void refresh_seed_if_needed() {
+        if (m_seed_dirty || current_seed_sig() != m_seed_sig) seed_prng();
+    }
 
     pqc::PKey m_pqc_public_key;
     pqc::PKey m_pqc_private_key;
@@ -4858,6 +4946,8 @@ private:
         child.set_password(const_byte_span(m_user_password.data(), m_user_password.size()));
         child.set_electronic_password(const_byte_span(m_electronic_password.data(),
                                                       m_electronic_password.size()));
+        if (m_has_api_seed)
+            child.set_seed(const_byte_span(m_api_seed.data(), m_api_seed.size()));
         child.set_pipeline_salt(salt);
         child.set_nest_depth(m_nest_depth + 1);
         if (inverse) child.decrypt_container(data);
@@ -8049,7 +8139,7 @@ public:
 
     void set_password(const_byte_span password) {
         m_user_password.assign(password.begin(), password.end());
-        m_prng.seed(m_user_password, m_electronic_password);
+        on_key_material_changed();
     }
     void set_password(const std::string& password) {
         set_password({reinterpret_cast<const uint8_t*>(password.data()), password.size()});
@@ -8057,12 +8147,39 @@ public:
 
     void set_electronic_password(const_byte_span electronic_password) {
         m_electronic_password.assign(electronic_password.begin(), electronic_password.end());
-        m_prng.seed(m_user_password, m_electronic_password);
+        on_key_material_changed();
     }
     void set_electronic_password(const std::string& electronic_password) {
         set_electronic_password({reinterpret_cast<const uint8_t*>(electronic_password.data()),
                                  electronic_password.size()});
     }
+
+    // API seed: secret, any length, combined with the electronic password (the
+    // seed root) and the user password. Enables the dynamic-seed path, whose
+    // width is settings().seed_bytes (power of two; 0 = sized from the PRNG).
+    // Decryption must be given the same seed; it is not stored in the output.
+    void set_seed(const_byte_span seed) {
+        m_api_seed.assign(seed.begin(), seed.end());
+        m_has_api_seed = true;
+        m_seed_dirty = true;
+    }
+    void set_seed(const std::string& seed) {
+        set_seed(const_byte_span(reinterpret_cast<const uint8_t*>(seed.data()), seed.size()));
+    }
+    // 64-bit convenience form: encodes little-endian. Carries only 64 bits of
+    // entropy no matter how wide the derived material is.
+    void set_seed(uint64_t seed) {
+        uint8_t b[8];
+        for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>(seed >> (8 * i));
+        set_seed(const_byte_span(b, 8));
+    }
+    void clear_seed() {
+        if (!m_api_seed.empty()) genetic_seed::secure_zero(m_api_seed.data(), m_api_seed.size());
+        m_api_seed.clear();
+        m_has_api_seed = false;
+        m_seed_dirty = true;
+    }
+    bool has_seed() const { return m_has_api_seed; }
 
     void set_chacha20_poly1305_key(const_byte_span key) {
         if (key.size() != m_chacha20_poly1305_key.size())
@@ -8226,6 +8343,7 @@ public:
     }
 
     void encrypt_container(container_t& target) {
+        refresh_seed_if_needed();
         if (bit_mode_to_size(target.global_mode()) > MAX_SCALAR_BITS) {
             run_on_limbs(target, true, [this](container_t& t) { encrypt_container(t); });
             return;
@@ -8290,6 +8408,7 @@ public:
     }
 
     void decrypt_container(container_t& target) {
+        refresh_seed_if_needed();
         if (bit_mode_to_size(target.global_mode()) > MAX_SCALAR_BITS) {
             run_on_limbs(target, false, [this](container_t& t) { decrypt_container(t); });
             return;
