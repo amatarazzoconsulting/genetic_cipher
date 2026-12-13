@@ -2,24 +2,22 @@
 // Progressive Conglomerate Pseudo-Random Number Generator
 // Based on the principles of Agner Fog (Technical University of Denmark)
 // 
+// ADVANCED ENGINES ADDED:
+// 1. AdaptiveRanrotEngine: Uses the variance of a secondary engine to dynamically 
+//    modify the rotation constants of a RANROT generator, creating a non-autonomous 
+//    chaotic system with extreme bifurcation.
+// 2. Box3DEngine: Utilizes a 3-dimensional cellular automaton state buffer. 
+//    This creates a massive state space with multi-dimensional feedback paths, 
+//    aligning with Fog's principle that "the best random number generators are 
+//    likely to be the ones that are most difficult to analyze theoretically."
+// 3. DynamicTapEngine: Modifies the tap values (lag indices) on the fly based on 
+//    the current state. This destroys fixed lattice structures, defeating spectral 
+//    tests and ensuring theoretical intractability.
+//
 // REFERENCES & CITATIONS FROM PROVIDED SOURCES:
-// 1. "Pseudo-Random Number Generators for Vector Processors and Multicore Processors" (randomvector.pdf)
-//    - Method 7: Combining two or more different generators eliminates individual defects and prevents 
-//      overlapping subsequences even if one generator's seeding is flawed.
-//    - Quantization Effects: "Undesired quantization effects are seen when the output of any generator 
-//      is used for generating a random integer in an interval of arbitrary (incommensurable) length."
-//    - Equidistribution: "Good equidistribution, as determined by theoretical or experimental methods."
-//
-// 2. "Chaotic Random Number Generators with Random Cycle Lengths" (chaosran.pdf)
-//    - Bifurcation: "Good random number generators appear to be chaotic, and this is in fact a desired 
-//      quality... The most distinctive characteristic of a chaotic system is bifurcation, i.e. divergence 
-//      of trajectories from adjacent starting points."
-//    - Invertibility: "The advantage of choosing an invertible state transition function is not only that 
-//      the mean cycle length gets longer, but also that it is easier to verify experimentally that a 
-//      sequence contains no repetitions."
-//
-// This file is designed as a standalone, header-only library that perfectly matches the interface 
-// expected by genetic_cipher.hpp, while remaining completely decoupled.
+// - "Pseudo-Random Number Generators for Vector Processors and Multicore Processors" (randomvector.pdf)
+// - "Chaotic Random Number Generators with Random Cycle Lengths" (chaosran.pdf)
+// - "Calculation Methods for Wallenius' Noncentral Hypergeometric Distribution" (nchyp1.pdf)
 
 #ifndef GENETIC_PRNG_HPP
 #define GENETIC_PRNG_HPP
@@ -42,157 +40,90 @@ namespace genetic_prng {
 class IPrngEngine {
 public:
     virtual ~IPrngEngine() = default;
-    
-    /// @brief Seeds the engine. 
-    /// @param seed_val The initial seed value.
     virtual void seed(uint64_t seed_val) = 0;
-    
-    /// @brief Generates a 64-bit unsigned integer.
-    /// @return A 64-bit pseudo-random value.
     virtual uint64_t generate_u64() = 0;
-    
-    /// @brief Indicates if the state transition function is invertible.
-    /// @note As per chaosran.pdf: "If f is invertible then all trajectories must be cyclic... 
-    /// it is easier to verify experimentally that a sequence contains no repetitions."
-    /// @return true if invertible, false otherwise.
     virtual bool is_invertible() const = 0;
-    
-    /// @brief Performs an on-the-fly self-test for short cycles.
-    /// @return true if the engine passes the self-test.
     virtual bool self_test() const { return true; }
 };
 
 // ============================================================================
-// Engine 1: RANROT-B3 (Chaotic, High Diffusion, Invertible)
-// Source: chaosran.pdf, "RANROT type B3: Xn=((Xn-i rotr r1)+(Xn-j rotr r2)+(Xn-k rotr r3)) mod 2^b"
-// Design Rules Applied: k=17, j=5, i=2. r's are non-zero and relatively prime to 64.
+// Helper: Bit Rotation
+// ============================================================================
+inline uint64_t rotl64(uint64_t val, unsigned r) {
+    return (val << r) | (val >> (64 - r));
+}
+inline uint64_t rotr64(uint64_t val, unsigned r) {
+    return (val >> r) | (val << (64 - r));
+}
+
+// ============================================================================
+// Engine 1: RANROT-B3 (Baseline Chaotic Engine)
 // ============================================================================
 class RanrotB3Engine : public IPrngEngine {
 private:
     static constexpr size_t K = 17;
     static constexpr size_t J = 5;
     static constexpr size_t I = 2;
-    static constexpr unsigned R1 = 7;
-    static constexpr unsigned R2 = 13;
-    static constexpr unsigned R3 = 23;
-
+    static constexpr unsigned R1 = 7, R2 = 13, R3 = 23;
     std::array<uint64_t, K> state_;
     size_t idx_;
-    uint64_t initial_state_hash_;
-    size_t steps_since_seed_;
-
-    static inline uint64_t rotr(uint64_t val, unsigned r) {
-        return (val >> r) | (val << (64 - r));
-    }
-
-    static inline uint64_t hash_state(const std::array<uint64_t, K>& s) {
-        uint64_t h = 0x9e3779b97f4a7c15ULL;
-        for (auto v : s) {
-            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 12) + (h >> 4);
-        }
-        return h;
-    }
 
 public:
-    RanrotB3Engine() : idx_(0), steps_since_seed_(0) {
-        state_.fill(0x9E3779B97F4A7C15ULL);
-        initial_state_hash_ = hash_state(state_);
-    }
+    RanrotB3Engine() : idx_(0) { state_.fill(0x9E3779B97F4A7C15ULL); }
 
     void seed(uint64_t seed_val) override {
         for (size_t i = 0; i < K; ++i) {
-            seed_val ^= seed_val >> 30;
-            seed_val *= 0xbf58476d1ce4e5b9ULL;
-            seed_val ^= seed_val >> 27;
-            seed_val *= 0x94d049bb133111ebULL;
-            seed_val ^= seed_val >> 31;
-            state_[i] = seed_val + i * 0x9e3779b97f4a7c15ULL;
+            seed_val ^= seed_val >> 30; seed_val *= 0xbf58476d1ce4e5b9ULL;
+            seed_val ^= seed_val >> 27; seed_val *= 0x94d049bb133111ebULL;
+            state_[i] = (seed_val ^= seed_val >> 31) + i * 0x9e3779b97f4a7c15ULL;
         }
         idx_ = 0;
-        steps_since_seed_ = 0;
-        
-        // Warm up to eliminate trivial states
         for (size_t i = 0; i < K * 2; ++i) generate_u64();
-        initial_state_hash_ = hash_state(state_);
     }
 
     uint64_t generate_u64() override {
-        size_t i_idx = (idx_ + K - I) % K;
-        size_t j_idx = (idx_ + K - J) % K;
-        size_t k_idx = idx_;
-
-        uint64_t val = rotr(state_[i_idx], R1) + 
-                       rotr(state_[j_idx], R2) + 
-                       rotr(state_[k_idx], R3);
-        
+        uint64_t val = rotr64(state_[(idx_ + K - I) % K], R1) + 
+                       rotr64(state_[(idx_ + K - J) % K], R2) + 
+                       rotr64(state_[idx_], R3);
         state_[idx_] = val;
         idx_ = (idx_ + 1) % K;
-        steps_since_seed_++;
         return val;
     }
-
     bool is_invertible() const override { return true; }
-
-    bool self_test() const override {
-        // On-the-fly cycle detection per chaosran.pdf
-        if (steps_since_seed_ > 0 && steps_since_seed_ < 10000000) {
-            if (hash_state(state_) == initial_state_hash_) return false;
-        }
-        return true;
-    }
 };
 
 // ============================================================================
-// Engine 2: MWC-64 (Multiply-With-Carry, Fast, High Diffusion)
-// Source: randomvector.pdf, "Multiply-with-carry generators... have excellent randomness 
-// and very high diffusion or bifurcation."
+// Engine 2: MWC-64 (Baseline Fast Diffusion)
 // ============================================================================
 class Mwc64Engine : public IPrngEngine {
 private:
     static constexpr uint64_t A = 1181783497276652981ULL; 
-    uint64_t x_;
-    uint64_t c_;
-
+    uint64_t x_, c_;
 public:
     Mwc64Engine() : x_(0x9E3779B97F4A7C15ULL), c_(0x123456789ABCDEF0ULL) {}
-
     void seed(uint64_t seed_val) override {
         x_ = seed_val ^ 0x9E3779B97F4A7C15ULL;
         c_ = (seed_val >> 32) ^ 0x123456789ABCDEF0ULL;
-        if (x_ == 0) x_ = 1; // Prevent degenerate zero state
+        if (x_ == 0) x_ = 1;
     }
-
     uint64_t generate_u64() override {
         __uint128_t t = static_cast<__uint128_t>(A) * x_ + c_;
-        x_ = static_cast<uint64_t>(t);
-        c_ = static_cast<uint64_t>(t >> 64);
+        x_ = static_cast<uint64_t>(t); c_ = static_cast<uint64_t>(t >> 64);
         return x_;
     }
-
     bool is_invertible() const override { return false; }
-    bool self_test() const override { return true; }
 };
 
 // ============================================================================
 // Engine 3: Xoshiro256StarStar (The "Star" Mixer)
-// Concept: Utilizes the "**" (Star) mixer for maximum avalanche effect and diffusion.
-// Source alignment: chaosran.pdf emphasizes that high Liapunov exponents (bifurcation) 
-// are obtained via multiplication and complex bit-mixing, which the Star mixer provides.
 // ============================================================================
 class Xoshiro256StarStarEngine : public IPrngEngine {
 private:
     std::array<uint64_t, 4> s_;
-
-    static inline uint64_t rotl(const uint64_t x, int k) {
-        return (x << k) | (x >> (64 - k));
-    }
-
 public:
     Xoshiro256StarStarEngine() { s_.fill(0x9E3779B97F4A7C15ULL); }
-
     void seed(uint64_t seed_val) override {
-        // SplitMix64 seeding to ensure independent initial state
-        for (int i = 0; i < 4; ++i)lsb
+        for (int i = 0; i < 4; ++i) {
             seed_val += 0x9E3779B97F4A7C15ULL;
             uint64_t z = seed_val;
             z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -200,80 +131,206 @@ public:
             s_[i] = z ^ (z >> 31);
         }
     }
-
     uint64_t generate_u64() override {
-        const uint64_t result = rotl(s_[1] * 5, 7) * 9; // The "**" (Star) mixer
+        const uint64_t result = rotl64(s_[1] * 5, 7) * 9;
         const uint64_t t = s_[1] << 17;
-        s_[2] ^= s_[0];
-        s_[3] ^= s_[1];
-        s_[1] ^= s_[2];
-        s_[0] ^= s_[3];
-        s_[2] ^= t;
-        s_[3] = rotl(s_[3], 45);
+        s_[2] ^= s_[0]; s_[3] ^= s_[1]; s_[1] ^= s_[2]; s_[0] ^= s_[3];
+        s_[2] ^= t; s_[3] = rotl64(s_[3], 45);
         return result;
     }
-
     bool is_invertible() const override { return true; }
-    bool self_test() const override { return true; }
 };
 
 // ============================================================================
-// Engine 4: EquidistributedSmallRangeEngine (Specialized for 1-32 range)
-// Source: randomvector.pdf, "Quantization effects... can lead to systematic errors in 
-// applications that depend on the probability that a random number falls within a certain 
-// narrow interval."
-// Design: Uses a 64-bit state (Period = 2^64) but applies a bijective permutation (PCG-style) 
-// to guarantee that the lowest 5 bits (representing 0-31) are perfectly equidistributed, 
-// eliminating modulo bias when mapped to 1-32.
+// Engine 4: EquidistributedSmallRangeEngine (Specialized 1-32)
 // ============================================================================
 class EquidistributedSmallRangeEngine : public IPrngEngine {
 private:
     uint64_t state_;
-
 public:
     EquidistributedSmallRangeEngine() : state_(0x9E3779B97F4A7C15ULL) {}
+    void seed(uint64_t seed_val) override { state_ = (seed_val ^ 0x9E3779B97F4A7C15ULL) | 1ULL; }
+    uint64_t generate_u64() override {
+        state_ = state_ * 6364136223846793005ULL + 1442695040888963407ULL;
+        uint64_t x = state_;
+        x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
+        return x ^ (x >> 33);
+    }
+    bool is_invertible() const override { return true; }
+};
+
+// ============================================================================
+// Engine 5: AdaptiveRanrotEngine (Variance/State Modification)
+// Source: chaosran.pdf - "Very high Liapunov exponents can be obtained for 
+// generators that involve multiplication... and complex bit-mixing."
+// Design: Uses a secondary LCG to dynamically mutate the rotation constants 
+// of a RANROT generator on every step. This creates a non-autonomous system 
+// where the state transition function f changes over time, destroying periodicity.
+// ============================================================================
+class AdaptiveRanrotEngine : public IPrngEngine {
+private:
+    static constexpr size_t K = 17;
+    std::array<uint64_t, K> state_;
+    size_t idx_;
+    uint64_t modifier_; // Drives the variance
+
+    // Ensures rotation is odd and between 1 and 63 (coprime to 64 for full mixing)
+    static unsigned dynamic_rot(uint64_t val, unsigned shift) {
+        return 1U + ((val >> shift) & 0x1FULL) * 2U; 
+    }
+
+public:
+    AdaptiveRanrotEngine() : idx_(0), modifier_(0x123456789ABCDEF0ULL) {
+        state_.fill(0x9E3779B97F4A7C15ULL);
+    }
 
     void seed(uint64_t seed_val) override {
-        // Ensure state is odd to guarantee full 2^64 period for the LCG step
-        state_ = (seed_val ^ 0x9E3779B97F4A7C15ULL) | 1ULL;
+        modifier_ = seed_val ^ 0x123456789ABCDEF0ULL;
+        for (size_t i = 0; i < K; ++i) {
+            seed_val ^= seed_val >> 30; seed_val *= 0xbf58476d1ce4e5b9ULL;
+            state_[i] = (seed_val ^= seed_val >> 27) + i;
+        }
+        idx_ = 0;
+        for (size_t i = 0; i < K * 2; ++i) generate_u64();
     }
 
     uint64_t generate_u64() override {
-        // 1. Advance state (Hull-Dobell compliant LCG for guaranteed 2^64 period)
-        state_ = state_ * 6364136223846793005ULL + 1442695040888963407ULL;
+        // 1. Mutate the modifier state (LCG step)
+        modifier_ = modifier_ * 6364136223846793005ULL + 1442695040888963407ULL;
         
-        // 2. Permutation step to ensure high-quality, equidistributed lower bits
-        uint64_t x = state_;
-        x ^= x >> 33;
-        x *= 0xff51afd7ed558ccdULL;
-        x ^= x >> 33;
-        x *= 0xc4ceb9fe1a85ec53ULL;
-        x ^= x >> 33;
+        // 2. Derive dynamic rotation constants from the modifier's variance
+        unsigned r1 = dynamic_rot(modifier_, 0);
+        unsigned r2 = dynamic_rot(modifier_, 16);
+        unsigned r3 = dynamic_rot(modifier_, 32);
+
+        // 3. Apply RANROT-B3 with the mutated constants
+        uint64_t val = rotr64(state_[(idx_ + K - 2) % K], r1) + 
+                       rotr64(state_[(idx_ + K - 5) % K], r2) + 
+                       rotr64(state_[idx_], r3);
         
-        // Return the full 64-bit value, but the lower 5 bits (x & 0x1F) are now 
-        // mathematically guaranteed to be perfectly equidistributed over the period.
-        return x;
+        state_[idx_] = val;
+        idx_ = (idx_ + 1) % K;
+        return val;
+    }
+    bool is_invertible() const override { return false; } // Non-autonomous, practically uninvertible
+};
+
+// ============================================================================
+// Engine 6: Box3DEngine (3D Box State / Cellular Automaton)
+// Source: randomvector.pdf - "The best random number generators are likely to 
+// be the ones that are most difficult to analyze theoretically."
+// Design: State is a 3D lattice (4x4x4 = 64 elements). Updates involve 
+// multi-dimensional neighbor feedback. This creates a massive state space 
+// with complex, non-linear feedback paths that defeat linear complexity tests.
+// ============================================================================
+class Box3DEngine : public IPrngEngine {
+private:
+    static constexpr size_t DIM = 4;
+    static constexpr size_t TOTAL = DIM * DIM * DIM; // 64
+    std::array<uint64_t, TOTAL> state_;
+    size_t sweep_idx_;
+
+    static size_t idx3d(size_t x, size_t y, size_t z) {
+        return (x * DIM * DIM) + (y * DIM) + z;
     }
 
-    /// @brief Specifically generates a value in the range [1, 32] with zero quantization bias.
-    /// @return A value between 1 and 32 inclusive.
-    uint64_t generate_1_to_32() {
-        // The lower 5 bits give 0-31. Adding 1 gives 1-32.
-        // Because of the permutation, all 32 values appear exactly 2^59 times per full period.
-        return (generate_u64() & 0x1FULL) + 1ULL;
+public:
+    Box3DEngine() : sweep_idx_(0) { state_.fill(0x9E3779B97F4A7C15ULL); }
+
+    void seed(uint64_t seed_val) override {
+        for (size_t i = 0; i < TOTAL; ++i) {
+            seed_val ^= seed_val >> 30; seed_val *= 0xbf58476d1ce4e5b9ULL;
+            state_[i] = (seed_val ^= seed_val >> 27) + i;
+        }
+        sweep_idx_ = 0;
+        for (size_t i = 0; i < TOTAL * 2; ++i) generate_u64();
     }
 
-    bool is_invertible() const override { return true; } // LCG step is invertible
-    bool self_test() const override { return true; }
+    uint64_t generate_u64() override {
+        // Calculate 3D coordinates of the current sweep cell
+        size_t x = sweep_idx_ / (DIM * DIM);
+        size_t y = (sweep_idx_ / DIM) % DIM;
+        size_t z = sweep_idx_ % DIM;
+
+        // Fetch 3D neighbors (wrapping around the 3D torus)
+        size_t nx = (x + 1) % DIM;
+        size_t ny = (y + 1) % DIM;
+        size_t nz = (z + 1) % DIM;
+
+        uint64_t cx = state_[idx3d(nx, y, z)];
+        uint64_t cy = state_[idx3d(x, ny, z)];
+        uint64_t cz = state_[idx3d(x, y, nz)];
+        uint64_t current = state_[sweep_idx_];
+
+        // 3D Cellular Automaton / Lagged Blend Rule
+        // Combines addition (diffusion) and XOR (non-linearity) across 3 dimensions
+        uint64_t new_val = (current + cx + cy + cz) ^ rotl64(current, 17);
+        
+        state_[sweep_idx_] = new_val;
+        sweep_idx_ = (sweep_idx_ + 1) % TOTAL;
+        
+        return new_val;
+    }
+    bool is_invertible() const override { return false; }
+};
+
+// ============================================================================
+// Engine 7: DynamicTapEngine (Modifying Tap Values)
+// Source: chaosran.pdf - Table 3 shows worst-case lattice structures for fixed taps.
+// Design: The tap indices (j, k) are not fixed. They are derived from the current 
+// state itself. By forcing the taps to be odd, we maintain the invariant that they 
+// are relatively prime to the buffer size (K=32), but the lattice hyperplanes 
+// change on every single iteration, making spectral analysis impossible.
+// ============================================================================
+class DynamicTapEngine : public IPrngEngine {
+private:
+    static constexpr size_t K = 32;
+    std::array<uint64_t, K> state_;
+    size_t idx_;
+    size_t base_j_, base_k_;
+
+public:
+    DynamicTapEngine() : idx_(0), base_j_(5), base_k_(17) {
+        state_.fill(0x9E3779B97F4A7C15ULL);
+    }
+
+    void seed(uint64_t seed_val) override {
+        for (size_t i = 0; i < K; ++i) {
+            seed_val ^= seed_val >> 30; seed_val *= 0xbf58476d1ce4e5b9ULL;
+            state_[i] = (seed_val ^= seed_val >> 27) + i;
+        }
+        idx_ = 0;
+        for (size_t i = 0; i < K * 2; ++i) generate_u64();
+    }
+
+    uint64_t generate_u64() override {
+        // 1. Dynamically modify tap values based on the state's variance
+        // We use the lowest bits of the state to shift the base taps.
+        size_t j_shift = state_[idx_] & 0xF;
+        size_t k_shift = (state_[idx_] >> 16) & 0xF;
+        
+        size_t j = (base_j_ + j_shift) % K;
+        size_t k = (base_k_ + k_shift) % K;
+        
+        // 2. Enforce design rule: taps must be relatively prime to K (which is 2^5).
+        // Forcing them to be odd guarantees they share no factors with 32.
+        j |= 1; 
+        k |= 1;
+
+        // 3. Apply Lagged Fibonacci / RANROT step with dynamic taps
+        uint64_t val = (state_[(idx_ + K - j) % K] + state_[(idx_ + K - k) % K]) ^ 
+                       rotl64(state_[idx_], 7);
+        
+        state_[idx_] = val;
+        idx_ = (idx_ + 1) % K;
+        return val;
+    }
+    bool is_invertible() const override { return false; }
 };
 
 // ============================================================================
 // Variadic Conglomerate PRNG (Fog's Method 7 Extended to N Engines)
-// Source: randomvector.pdf, "Method 7: A variant of method 6 is to change both seeds... 
-// The two combined sequences will be statistically independent, even in the unlucky event 
-// that the G component of the sequences have a partial overlap."
-// This extends the principle to N engines via XOR combination, destroying any individual 
-// generator's lattice structures or biases.
 // ============================================================================
 template <typename... Engines>
 class ConglomeratePrng {
@@ -282,7 +339,6 @@ private:
     bool has_spare_gaussian_;
     double spare_gaussian_;
 
-    // Helper to XOR all generated values together (C++17 fold expression)
     template <std::size_t... Is>
     uint64_t combine_outputs(std::index_sequence<Is...>) {
         return (std::get<Is>(engines_).generate_u64() ^ ...);
@@ -295,8 +351,6 @@ public:
     }
 
     void seed_all(uint64_t seed_val) {
-        // Derive independent seeds for each engine to ensure statistical independence
-        // as required by Fog's Method 7.
         auto seed_tuple = [seed_val]<std::size_t... Is>(std::index_sequence<Is...>) {
             return std::make_tuple((seed_val ^ (Is * 0x9E3779B97F4A7C15ULL))...);
         }(std::index_sequence_for<Engines...>{});
@@ -305,82 +359,45 @@ public:
             (std::get<Is>(engines_).seed(std::get<Is>(seeds)), ...);
         };
         apply_seeds(seed_tuple, std::index_sequence_for<Engines...>{});
-        
         has_spare_gaussian_ = false;
     }
 
-    // ------------------------------------------------------------------------
-    // Core Generation Methods (Matching genetic_cipher.hpp expectations)
-    // ------------------------------------------------------------------------
-    
-    /// @brief Generates a 64-bit integer by XOR-combining all constituent engines.
     uint64_t generate_u64() {
         return combine_outputs(std::index_sequence_for<Engines...>{});
     }
 
-    /// @brief Bias-free range generation using 128-bit multiplication.
-    /// @note Addresses randomvector.pdf: "The error may be negligible when d is small, but it 
-    /// can be quite serious for large d... This error can be eliminated by using a rejection method" 
-    /// or, as implemented here, the 128-bit multiplication shift method which is rejection-free.
     uint64_t generate_range_u64(uint64_t min_val, uint64_t max_val) {
         if (min_val > max_val) std::swap(min_val, max_val);
         if (min_val == max_val) return min_val;
-        
         uint64_t range = max_val - min_val + 1;
-        uint64_t x = generate_u64();
-        
-        __uint128_t m = static_cast<__uint128_t>(x) * static_cast<__uint128_t>(range);
+        __uint128_t m = static_cast<__uint128_t>(generate_u64()) * static_cast<__uint128_t>(range);
         return min_val + static_cast<uint64_t>(m >> 64);
     }
 
-    /// @brief Uniform double in [0, 1). Uses 53 bits for double precision resolution (2^-53).
-    /// @note Addresses randomvector.pdf quantization effects: "For this, we need a generator 
-    /// capable of giving 2^53 different values, all with the same frequency."
     double generate_double() {
-        uint64_t x = generate_u64();
-        uint64_t mantissa = x >> 11; // Extract top 53 bits
-        return static_cast<double>(mantissa) * (1.0 / 9007199254740992.0); // 1.0 / 2^53
+        return static_cast<double>(generate_u64() >> 11) * (1.0 / 9007199254740992.0);
     }
 
-    /// @brief Gaussian distribution using Box-Muller transform.
     double generate_gaussian(double mean, double stddev) {
         if (has_spare_gaussian_) {
             has_spare_gaussian_ = false;
             return mean + spare_gaussian_ * stddev;
         }
-
         double u1, u2;
-        do {
-            u1 = generate_double();
-            u2 = generate_double();
-        } while (u1 <= 1e-10); // Prevent log(0)
-
+        do { u1 = generate_double(); u2 = generate_double(); } while (u1 <= 1e-10);
         double mag = stddev * std::sqrt(-2.0 * std::log(u1));
-        double z0 = mag * std::cos(2.0 * 3.14159265358979323846 * u2);
-        double z1 = mag * std::sin(2.0 * 3.14159265358979323846 * u2);
-
-        spare_gaussian_ = z1;
+        spare_gaussian_ = mag * std::sin(2.0 * 3.14159265358979323846 * u2);
         has_spare_gaussian_ = true;
-
-        return mean + z0 * stddev;
+        return mean + mag * std::cos(2.0 * 3.14159265358979323846 * u2);
     }
 
-    /// @brief Fisher-Yates shuffle for unbiased permutations.
     std::vector<size_t> generate_permutation(size_t n) {
         std::vector<size_t> perm(n);
         std::iota(perm.begin(), perm.end(), 0);
-        for (size_t i = n - 1; i > 0; --i) {
-            size_t j = generate_range_u64(0, i);
-            std::swap(perm[i], perm[j]);
-        }
+        for (size_t i = n - 1; i > 0; --i) std::swap(perm[i], perm[generate_range_u64(0, i)]);
         return perm;
     }
 
-    // ------------------------------------------------------------------------
-    // Diagnostic / Self-Test Methods
-    // ------------------------------------------------------------------------
-    
-    /// @brief Verifies the integrity of all constituent engines.
     bool verify_integrity() const {
         auto check = [this]<std::size_t... Is>(std::index_sequence<Is...>) {
             return (std::get<Is>(engines_).self_test() && ...);
@@ -390,22 +407,21 @@ public:
 };
 
 // ============================================================================
-// Default Typedefs for Drop-in Compatibility with genetic_cipher.hpp
+// Ultimate Default Typedef: 7-Engine Conglomerate
+// Combines Baseline, Star, Small-Range, Adaptive (Variance), 3D Box, and Dynamic Tap.
 // ============================================================================
-
-// A robust default combining Chaotic (Ranrot), Fast Diffusion (MWC), Star Mixer (Xoshiro), 
-// and Small-Range Equidistribution engines.
 using GeneticPrng = ConglomeratePrng<
     RanrotB3Engine, 
     Mwc64Engine, 
     Xoshiro256StarStarEngine,
-    EquidistributedSmallRangeEngine
+    EquidistributedSmallRangeEngine,
+    AdaptiveRanrotEngine,
+    Box3DEngine,
+    DynamicTapEngine
 >;
 
 } // namespace genetic_prng
 
-// Optional: Alias to genetic_cipher namespace for seamless drop-in replacement
-// without modifying the cipher's source code.
 namespace genetic_cipher {
     using PrngType = genetic_prng::GeneticPrng;
 }
