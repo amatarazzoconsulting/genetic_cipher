@@ -1,8 +1,3 @@
-# README.md — rewritten as a usage manual with samples
-
-The format below follows the repository README's own structure (architecture → build → width model → quick start → developer references → PRNG → extension points → defects → samples → discrepancies), but reads as a **usage manual**: every section ends in something you can compile, and the PRNG section is expanded with samples that show seeding `genetic_prng.hpp` engines and conglomerates with **large (64-bit, full-width, and multi-word) seeds** — the area the existing README leaves thin.
-
-```markdown
 # Genetic Cipher & Genetic PRNG — Usage Manual
 
 This manual documents the two headers at `amatarazzoconsulting/genetic_cipher`:
