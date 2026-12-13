@@ -1,821 +1,853 @@
-# genetic_cipher.hpp — Developer Manual
+# Genetic Cipher Production Manual
 
-Version 6.3.0 · single-header C++20 library · namespace `genetic_cipher`
-
----
-
-## 1. What this library is
-
-`genetic_cipher` is a **reversible-transform pipeline engine**. You declare an ordered list of operations as template parameters; the library applies them in order to encrypt and applies their mathematical inverses in reverse order to decrypt.
-
-The central design contract:
-
-> Every operation must be a **bijection on the element vector for a given keystream**.
-
-Before each operation — on both the encrypt and the decrypt pass — the PRNG is reseeded with a token derived from that operation's *position in the pack*. Forward and inverse therefore consume identical randomness, so an inverse only has to undo the arithmetic; it never has to rewind the generator.
-
-Two consequences follow, and they govern everything else:
-
-- Any operation whose randomness depends on the **data** (rather than only the keystream) breaks reversibility.
-- Any operation that changes the **element count** cannot run inside the normal per-operation window. These are called *structural* transforms and get special handling.
+**Version 2.0.0 — Companion to `genetic_cipher.hpp`, `pqc_crypto.hpp`, `genetic_prng.hpp`, `genetic_cipher_prng_adapter.hpp`, and `gcgen.cpp`**
 
 ---
 
-## 2. Build and dependencies
+## Part 0: The Shared Template File
 
-```
-g++ -std=c++20 -O2 app.cpp -o app -lcrypto
-```
+Every example in this manual is short because the boilerplate lives in one shared file. The template supplies includes, hex formatting, file I/O, and a default `main`. The examples contain the actual cipher, PQC, and pool calls.
 
-- **Compiler:** GCC ≥ 12 or Clang ≥ 16. The header uses concepts (`requires` clauses in `dispatch_mixer`), `std::span`, `<bit>`, and defaulted `operator==`.
-- **`pqc_crypto.hpp`** must be on the include path. It supplies `pqc::PKey`, `pqc::PKeyCtx`, `pqc::KeyPair`, `pqc::Bytes`, `pqc::seal/open`, `pqc::chacha20poly1305_seal/open`, `pqc::put_u64/get_u64/append`, `pqc::public_only_copy`, `pqc::require`.
-- **OpenSSL:** `OPENSSL_cleanse` is used unconditionally. OpenSSL ≥ 3.2 is required only if you instantiate `TransformPQC<>` (ML-KEM-1024). The ChaCha20-Poly1305 terminal needs 1.1.1+.
-- On GCC 8–9 add `-lstdc++fs`, but those versions cannot compile the concepts — upgrade instead.
-
-### 2.1 Compile blocker in the shipped source
-
-Four `static_assert` computations inside `GeneticCipherT` read:
+### 0.1 `template_app.hpp`
 
 ```cpp
-std::is_same_v<Operations, TransformPQC>
-std::is_same_v<Operations, TransformChaCha20Poly1305>
+// template_app.hpp — shared scaffolding for all manual examples.
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace demo {
+
+using Bytes = std::vector<std::uint8_t>;
+
+inline Bytes text(const char* s)        { return Bytes(s, s + std::strlen(s)); }
+inline Bytes text(const std::string& s) { return Bytes(s.begin(), s.end()); }
+
+inline Bytes slurp(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open " + path);
+    return Bytes(std::istreambuf_iterator<char>(f), {});
+}
+inline void spit(const std::string& path, std::span<const std::uint8_t> data) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) throw std::runtime_error("cannot create " + path);
+    f.write(reinterpret_cast<const char*>(data.data()),
+            static_cast<std::streamsize>(data.size()));
+}
+
+inline std::string hex(std::span<const std::uint8_t> b) {
+    static constexpr char d[] = "0123456789abcdef";
+    std::string s; s.reserve(b.size() * 2);
+    for (auto c : b) { s.push_back(d[c >> 4]); s.push_back(d[c & 15]); }
+    return s;
+}
+inline std::string hex(const Bytes& b) { return hex(std::span<const std::uint8_t>(b)); }
+
+inline const char* arg(int argc, char** argv, int i, const char* dflt) {
+    return (i < argc) ? argv[i] : dflt;
+}
+
+} // namespace demo
+
+#ifdef DEMO_MAIN
+int main(int argc, char** argv) {
+    try { return demo_run(argc, argv); }
+    catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 1;
+    }
+}
+#endif
 ```
 
-Both names are **class templates**, so a bare template-name is not a valid type argument. This is ill-formed on *any* instantiation of `GeneticCipherT`, not just AEAD pipelines. Fix by adding traits after the tag declarations:
+Each example defines `int demo_run(int argc, char** argv);` and compiles with `-DDEMO_MAIN=1`. Compilation for every example:
 
-```cpp
-template<typename T> struct is_pqc_terminal : std::false_type {};
-template<typename G> struct is_pqc_terminal<TransformPQC<G>> : std::true_type {};
-template<typename T> struct is_chacha_terminal : std::false_type {};
-template<typename G> struct is_chacha_terminal<TransformChaCha20Poly1305<G>> : std::true_type {};
+```bash
+g++ -std=c++20 -O2 -DDEMO_MAIN=1 \
+    -I. -I/path/to/headers \
+    example.cpp template_app.cpp \
+    -lcrypto -lpthread \
+    -o example
 ```
-
-and using `is_pqc_terminal<Operations>::value` / `is_chacha_terminal<Operations>::value` in all four sites. Traits rather than `TransformPQC<>` so a custom grain policy is still detected — matching what `GC_IS_OPERATION` already does in the dispatcher.
-
-Section 16 lists the remaining defects.
 
 ---
 
-## 3. The width model
+## Part I: What the Genetic Cipher Provides
 
-Three distinct limits, frequently confused:
+`genetic_cipher.hpp` defines a templated deterministic-mixing cipher, `GeneticCipherT`, plus the containers and metadata structures it uses. The cipher is **not** a standard construction and has no published cryptanalysis. Its security rests on the PQC-delivered key and on the mixing properties of the transform pipeline. Treat it as a high-throughput obfuscation layer, not as a replacement for AES-GCM or ChaCha20-Poly1305. The PQC layer in Part III provides the actual confidentiality guarantee.
 
-| Limit | Value | Applies to |
-|---|---|---|
-| `MAX_ELEMENT_BITS` | 128 | storage, `*_wide` accessors, `append_elements_wide` |
-| `MAX_SCALAR_BITS` | 64 | `get_element`/`set_element`, **every** `apply_*`/`unapply_*` transform |
-| valid `BitMode` | 1…128 | any integer in range, not just the named enumerators |
+### I.1 The Cipher Type
 
 ```cpp
-enum class BitMode : uint8_t {
-    BIT_1=1, BIT_2=2, BIT_3=3, NIBBLE=4, BIT_5=5, BIT_6=6,
-    BYTE=8, WORD16=16, WORD32=32, WORD64=64, BLOCK=128
-};
+template<typename ModeList, BitMode InitialMode, typename... Operations>
+class GeneticCipherT;
 ```
 
-`make_bit_mode(N)` is `constexpr`, so arbitrary widths work as template arguments:
+| Template parameter | Meaning | Typical value |
+|--------------------|---------|---------------|
+| `ModeList` | Pool of element widths the cipher may switch between | `DefaultBitModes` (1,2,3,4,8,16,32,64) |
+| `InitialMode` | Element width at construction | `BitMode::BYTE` |
+| `Operations...` | Ordered list of transform stages | `BitwiseXor`, `Rotate`, `Flip` |
+
+The operation list is the wire format. Encryption applies the stages in order; decryption applies the inverse in reverse order. Every operation type in the header is a class template parameterised on element width and (for some) on a grain store or mixer pack. The header supplies scalar transforms (1–64 bit) and wide accessors (1–128 bit). Elements wider than 64 bits use `get_element_wide`/`set_element_wide` and cannot be combined with the scalar transforms.
+
+### I.2 Element Widths and Modes
+
+| Mode | Bits | Scalar transforms allowed |
+|------|------|---------------------------|
+| `BIT_1` … `NIBBLE` | 1–4 | yes |
+| `BIT_5`, `BIT_6` | 5–6 | yes |
+| `BYTE` | 8 | yes |
+| `WORD16`, `WORD32`, `WORD64` | 16–64 | yes |
+| `BLOCK` | 128 | no — use wide accessors |
+
+`make_bit_mode(n)` builds a mode from an integer; `width_mask(n)` returns the scalar mask; `modular_t{bits}` and `modular128_t{bits}` provide arithmetic modulo `2^bits`. `BitModeList<...>` is the pool the cipher may switch between at runtime via the mode operations (`PushMode`, `PopMode`, `SwitchMode`, `ModeCycle`, `ModeFeedback`).
+
+### I.3 The Container
+
+`container_t` is the element store. It holds a linked list of nodes, each with its own bit mode and optional tag. Element access is bit-packed MSB-first. The container supports:
+
+- `append_elements(const uint64_t*, size_t, tag)` — bulk append in the current global mode.
+- `get_element(i)` / `set_element(i, v)` — scalar access (1–64 bit).
+- `get_element_wide(i)` / `set_element_wide(i, u128)` — wide access (1–128 bit).
+- `get_byte(i)` / `set_byte(i, v)` — byte access over the packed stream.
+- `begin_bulk()` / `end_bulk()` — snapshot the whole container into a flat vector, let the caller mutate it, write it back. `bulk_guard` is the RAII wrapper and **must** be used in application code: a throw between begin and end leaves the mutex locked and deadlocks later operations.
+- `to_bytes()` / `append_bytes(...)` — byte stream conversion.
+- `set_backing_path(path)` / `flush()` / `reload()` — file-backed mode.
+- `stealth_data()` / `has_stealth()` / `clear_stealth()` — optional child container for hidden payloads.
+
+The container is thread-safe for the locked accessors and for one bulk window at a time. Two threads cannot open bulk windows concurrently; `begin_bulk` takes `m_bulk_mutex` and holds it until `end_bulk`.
+
+### I.4 Settings
+
+`EncryptionSettings` controls pipeline behaviour. The fields that `gcgen` marks as `pipeline` are read by the cipher; those marked `inert` in `settings_table()` are declared but never read by the current header. `gcgen` emits inert settings as comments and warns about them.
+
+| Field | Type | Effect |
+|-------|------|--------|
+| `scatter_passes` | integer | Pipeline |
+| `shuffle_passes` | integer | Pipeline |
+| `diffusion_rounds` | integer | Pipeline |
+| `noise_level` | real | Pipeline |
+| `enable_rotation`, `enable_flip` | bool | Pipeline |
+| `parallel_threads` | integer | Pipeline |
+| `minimum_encrypted_size` | integer | Pipeline |
+| `shape_distribution.*` | mixed | Pipeline |
+| `chunk_size`, `file_access_mode` | mixed | I/O |
+| `window_size`, `stream_buffer_size`, `read_buffer_size`, `container_chunk_size` | integer | Inert |
+| `key_derivation_rounds`, `preserve_timestamps`, `enable_avalanche_boost`, `delete_input_after_encryption` | mixed | Inert |
+| `enable_3d_shapes`, `enable_adaptive_shapes`, `enable_*_noise` | bool | Inert |
+
+### I.5 The Directory Format
+
+`DirectoryManager` stores `FileEntry` records for archives. `serialize()` writes a version header, file count, directory hash, and one entry per file. `deserialize_and_verify()` returns `false` on any integrity failure and clears the directory. `FileEntry` carries filename, original path, sizes, offsets, hash, timestamp, chunk map, stored mode, and access mode. The directory hash is order-independent (it sorts filenames before hashing), so a reload produces the same hash.
+
+### I.6 Example — Hand-Written Cipher Object
+
+**`example_cipher_basic.cpp`:**
 
 ```cpp
-using cipher = gc::GeneticCipher<gc::make_bit_mode(13), gc::PrimeIndexPermute, ...>;
-```
+#include "template_app.hpp"
+#include "genetic_cipher.hpp"
+#include <iostream>
 
-### 3.1 Elements wider than 64 bits
+using MyCipher = genetic_cipher::GeneticCipherT<
+    genetic_cipher::DefaultBitModes,
+    genetic_cipher::BitMode::BYTE,
+    genetic_cipher::BitwiseXor,
+    genetic_cipher::Rotate,
+    genetic_cipher::SelectablePrng<genetic_prng::EnhancedPrng>>;
 
-Storage is packed **MSB-first**, so a 128-bit element is byte-for-byte two `WORD64` elements, high limb first. `encrypt_container` detects width > 64 and routes through `run_on_limbs`, which:
+int demo_run(int, char**) {
+    const demo::Bytes pt = demo::text("embedded plaintext; no file needed");
+    const std::string pw = "password", ep = "electronic-password";
 
-1. requires `width % 64 == 0` (so 128 works, 78 throws),
-2. rejects terminal AEAD/PQC stages in that mode,
-3. calls `reinterpret_width(WORD64)` — no copy, only element boundaries move,
-4. runs the normal pipeline,
-5. restores the original width via an RAII guard.
+    MyCipher enc;
+    enc.seed(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size()),
+             std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size()));
+    const auto ct = enc.encrypt(pt);
 
-Arithmetic in limb mode is modulo 2⁶⁴ **per limb**, not modulo 2¹²⁸. `BufferBitwiseTransform128<>` is the one operation that treats adjacent limb pairs as a true 128-bit value.
+    MyCipher dec;
+    dec.seed(/* same seeds */);
+    const auto out = dec.decrypt(ct);
 
-### 3.2 Modular helpers
-
-`modular_t` (1…64 bits) and `modular128_t` (1…128 bits) provide `reduce/add/sub/neg/mul/rotl/rotr/inverse_odd`. `inverse_odd` uses Newton iteration — 6 rounds for 64 bits, 7 for 128 — and requires an odd operand.
-
-`u128` is a portable `{hi, lo}` pair with `u128_and/or/xor/shl/shr/add/sub/mul`. No `__int128` dependency.
-
----
-
-## 4. `container_t` — the data substrate
-
-A linked list of byte-buffer nodes. Each node carries its own `BitMode`, an optional string tag, an element count, and a byte size. Copy construction and copy assignment are deleted; use `copy_from` or `clone`.
-
-### 4.1 Building
-
-| Method | Behaviour |
-|---|---|
-| `append_elements(ptr, n, tag)` | scalar widths only; whole-byte widths take an MSB-first fast path, others bit-pack |
-| `append_elements_wide(ptr, n, tag)` | any width 1…128, takes `u128*` |
-| `append_zero_elements(n, tag)` | padding at the container's width |
-| `append_element(v, tag)` | single-element convenience |
-| `append_bytes(ptr, n, tag)` | rounds **up** to whole elements at the global width |
-| `append_packed_bytes(ptr, n, count, tag)` | requires `n == bits_to_bytes(count * bits)` exactly |
-
-`append_bytes` honouring the global mode matters: storing a byte-mode node inside a nibble-mode container would make every transform read it at the wrong width.
-
-### 4.2 Reading
-
-- `get_element(i)` / `set_element(i, v)` — scalar, MSB-first.
-- `get_element_wide(i)` / `set_element_wide(i, v)` — 1…128 bits.
-- `get_byte(pos)` / `set_byte(pos, v)` — indexes the **packed byte stream** that `to_bytes()` returns, independent of element width.
-- `to_bytes()` — concatenated node storage, including padding.
-- `to_elements()` — scalar only; throws for width > 64.
-
-`get_element_wide`, `set_element_wide`, `get_byte`, `set_byte`, `snapshot_segments`, `restore_segments`, `reinterpret_width`, `insert_elements`, `insert_bytes` all **throw if a bulk window is open**.
-
-### 4.3 The bulk window
-
-`begin_bulk()` flattens all elements into a vector; `get_element`/`set_element` then hit that vector instead of taking locks and walking nodes. `end_bulk()` writes the vector back.
-
-```cpp
-{
-    gc::container_t::bulk_guard guard(data);   // prefer this over raw calls
-    for (size_t i = 0; i < data.element_count(); ++i)
-        data.set_element(i, transform(data.get_element(i)));
+    std::cout << "plaintext  (" << pt.size() << " B): "
+              << std::string(pt.begin(), pt.end()) << "\n"
+              << "ciphertext (" << ct.size() << " B): "
+              << demo::hex(ct).substr(0, 48) << "...\n"
+              << "roundtrip: " << (out == pt ? "OK" : "FAILED") << "\n";
+    return out == pt ? 0 : 2;
 }
 ```
 
-The shipped version guards the window with an atomic flag only, which is unsafe — see §16.2. Use the guard form and treat the window as single-threaded.
-
-### 4.4 Insertion
-
-`insert_elements(offset, ptr, n, tag)` splices elements so the first lands at `offset`. Node boundaries, per-node widths and tags are preserved: a node straddling the insertion point is split, the left part keeps its tag, the right part is untagged, and the new elements form their own node carrying `tag`. Strong exception guarantee — if anything throws the container is unchanged.
-
-`insert_bytes(byte_offset, ptr, n, tag)` requires the offset and length to cover **whole elements** of the current width; otherwise it throws rather than silently shifting bits.
-
-### 4.5 Tags and node modes
-
-```cpp
-c.append_elements(vals, 8, "header");
-auto header = c.read_tagged_chunk("header");
-c.set_node_mode_by_tag("header", gc::BitMode::BYTE);
-c.collapse_all();
-```
-
-`pack_node_to_bytes` / `unpack_node_to_mode` support modes **up to 8 bits only**. `set_node_mode(id, BYTE)` packs; any other target unpacks.
-
-### 4.6 Snapshots and re-viewing
-
-`snapshot_segments()` returns a `vector<segment_snapshot>` preserving mode, element count, tag and raw bytes (including padding). `restore_segments(segments, global_mode)` validates the entire snapshot before mutating, then rebuilds. `StealthGrowth` uses this pair to reconstruct non-byte-aligned layouts exactly.
-
-`reinterpret_width(new_mode)` changes element boundaries without copying. Requires:
-- one width divides the other,
-- all nodes share the global width (no mixed-width containers),
-- each node splits into whole elements.
-
-`resize(n)` only grows; it never shrinks.
+The cipher is default-constructible; `seed` initialises the PRNG adapter from the two byte spans. `encrypt`/`decrypt` take and return `std::vector<uint8_t>`. The embedded text means the example needs no external file.
 
 ---
 
-## 5. `CryptographicPRNG` and the keystream contract
+## Part II: `gcgen` — Component Generation
 
-A ChaCha-like generator: 16 × `uint64_t` state, ten double-rounds applied to the low 32 bits of each word, then the original state added back.
+`gcgen` reads a `.gc` definition and emits a complete component: a `_core.hpp` with the cipher type aliases, a `_component.cpp` with the C ABI, a `_loader.hpp` with an embedded SHA-256 and dlopen wrapper, and optional Python, test, console, file-processor, and socket targets. It is a build-time tool, standard-library only, and does **not** read existing `.hpp` files across invocations. Each run produces a complete component from one definition.
 
-### 5.1 Seeding
+### II.1 The `.gc` Format
+
+The file begins with a required `/* … */` comment block, then indentation-structured sections. Tabs are forbidden. Indented lines under an operation become its parameters.
+
+```
+/* Example: minimal xor+rotate cipher. */
+component roundtrip
+    version 1.0.0
+    prng CryptographicPRNG
+
+targets emit-only
+
+settings
+    minimum_encrypted_size 4096
+    scatter_passes 3
+
+pipeline
+    width byte
+    xor
+    rotate
+```
+
+Sections: `component`, `build`, `targets`, `declares`, `settings`, `params`, `pipeline`, `cipher`, `pool`. Each has a fixed key set defined in the parser. An unknown key or operation is a hard error — the parser is deliberately strict because an unregistered tag would be a silent no-op in both encryption and decryption.
+
+### II.2 CLI
+
+```
+gcgen --input FILE       .gc definition
+      --pipeline TEXT    inline definition (alternative to --input)
+      --out DIR          output root (default ./build)
+      --log FILE         append log
+      --platform NAME    output subdirectory label
+      --prng NAME        override the .gc prng setting
+      --target NAME      override the .gc targets list (repeatable)
+      --emit-only        generate sources, stop before compilation
+      --run-tests        build and run the harness
+      --verbose          echo compiler output
+```
+
+Supported `--prng` values, exactly as listed in `main`: `CryptographicPRNG`, `GeneticPrng`, `LegacyGeneticPrng`, `EnhancedPrng`, `ChaChaPrng`, `UltimatePrng`. Any other value is rejected before emission.
+
+### II.3 Generated Output
+
+Without `--emit-only`, one run writes:
+
+```
+build/roundtrip/linux/
+├── roundtrip_core.hpp
+├── roundtrip_component.cpp
+├── roundtrip_loader.hpp
+├── roundtrip.py             (target python)
+├── roundtrip_tests.cpp      (target tests)
+├── roundtrip_console.cpp    (target console)
+├── roundtrip_files.cpp      (target fileproc)
+├── roundtrip_socket.cpp     (target socket)
+├── libroundtrip.so
+└── libroundtrip_socket.so   (target socket)
+```
+
+`_loader.hpp` is emitted twice: first with a 64-zero placeholder hash, then after `sha256_file(libpath)` with the real value. The second emission overwrites the first at the same path.
+
+**Generated `_core.hpp` (type-alias portion, abridged):**
 
 ```cpp
-c.set_password("user-password");
-c.set_electronic_password("electronic-password-material");
-```
+#pragma once
+#include "genetic_prng.hpp"
+#include "genetic_cipher_prng_adapter.hpp"
+#define GENETIC_CIPHER_PRNG_TYPE genetic_cipher::CryptographicPRNG
+#include "genetic_cipher.hpp"
+#undef GENETIC_CIPHER_PRNG_TYPE
 
-`seed()` folds both passwords into 32 bytes of key material with ten mixing rounds; the nonce is `key[i] ^ key[i+20]`. The result is stored as `m_base_key`.
-
-**If you never call `set_password`, `generate_u64()` returns 0** and every operation runs against a zero keystream.
-
-### 5.2 Reseeding
-
-`reseed(token)` re-derives the entire generator from `m_base_key` plus the token, with four mixing rounds, and resets the counter and caches. It is **independent of stream position** — that is what makes forward and inverse agree without replaying the generator backwards.
-
-The token for stage `Index` is:
-
-```cpp
-0x9E3779B97F4A7C15ULL * (Index + 1)
-```
-
-Mode-XOR wrappers use `token ^ mode_mask_before` and `token ^ mode_mask_after`. Custom transforms use `op_token(0x10000 + k)`.
-
-### 5.3 Generators
-
-| Call | Notes |
-|---|---|
-| `generate_u64/u32/u16/u8` | raw output |
-| `generate_range_u64(min,max)` | inclusive, rejection-sampled, unbiased; handles `max == UINT64_MAX` |
-| `generate_range_i64(min,max)` | biases signed ordering into unsigned before sampling |
-| `generate_double()` | `[0,1)` even at `UINT64_MAX` |
-| `generate_gaussian(mean,sd)` | Box-Muller with `u1 > 0` guaranteed |
-| `generate_permutation(n)` | Fisher-Yates, descending |
-| `generate_bytes(span)` / `(count)` | fills from `generate_u64` |
-
-`set_direction_backward()` / `reset_for_decryption()` exist but the pipeline does not use them — reseeding replaced that mechanism.
-
-### 5.4 Known quirk
-
-`advance_electronic_password()` XORs state and then calls `init_state()`, which overwrites the perturbation. The net effect is a cursor advance only. The electronic password's real contribution happens in `seed()`. Removing the call would shift every keystream and break existing ciphertexts, so it is retained deliberately.
-
----
-
-## 6. GrainStore and Gray-code families
-
-`GrainStore<Styles...>` is a list of Gray-code transforms applied to **one element at the moment it is stored**, inside the transform's own `set_element` call. An empty list means no extra operation.
-
-```cpp
-enum class GrayCodeStyle : uint8_t { Standard, Shifted, Left, Split, Rotated };
-```
-
-| Style | Forward | Parameter |
-|---|---|---|
-| `Standard` | `x ^ (x >> 1)` | none |
-| `Shifted` | `x ^ (x >> k)` | `k ∈ [1, bits-1]` |
-| `Left` | `x ^ (x << k)` | `k ∈ [1, bits-1]` |
-| `Split` | independent Standard on each half | none |
-| `Rotated` | rotate, Standard, rotate back | `k ∈ [1, bits-1]` |
-
-### 6.1 Two APIs — do not mix them up
-
-**Random API** — used by the bitwise family and `MultiGrayCode`:
-
-```cpp
-GrainStore<...>::apply(value, bits, prng);
-GrainStore<...>::inverse(value, bits, prng);
-```
-
-Style is chosen via `prng.generate_u64()` through the same `at()` lookup `MultiGrayCode` uses; parameterised styles draw `k` with `generate_range_u64(1, bits-1)`. A **single-style list draws nothing for the style**. Forward and inverse draw in the same order from an identically seeded PRNG, so no state is stored.
-
-**Positional API** — used where no PRNG is at hand (permutations, shapes, diffuse, mix, arithmetic):
-
-```cpp
-GrainStore<...>::apply_at(value, bits, index);
-GrainStore<...>::inverse_at(value, bits, index);
-```
-
-Style and parameter are pure functions of `(index, style, width)`. Zero PRNG consumption.
-
-### 6.2 Where grain is applied
-
-`apply_operation<T>` applies a **separate positional grain stage** after the operation for tagged types, *except* `Diffuse`, `Mix`, and the arithmetic family — those embed grain per element inside their own writes. The inverse mirrors this: grain undone first, then the operation.
-
-For shape permutations with a non-empty policy, values are encoded at their **destination** moving forward and decoded at their **source** moving back.
-
----
-
-## 7. Operation catalogue
-
-Syntax split — this is the most common source of compile errors:
-
-| Form | Examples |
-|---|---|
-| **template** (needs `<>`) | `Scatter<>`, `Diffuse<Grain>`, `Avalanche<MixerXor>`, `StealthGrowth<25>` |
-| **plain struct** | `PushMode`, `NoiseWhite`, `ParallelScatter`, `SpiralTransform` |
-| **plain class** (`ShapeTransform`-derived) | `SquareTransform`, `ModExpTransform`, `PrimeIndexPermute` |
-
-Writing `NoiseWhite<>` will not compile. Writing `Scatter` without `<>` will not compile.
-
-### 7.1 Core positional and mixing
-
-| Tag | Width | Behaviour |
-|---|---|---|
-| `Scatter<G>` | any scalar | `scatter_passes` full permutations via `generate_permutation` |
-| `Shuffle<G>` | any scalar | `shuffle_passes` full permutations via internal Fisher-Yates |
-| `Diffuse<G>` | any scalar | `diffusion_rounds` forward/backward neighbour feedback with modular add and 1-bit rotate; grain embedded |
-| `Mix<G>` | any scalar | XOR with `generate_u64()` per element; grain embedded |
-| `MixRotateXor<G>` | 2…64 | per element: draw rotation, draw width-limited XOR mask; rotate then XOR |
-| `HashChainMixer<G>` | 1…64 | sequential feedback; each output depends on the previous output |
-| `Permute<G>` | any scalar | block-local permutations, block = `max(2, n/16)` |
-| `Rotate<G>` | any scalar | whole-vector rotation by a drawn shift; respects `enable_rotation` |
-| `Flip<G>` | any scalar | reverse the vector; respects `enable_flip` |
-| `Swap<G>` | any scalar | adjacent block exchange, block = `max(1, n/8)` |
-
-`HashChainMixer` draws `scatter_seed`, `key`, `chain` in that fixed order, builds a keyed S-box of size `2^bits` (bits < 8) or 256, then per element: XOR chain feedback → multiply by an odd derived constant → rotate → S-box the low byte. The inverse rebuilds the same tables and walks the chain from the ciphertext.
-
-### 7.2 Bitwise family
-
-All take a `GrainPolicy` template parameter and use the **random** grain API.
-
-| Tag | Width | Note |
-|---|---|---|
-| `BitwiseNot<G>` | 1…64 | complement within width |
-| `BitwiseRotL<G>` / `BitwiseRotR<G>` | 2…64 | per-element drawn rotation |
-| `BitwiseReverse<G>` | 1…64 | bit-order reversal within width |
-| `BitwiseSwapNibbles<G>` | 2…64 | ≥8 bits: nibble exchange on whole bytes; narrower: rotate by half width, with an explicit inverse for odd widths |
-| `BitwiseGrayCode<G>` | 1…64 | Standard Gray code |
-| `BitwiseXor<G>` | 1…64 | XOR with drawn key |
-| `BitwiseAnd<G>` | 1…64 | **multiplication by an odd constant** — a bijection, not logical AND |
-| `BitwiseOr<G>` | 1…64 | **position-rotated keystream XOR** — not logical OR |
-
-The AND/OR names are historical. Both are invertible stand-ins; neither performs the logical operation.
-
-### 7.3 MultiGrayCode
-
-```cpp
-using styles = gc::GrayCodeStyleList<gc::GrayCodeStyle::Standard,
-                                     gc::GrayCodeStyle::Left,
-                                     gc::GrayCodeStyle::Split>;
-gc::MultiGrayCode<styles, /*UsePRNG=*/true, grain>
-```
-
-`UsePRNG = true` selects the style from `generate_u64()`; `false` selects by element index. Style parameters are drawn in a fixed order and regenerated identically on the inverse. The third parameter is a **separate** grain stage applied after the Gray code, so the inverse undoes grain first.
-
-### 7.4 Buffer and radix
-
-- `BufferBitwiseTransform<G>` — 1…64 bits. Draws an operation index 1…12 per element: complement, rotl, rotr, XOR, add, odd-multiply, bit-reverse, Gray, left-xorshift, right-xorshift, adjacent-bit swap, split-field rotation.
-- `BufferBitwiseTransform128<G>` — requires **`WORD64` with an even element count**. Treats adjacent limbs as one 128-bit value; operations 1…10 use `modular128_t`. In a `BLOCK` pipeline `run_on_limbs` supplies the required geometry.
-- `RadixDictionaryTransform<G>` — stages elements into `RadixDictionaryBuffer`, picks a digit width from {1,2,4,8} filtered by divisibility, builds a per-position substitution dictionary, applies it (or its inverse).
-
-### 7.5 Arithmetic family
-
-All modulo 2^bits, grain embedded per element.
-
-| Tag | Inverse |
-|---|---|
-| `ArithmeticNegate<G>` | itself |
-| `ArithmeticAdd<G>` | subtract the same drawn constant |
-| `ArithmeticSub<G>` | add it back |
-| `ArithmeticMul<G>` | multiply by `mod_inverse_odd(k)` |
-| `ArithmeticDiv<G>` | multiply by `k` |
-
-Multipliers are forced odd, which is what makes them units modulo 2^bits.
-
-### 7.6 Byte and word
-
-Byte-oriented operations act on the **whole bytes** of an element and leave any bits above them untouched, so they remain bijections at widths like 9, 12 or 20.
-
-| Tag | Requires |
-|---|---|
-| `ByteSwap<G>` | ≥ 2 whole bytes |
-| `ByteReverse<G>` | ≥ 1 whole byte |
-| `ByteRotate<G>` | ≥ 2 whole bytes; drawn rotation, same on inverse |
-| `WordSwap<G>` | bits ≥ 32 and even |
-| `WordMix<G>` | bits ≥ 32 and even; Feistel-style half mixing |
-
-### 7.7 Transform family
-
-- `TransformXorShift<G>` — masked 13/7/17 xorshift triple; inverse uses width-bounded reconstructions.
-- `TransformChaCha<G>` — **legacy reversible quarter-round mixer, not RFC 8439 AEAD.** Processes groups of four elements.
-- `TransformSbox<G>` — AES S-box substitution on whole bytes. `TransformAES` is a source-compatibility alias; **this is not AES**.
-- `TransformPQC<G>` — ML-KEM-1024 envelope. Terminal, see §11.
-- `TransformChaCha20Poly1305<G>` — authenticated envelope. Terminal, see §11.
-
-### 7.8 Chunk and advanced
-
-| Tag | Behaviour |
-|---|---|
-| `ChunkPermute<G>` | permutes **whole** 64-element chunks; the short tail is untouched |
-| `ChunkCascade<G>` | 32-element block XOR chain; inverse unwinds last block first |
-| `Cascade<G>` | running XOR forward; inverse backward |
-| `Spiral<G>` | XOR with a rotated element at stride `min(7, n-1)` |
-| `Interleave<G>` | perfect shuffle of the two halves; requires n ≥ 3 |
-| `Entangle<G>` | n drawn pairs, always XOR into the higher index; inverse reverses pair order |
-| `FractalPermute<G>` | recursive half-splitting swaps; requires n ≥ 8 |
-
-### 7.9 Parallel family (deterministic, block-partitioned)
-
-`ParallelScatter`, `ParallelShuffle`, `ParallelDiffuse` are **plain structs**. They partition the vector into blocks and operate within each. `ParallelScatter` uses 512-element blocks; `ParallelDiffuse` uses `ceil(n / parallel_threads)` blocks with rotation `(i % 17) + 1`.
-
-Despite the name they run sequentially — the partitioning makes them *parallelisable*, and guarantees the inverse can reproduce the same block layout.
-
-### 7.10 Noise family (plain structs, self-inverse)
-
-All flip bits chosen purely from the keystream, so applying the same operation twice restores the data.
-
-| Tag | Driver |
-|---|---|
-| `NoiseWhite` | `noise_level × total_bits` random flips |
-| `NoisePink` | six-pole pink filter, flip when output > 0 |
-| `NoiseBrown` | integrated white, flip when > 0 |
-| `NoiseGaussian` | flip when \|gaussian\| > 1 |
-| `NoiseImpulse` | flip with p = 0.01 per bit |
-| `NoiseQuantum` | flip with p = 0.25 per bit |
-| `NoiseAdaptive` | level scaled by a drawn factor in [0.5, 1] |
-| `NoiseStructured` | nine periodic lattices, period `2^f`, weighted |
-| `NoiseChaotic` | logistic map `x = 3.9x(1-x)`, flip when x > 0.5 |
-
-**Width caveat:** `flip_bit` computes `1ULL << bit`, which is undefined for `bit ≥ 64`. This is safe in the shipped design because `run_on_limbs` re-views wide containers as `WORD64` first. Calling `apply_noise_*` directly on a `BLOCK` container would break.
-
-### 7.11 Geometric transforms (plain structs)
-
-`SpiralTransform`, `VoronoiTransform`, `FractalTransform`, `MobiusTransform`, `HyperbolicTransform`, `NestedSubdivide`, `StripBandWeave`.
-
-Each builds a permutation (or a mask schedule) from the keystream and applies it. Minimum element counts: spiral 16, voronoi 32, hyperbolic 8, strip 16. Below those thresholds they return the identity permutation. `MobiusTransform` additionally rotates each moved value by a drawn amount; `NestedSubdivide` recursively XOR-masks leaf blocks; `StripBandWeave` combines a strip/band permutation with per-position XOR masks.
-
----
-
-## 8. Mixer packs and custom mixers
-
-### 8.1 The mixer contract
-
-```cpp
-struct my_mixer {
-    static uint64_t apply(uint64_t v, size_t bits, uint64_t key);
-    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key);
-};
-```
-
-Both must be bijections modulo 2^bits. `dispatch_mixer` enforces the signature with a `requires` clause at compile time.
-
-Built-ins: `MixerXor`, `MixerAdd`, `MixerRotate`, `MixerMultiply`.
-
-### 8.2 Packs
-
-| Pack | Structure |
-|---|---|
-| `BufferMixer<M...>` | 256-element blocks, cross-block feedback into the first block |
-| `DualBlockWeave<M...>` | 128-element Feistel pairs across two blocks |
-| `InstructionCascade<M...>` | 3 drawn instructions per element, opcodes 0…11 |
-| `StateMachineMix<M...>` | LCG-driven state machine, four behaviours |
-| `LoopFusion<M...>` | adjacent-pair Feistel |
-| `BlockResonance<M...>` | 64-element blocks sharing a drawn resonance value |
-| `Avalanche<M...>` | four-word state feedback producing a per-element stream |
-| `ChaosInject<M...>` | 3 drawn steps per element, kinds 0…5 |
-
-An **empty pack** `Avalanche<>` selects `DefaultMixerTuple = tuple<MixerXor, MixerRotate, MixerAdd, MixerMultiply>`. `Default*` aliases exist for each pack.
-
-### 8.3 Scheduling
-
-`apply_mixer_chain` draws a round count in [1,3], then for each round draws a mixer index and a key. Forward applies rounds in order; inverse applies them in reverse with `inverse()`. The schedule is regenerated identically because the stage PRNG was reseeded.
-
-Ordering inside a pack matters. In `Avalanche`, forward is *stream XOR then mixer*; inverse is *inverse mixer then XOR*. In `ChaosInject` and `InstructionCascade`, forward runs the step program then the mixer chain; inverse runs the inverse mixer chain then the steps in reverse.
-
----
-
-## 9. The mode stack
-
-`BitModeList<bitmode::size<N>...>` declares the lane widths the mode operations draw from. `DefaultBitModes` is `{1,2,3,4,8,16,32,64}` — keeping its order and size preserves every historical keystream.
-
-```cpp
-using lanes = gc::BitModeList<gc::bitmode::size<2>, gc::bitmode::size<4>,
-                              gc::bitmode::size<8>>;
-using cipher = gc::GeneticCipherT<lanes, gc::BitMode::BYTE,
-    gc::PushMode, gc::Scatter<>, gc::ModeFeedback,
-    gc::Diffuse<>, gc::ModeCycle, gc::SwitchMode, gc::PopMode>;
-```
-
-| Tag | Effect on the stack |
-|---|---|
-| `PushMode` | draw a width, push it |
-| `PopMode` | draw a width (for the XOR), pop if depth > 1 |
-| `SwitchMode` | swap the top with a drawn position |
-| `ModeCycle` | rotate the stack by a drawn amount |
-| `ModeFeedback` | replace the top with a drawn width |
-
-All five also apply `apply_mode_xor` at the chosen lane width. `ModeFeedback` derives its width from the keystream, not from data entropy, so it reproduces.
-
-### 9.1 The wrapper
-
-Once `m_mode_stack.size() > 1`, every **non-mode** operation is wrapped:
-
-```
-reseed(token ^ mode_mask_before); apply_mode_xor
-reseed(token);                    apply_operation
-reseed(token ^ mode_mask_after);  apply_mode_xor
-```
-
-The inverse reverses the wrapper order. `prepare_mode_history` replays only the stack side effects before the inverse pass so decryption knows the stack shape at every stage without running the data transforms.
-
----
-
-## 10. Shape transforms and mathematical plugins
-
-### 10.1 The base class
-
-```cpp
-class ShapeTransform {
-public:
-    virtual void transform(container_t&, ShapeContext&) = 0;
-    virtual void inverse_transform(container_t&, ShapeContext&) = 0;
-    virtual std::string name() const = 0;
-};
-```
-
-`ShapeContext` carries the PRNG, `DistributionParams`, element count and bit mode. Any subclass can be listed **bare** in the operations pack — dispatch reaches it through the final `std::is_base_of_v<ShapeTransform, T>` branch, constructing it with `m_settings.shape_distribution`.
-
-### 10.2 Grid-based shapes
-
-`Grid2D` maps the element vector onto a `floor(sqrt(n))`-wide grid, shrinking the height until it fits. The incomplete tail is never touched.
-
-- `SquareTransform` — rows, columns, recursive quadrant subdivision, random lines. Needs side ≥ 2.
-- `CircleTransform` — elliptical rings (y-radius 0.72×), ring rotation, inter-ring pairwise exchange, radial sweeps. Needs side ≥ 4.
-- `RegularPolygonTransform<Sides>` — rasterised polygon, quadrant clipping. `Sides == 3` gets a dedicated three-way split plus medians. Aliases: `TriangleTransform`, `PentagonTransform`, `HexagonTransform`, `OctagonTransform`, `PolygonTransform` (= hexagon).
-
-`DistributionParams` controls `coverage_percentage`, `subdivision_percentage`, `min/max_subdivision_size`, `recursive_subdivisions`, `recursion_depth`. All are validated; invalid values throw `std::invalid_argument`.
-
-### 10.3 Mathematical plugins
-
-| Class | Requires | Mechanism |
-|---|---|---|
-| `ModExpTransform` | width 4…64 | exponentiation in the subgroup {z ≡ 1 mod 4}, low two bits preserved |
-| `DiscreteLogTransform` | width 4…64 | the inverse mapping of the above |
-| `PrimeIndexPermute` | any | affine `i → a·i + b (mod n)`, `gcd(a,n) = 1` |
-| `PrimeFactorCascade` | width 1…64 | per-position odd-prime multiply plus a seed-derived addend |
-| `ContinuedFractionTransform` | width 1…64 | adjacent-pair `(x,y) → (a·x+y, x)`, determinant −1 |
-| `SternBrocotPermute` | any | affine permutation whose multiplier comes from a mediant walk |
-
-The generator tables contain primes that are all ≡ 5 (mod 8), so masking to any width ≥ 4 preserves both the residue and the full order 2^(width−2). `log_generator2w` requires base ≡ 5 (mod 8) and target ≡ 1 (mod 4) and throws otherwise.
-
-All six consume their PRNG draw **even when the width makes them a no-op**, so the keystream stays aligned.
-
----
-
-## 11. Structural transforms
-
-These change the element count and must run **outside** the bulk window and outside the mode-XOR wrapper. `run_forward`/`run_inverse` give them a dedicated branch.
-
-### 11.1 `StealthGrowth<Percentage>`
-
-Headerless expansion. The forward pass:
-
-1. snapshots the container's segments,
-2. serialises them (mode, count, then per-segment mode/count/bytes/tag),
-3. appends a keyed 64-bit corruption check,
-4. draws a 32-byte key, `output_size` noise bytes, a scatter start and a coprime stride,
-5. XORs the encoded payload into the noise at stride positions,
-6. replaces the container with a `BYTE`-mode one holding the result.
-
-Output size is `P + ceil(P × Percentage / 100)`, so `P` is uniquely recoverable from the length by binary search — **no length field or marker is stored**.
-
-Place it **last** in the pack. On decrypt it then runs first, satisfying its `global_mode() == BYTE` precondition. The integrity check is a keyed corruption detector, not a MAC.
-
-### 11.2 Terminal authenticated stages
-
-`TransformPQC<>` and `TransformChaCha20Poly1305<>` are mutually exclusive, may appear only once, and must be the **final** operation. Both are scalar-only (≤ 64 bits) and cannot be combined with `add_transform` custom transforms.
-
-```cpp
-gc::GeneticCipher<gc::BitMode::BYTE,
-    gc::Scatter<>, gc::Diffuse<>, gc::TransformChaCha20Poly1305<>> c;
-std::array<uint8_t,32> key{};   // fill from a real KDF
-c.set_chacha20_poly1305_key(key);
-c.set_chacha20_poly1305_aad(aad_bytes);   // must match on decrypt
-```
-
-ChaCha padding happens **before** the operations run (`pad_to_minimum_size`), because padding afterwards would change the element count between passes and every length-aware operation would invert against the wrong geometry. The original count is recorded in the frame; trimming is delayed until every inverse has completed.
-
-`decrypt_container` opens the envelope **before** running the inverse pipeline, which is why the terminal branches in `apply_reverse_operation_impl` are empty.
-
-PQC requires an ML-KEM-1024 keypair via `set_pqc_keypair` / `set_pqc_public_key` / `set_pqc_private_key`; keys are validated with `EVP_PKEY_is_a` and `EVP_PKEY_private_check`.
-
----
-
-## 12. Assembling and running a cipher
-
-```cpp
 namespace gc = genetic_cipher;
+using selected_prng_t = genetic_cipher::CryptographicPRNG;
 
-using cipher = gc::GeneticCipher<gc::BitMode::BYTE,
-    gc::Scatter<>, gc::Diffuse<>, gc::Mix<>>;
+namespace roundtrip_core {
 
-gc::container_t data(4096, gc::BitMode::BYTE);
-data.append_bytes(bytes, length);
+gc::EncryptionSettings base_settings() {
+    gc::EncryptionSettings s;
+    s.minimum_encrypted_size = 4096;
+    s.scatter_passes = 3;
+    return s;
+}
 
-cipher c;
-c.set_password("user");
-c.set_electronic_password("electronic");
-c.settings().diffusion_rounds = 12;
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::BitwiseXor,
+    gc::Rotate
+>;
 
-c.encrypt_container(data);      // operates on your container
-c.decrypt_container(data);
+inline constexpr size_t kWidthBits = 8;
+inline constexpr size_t kParamCount = 0;
+// ... params_schema, canonical_params, extend_ep, transform ...
+
+} // namespace roundtrip_core
 ```
 
-### 12.1 Entry points
+The `#define GENETIC_CIPHER_PRNG_TYPE … #undef` pair scopes the backend selection to the `#include` and cannot leak into the rest of the translation unit. `transform(pw, pwlen, ep, eplen, pv, plen, in, inlen, fwd)` is the single entry point: it canonicalises the params TLV, extends the electronic password with the canonical blob, builds a `container_t`, seeds `pipeline_t`, and runs `encrypt_container` or `decrypt_container`.
 
-| Call | Effect |
-|---|---|
-| `encrypt_container(target)` / `decrypt_container(target)` | operate on an external container |
-| `encrypt_in_place()` / `decrypt_in_place()` | operate on `data()` |
-| `encrypt()` / `decrypt()` | in-place, then return a clone |
-| `encrypt(const container_t&)` / `decrypt(...)` | copy into `data()`, then run |
-
-`encrypt_container` on an empty container throws. Width > 64 routes through `run_on_limbs`.
-
-### 12.2 Execution order
-
-Encrypt: `encrypt_ops` (stage order) → custom transforms (forward).
-Decrypt: open terminal envelope → `prepare_mode_history` → custom transforms (inverse, reverse order) → `decrypt_ops` (reverse stage order) → trim padding.
-
-Each inverse reseeds with the token of the stage **it is undoing**, not the position it occupies in the reverse pass.
-
-### 12.3 Custom transforms — an ordering trap
-
-`add_transform(std::unique_ptr<ShapeTransform>)` registers a transform that runs **after** the pipeline on encrypt and **before** the inverse pipeline on decrypt.
-
-That ordering is correct for shape decoration but **wrong for compression**: compressing already-encrypted bytes yields ratio ≈ 1.0. A compression pre-pass must run before `encrypt_container`, either as an explicit call pair or via a structural-transform category.
-
----
-
-## 13. File I/O and the directory
+**Generated `_component.cpp` (abridged):**
 
 ```cpp
-c.add_input_file("a.txt");
-c.add_input_file("b.bin");
-c.save_encrypted("archive.gc");
+#include "roundtrip_core.hpp"
+namespace core = roundtrip_core;
 
-c.load_encrypted("archive.gc");
-c.extract_all_files("out/");
+#if defined(_WIN32)
+# define GC_EXPORT extern "C" __declspec(dllexport)
+#else
+# define GC_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+
+enum { GC_OK=0, GC_TOO_SMALL=1, GC_EMPTY=-1, GC_FAIL=-2, GC_ARG=-3 };
+static thread_local std::string g_err;
+
+GC_EXPORT const char* gc_last_error(void)        { return g_err.c_str(); }
+GC_EXPORT const char* gc_params_schema(void)     { return core::params_schema(); }
+GC_EXPORT uint32_t    gc_abi_version(void)       { return 1; }
+GC_EXPORT const char* gc_component_name(void)    { return "roundtrip"; }
+GC_EXPORT const char* gc_component_version(void) { return "1.0.0"; }
+GC_EXPORT const char* gc_prng_name(void)         { return "CryptographicPRNG"; }
+GC_EXPORT uint64_t    gc_width_bits(void)        { return core::kWidthBits; }
+GC_EXPORT uint64_t    gc_stage_count(void)       { return core::pipeline_t::operation_count; }
+
+GC_EXPORT int gc_encrypt(...) { return run_ex(..., true);  }
+GC_EXPORT int gc_decrypt(...) { return run_ex(..., false); }
 ```
 
-`build_payload_from_pending_files` concatenates queued files in a deterministic order (by filename, or by descending size for `PRIORITY_BASED`) and records each file's byte range in `DirectoryManager`.
+### II.4 Multiple Ciphers and Pools
 
-Archive layout: `u64 dir_size` · directory blob · encrypted payload.
+A `.gc` may declare several named ciphers and a pool that round-robins them. Each cipher has its own `settings` and `pipeline`. The pool selects a cipher and a round count from a deterministic PRNG schedule.
 
-`DirectoryManager::serialize` emits version, file count, an order-independent hash, then entries sorted by name. `deserialize_and_verify` bounds-checks every length against the remaining buffer before allocating, rejects duplicate names, and recomputes the hash. The hash is order-independent because `unordered_map` iteration order changes across a round-trip.
+```
+/* Three ciphers composed by a pool. */
+component multicipher
+    version 2.0.0
+    prng UltimatePrng
 
-`extract_all_files` decrypts a **copy**, so repeats are safe, and rejects filenames that are absolute, contain parent paths, or contain backslashes.
+targets emit-only
 
-`encrypt_streaming` / `decrypt_streaming` write and read the same archive layout; they are convenience wrappers with a progress callback, not a separate chunk-record format.
+cipher fast
+    pipeline
+        width byte
+        xor
+        rotate
 
----
+cipher deep
+    pipeline
+        width byte
+        xor
+        rotate
+        flip
 
-## 14. `StealthStorage`
+cipher wide
+    pipeline
+        width word16
+        xor
+        word_mix
 
-A keyed overlay that hides a payload inside an existing container's byte stream.
-
-```cpp
-gc::StealthStorage s;
-s.set_stealth_data(payload);
-s.blend_into_container(container, key, prng);
-auto recovered = s.extract_from_container(container, key);
+pool main
+    seed 0xDEADBEEFCAFEBABE
+    run 1 4
+    member fast
+    member deep
+    member wide
 ```
 
-`blend_into_container` places the encoded payload in **non-overlapping** scatter ranges (overlap would make extraction ambiguous), records the original bytes at each position, and XORs the overlay in. Extraction requires that recorded state — the single-argument overload throws by design.
-
-`generate_integrity_hash` / `verify_integrity` provide a keyed corruption check over the result plus the scatter map.
-
-**Fragmentation defect:** when the container must grow, the shipped code resizes to exactly `stealth_size`, after which random chunk placement can fragment the free space so the final chunk cannot be placed and the call throws. See §16.7.
-
----
-
-## 15. Extension points
-
-### 15.1 Adding an operation tag
-
-1. Declare the tag. If it should carry grain, derive from `GrainOperationTag<G, Kind>` and add a `GrainOperationKind` enumerator.
-2. Implement `apply_x` / `unapply_x` as private members of `GeneticCipherT`.
-3. Add a branch to **both** `apply_operation_impl` and `apply_reverse_operation_impl`, **before** the final `is_base_of_v<ShapeTransform, T>` branch.
-
-Step 3 is not optional. A type that matches nothing in the chain falls through silently — the pipeline skips it in *both* directions, so round-trip tests still pass. This is the failure mode that makes unregistered tags dangerous.
-
-### 15.2 Adding a mixer
-
-Implement the static `apply`/`inverse` contract and list it in any pack. No header change needed.
-
-### 15.3 Adding a shape transform
-
-Derive from `ShapeTransform`, implement the three virtuals, provide a constructor taking `DistributionParams`. List it bare in the pack. No header change needed.
-
-### 15.4 Structural plugins
-
-A structural transform needs a category trait so `run_forward`/`run_inverse` skip the bulk window:
+The generated `_core.hpp` contains `fast_t`, `deep_t`, `wide_t`, `pipeline_t` (equal to the first cipher), the `member_settings<I>()` specialisations, and:
 
 ```cpp
-template<typename T> struct structural_transform_traits { static constexpr bool is = false; };
+using pool_main_t = gc_pool_t<fast_t, deep_t, wide_t>;
 ```
 
-Specialise it for your tag and add a branch in both run functions alongside the `StealthGrowth` case. Dispatch still needs a route — deriving from `ShapeTransform` gives you the existing final branch.
+The `gc_pool_t` template (emitted alongside) implements `schedule(seed, rounds, lo, hi)` and `apply(container, seed, rounds, lo, hi, fwd, key, canon)`. The schedule depends only on `(seed, rounds, lo, hi, N)`, so decryption regenerates it and walks it backwards.
 
----
+### II.5 Loader Header
 
-## 16. Known defects
-
-These are present in the shipped 6.3.0 source. Each is a real defect, identified by inspection.
-
-| # | Defect | Impact |
-|---|---|---|
-| 1 | `is_same_v<Operations, TransformPQC>` passes a template-name as a type argument | **ill-formed; blocks every instantiation** |
-| 2 | Bulk window guarded only by an atomic flag; `m_bulk`/`m_bulk_masks` are plain members | data race between concurrent windows |
-| 3 | `end_bulk()` uses `exchange(false)` | any thread can close another's window |
-| 4 | No RAII around `begin_bulk`/`end_bulk` | a throw between them leaves the window open permanently |
-| 5 | `set_element_locked` grows `node->size_bytes` without updating `m_total_bytes` | `total_bytes()` and `to_bytes()` under-report |
-| 6 | `read_tagged_chunk` reads node bytes with no `m_list_mutex` | race against concurrent mutation |
-| 7 | `tag_node` writes `node->tag` under `m_tag_mutex` alone while `snapshot_segments` reads it under `m_list_mutex` | race |
-| 8 | `blend_into_container` resizes to exactly `stealth_size` | scatter fragmentation → throws |
-| 9 | `unapply_permutation` zero-initialises the inverse vector | a short `perm` collapses several sources onto element 0 |
-| 10 | Directory keyed by basename | two input paths with the same filename silently overwrite |
-| 11 | Unregistered tags fall through dispatch | silent no-op in both directions |
-| 12 | `get_node_by_tag` returns the private `node_t*` | callable but unusable outside the class |
-
-### 16.1 Fix for #1
-
-See §2.1.
-
-### 16.2–16.4 Fix for the bulk window
-
-Hold one mutex for the whole window and restrict the fast path to the owning thread:
+The loader embeds `kExpectedSha256`, `kLibraryFile`, and `kAbiVersion`, and provides `component` with `apply()` and `apply_pool()`. On construction it verifies the library’s SHA-256 and checks the ABI version. A mismatch throws before any symbol is resolved.
 
 ```cpp
-std::mutex m_bulk_mutex;
-std::atomic<std::thread::id> m_bulk_owner{};
-
-bool bulk_owned_here() const {
-    return m_bulk_active.load(std::memory_order_acquire) &&
-           m_bulk_owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
+namespace gc_loader_roundtrip {
+class component {
+public:
+    using crypt_fn   = int(*)(const uint8_t*,size_t,const uint8_t*,size_t,
+                              const uint8_t*,size_t,uint8_t*,size_t,size_t*);
+    using crypt_ex_fn= int(*)(const uint8_t*,size_t,const uint8_t*,size_t,
+                              const uint8_t*,size_t,const uint8_t*,size_t,
+                              uint8_t*,size_t,size_t*);
+    using pool_fn    = int(*)(uint64_t,uint64_t,uint64_t,
+                              const uint8_t*,size_t,const uint8_t*,size_t,
+                              const uint8_t*,size_t,uint8_t*,size_t,size_t*);
+    // ...
+    std::vector<uint8_t> apply(crypt_fn fn, const std::string& pw,
+                               const std::string& ep,
+                               const uint8_t* in, size_t n) const;
+    std::vector<uint8_t> apply_pool(pool_fn fn, uint64_t which, uint64_t rounds,
+                                    uint64_t seed, const std::string& pw,
+                                    const std::string& ep,
+                                    const uint8_t* in, size_t n) const;
+};
 }
 ```
 
-`begin_bulk` locks the mutex, fills, records the owner, sets the flag; on exception it unlocks and rethrows. `end_bulk` returns immediately if no window is open (never unlock a mutex you do not own), otherwise writes back, clears the flag and unlocks. Wrap both in a `bulk_guard` and use it in `run_forward`/`run_inverse`.
+The loader’s hash check is explicitly **tamper detection, not prevention**. Anyone who can rewrite the shared library can also rewrite the expected hash in the header.
 
-Note the guard prevents **deadlock**, not partial mutation: on exception the container holds a partially transformed stage and the caller should discard it.
+### II.6 Example — Calling a Generated Component
 
-### 16.5 Fix for byte accounting
-
-Track the growth inside `set_element_locked` and `m_total_bytes.fetch_add(grew_by)` once at the end.
-
-### 16.6–16.7 Fix for locking
-
-Take `m_list_mutex` first in `tag_node`, keeping the order **list → map → tag** everywhere. Take a shared lock in `read_tagged_chunk`.
-
-### 16.8 Fix for scatter fragmentation
-
-When growing, reserve a contiguous fallback zone that random placement never targets:
+**`example_component.cpp`:**
 
 ```cpp
-const bool grew = container.total_bytes() < stealth_size;
-if (grew) container.resize(stealth_size * 2);
-const size_t random_cap  = grew ? stealth_size : container.total_bytes();
-size_t       reserve_pos = random_cap;
+#include "template_app.hpp"
+#include "roundtrip_core.hpp"
+#include <iostream>
+
+int demo_run(int, char**) {
+    const demo::Bytes pt = demo::text("generated component roundtrip");
+    const std::string pw = "pw", ep = "ep";
+
+    const auto ct = roundtrip_core::transform(
+        reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size(),
+        reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size(),
+        nullptr, 0, pt.data(), pt.size(), true);
+
+    const auto out = roundtrip_core::transform(
+        reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size(),
+        reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size(),
+        nullptr, 0, ct.data(), ct.size(), false);
+
+    std::cout << "ciphertext " << ct.size() << " B, roundtrip "
+              << (out == pt ? "OK" : "FAILED") << "\n";
+    return out == pt ? 0 : 2;
+}
 ```
 
-Limit random candidates and the deterministic scan to `random_cap`; on failure place sequentially in the reserve. The reserve is contiguous and at least payload-sized, so a placement always exists.
-
-### 16.9 Fix for the inverse permutation
-
-```cpp
-std::vector<size_t> inverse(n);
-std::iota(inverse.begin(), inverse.end(), size_t{0});
-const size_t covered = std::min(perm.size(), n);
-for (size_t i = 0; i < covered; ++i) inverse[perm[i]] = i;
-```
-
-This matches `apply_permutation`'s contract: a short perm permutes the prefix and leaves the tail alone. Every `make_*_permutation` returns a full-length permutation, so this is defensive hardening rather than a behaviour change.
-
-### 16.10 Fix for basename collision
-
-Reject a second source path mapping to an existing basename, while still allowing an update of the *same* path.
+`roundtrip_core::transform` is emitted directly into `_core.hpp`. The first call encrypts, the second decrypts. `_loader.hpp` is not used here; it is for the shared-library path where the component is loaded at runtime.
 
 ---
 
-## 17. Testing checklist
+## Part III: PQC Envelope Layer
 
-Run these in order. Each isolates one class of failure.
+`pqc_crypto.hpp` provides ML-KEM-1024 key encapsulation, ML-DSA-87 signatures, HKDF-SHA384, AES-256-GCM, and ChaCha20-Poly1305. It requires OpenSSL 3.5+ with a provider exposing ML-KEM-1024 and ML-DSA-87. The header does not implement PQC math; it is an EVP integration layer.
 
-1. **Baseline round-trip.** `GeneticCipher<BYTE, Scatter<>, Diffuse<>, Mix<>>`. Exercises the terminal-assert fix, the bulk window and byte accounting together.
-2. **Width sweep.** Same pipeline at `BIT_1, BIT_2, BIT_3, NIBBLE, BIT_5, BIT_6, BYTE, WORD16, WORD32, WORD64`. Compare `to_bytes()`, not `to_elements()`.
-3. **Wide path.** `BLOCK` with `BufferBitwiseTransform128<>`. Confirms `run_on_limbs` re-viewing and restoration.
-4. **Prime width.** `make_bit_mode(13)` with the six math plugins. Confirms the masked prime tables still yield generators ≡ 5 (mod 8).
-5. **Grain policies.** Same pipeline with `GrainStore<>`, one style, three styles. Ciphertexts must differ; all must round-trip.
-6. **Mode stack.** All five mode tags with a custom `BitModeList`. Confirms `prepare_mode_history` reproduces the stack shape.
-7. **Mixer packs.** All eight, default and custom. Confirms schedule regeneration.
-8. **Structural.** `StealthGrowth<25>` last. Confirms length inference and segment restoration.
-9. **Terminal AEAD.** ChaCha with matching key and AAD; then with mismatched AAD (must throw).
-10. **Archive.** Two files with distinct basenames, save/load/extract, byte-compare.
-11. **Negative dispatch test.** Register a tag with no dispatch branch and confirm the ciphertext is **unchanged** — that proves the silent-no-op hazard is real, and gives you a regression test for it.
+The only authenticated confidentiality in this library comes from this layer. The genetic cipher’s key should arrive inside an ML-KEM envelope, not from a user password.
 
-For any new operation, the property to assert is:
+### III.1 The Envelope Format
+
+`seal(recipient_pub, plaintext, external_aad)` produces:
 
 ```
-unapply(apply(x, keystream), keystream) == x
+"GCPQ" | version:u8 | kem_id:u8 | flags:u16 | kem_ct_len:u32 |
+nonce[12] | ciphertext_len:u64 | kem_ciphertext | ciphertext | tag[16]
 ```
 
-over random inputs at every supported width, including the boundaries 1, 2, 7, 8, 9, 15, 16, 31, 32, 63, 64.
+The fixed header, KEM ciphertext, and `external_aad` are authenticated by AES-256-GCM. The AES key is HKDF-SHA384 of the ML-KEM shared secret, salted with the envelope nonce and bound to a fixed info string. `open` recomputes the AAD, decapsulates, derives, and decrypts. Any modification to any field causes `open` to throw before returning plaintext.
+
+### III.2 Key Lifecycle
+
+```cpp
+using namespace genetic_cipher::pqc;
+
+KeyPair kem = generate_mlkem1024_keypair();
+Bytes pub_der = export_public_key_der(kem.public_key.get());
+
+// Sender:
+PKey recipient_pub = import_public_key_der(pub_der);
+Bytes envelope = seal(recipient_pub.get(), plaintext, aad);
+
+// Recipient:
+Bytes recovered = open(kem.private_key.get(), envelope, aad);
+```
+
+`KeyPair` holds both halves as `unique_ptr<EVP_PKEY>`. Copy is deleted. Private DER export uses `i2d_PrivateKey`, not `i2d_PUBKEY`.
+
+### III.3 Signatures
+
+```cpp
+KeyPair signer = generate_mldsa87_keypair();
+Bytes sig = mldsa87_sign(signer.private_key.get(), message);
+bool ok  = mldsa87_verify(signer.public_key.get(), message, sig);
+```
+
+ML-DSA-87 signatures are several kilobytes. The header does not pre-hash or stream; the caller must chunk large messages.
+
+### III.4 ChaCha20-Poly1305 Helpers
+
+`chacha20poly1305_seal(key, plaintext, aad)` and `chacha20poly1305_open(key, envelope, aad)` are symmetric AEAD for cases with a pre-shared 32-byte key. Envelope: `nonce[12] | ciphertext | tag[16]`. AAD is authenticated but not stored. The `chacha_aead` terminal operation in `genetic_cipher.hpp` uses these.
+
+### III.5 What the Layer Does Not Do
+
+No certificate chains, no X.509 path validation, no hybrid classical+PQC key exchange. It is pure PQC. If your threat model requires hybrid key establishment, compose it yourself.
 
 ---
 
-## 18. Quick reference
+## Part IV: A PQC-Wrapped Genetic Cipher Object
 
-### Template forms
+This example shows the recommended production pattern: an ephemeral cipher key generated with `RAND_bytes`, sealed to the recipient’s ML-KEM public key, used to seed a hand-written `GeneticCipherT`, and recovered on the receiving side by opening the envelope first.
+
+**`example_pqc_cipher.cpp`:**
 
 ```cpp
-gc::GeneticCipher<InitialMode, Operations...>              // default mode list
-gc::GeneticCipherT<ModeList, InitialMode, Operations...>   // custom mode list
-gc::BitModeList<gc::bitmode::size<N>...>
-gc::GrainStore<gc::GrayCodeStyle::X...>
-gc::GrayCodeStyleList<gc::GrayCodeStyle::X...>
-gc::MultiGrayCode<StyleList, UsePRNG, GrainPolicy>
-gc::Avalanche<MixerTypes...>                               // and the seven other packs
-gc::StealthGrowth<Percentage>
-gc::RegularPolygonTransform<Sides>
+#include "template_app.hpp"
+#include "pqc_crypto.hpp"
+#include "genetic_cipher.hpp"
+#include "genetic_prng.hpp"
+#include "genetic_cipher_prng_adapter.hpp"
+#include <iostream>
+
+using MyPrng = genetic_cipher::SelectablePrng<genetic_prng::EnhancedPrng>;
+
+using MyCipher = genetic_cipher::GeneticCipherT<
+    genetic_cipher::DefaultBitModes,
+    genetic_cipher::BitMode::BYTE,
+    genetic_cipher::BitwiseXor,
+    genetic_cipher::Rotate,
+    MyPrng>;
+
+int demo_run(int, char**) {
+    using namespace genetic_cipher::pqc;
+
+    // 1. Recipient generates once, offline. Public key distributed.
+    KeyPair kem = generate_mlkem1024_keypair();
+    const Bytes pub_der = export_public_key_der(kem.public_key.get());
+
+    // 2. Sender imports the public key.
+    PKey recipient_pub = import_public_key_der(pub_der);
+
+    // 3. Embedded plaintext.
+    const demo::Bytes pt = demo::text(
+        "PQC-wrapped genetic cipher: the cipher key arrives inside the envelope.");
+
+    // 4. Ephemeral 32-byte cipher key, CSPRNG.
+    std::array<std::uint8_t, 32> ephemeral{};
+    if (RAND_bytes(ephemeral.data(), 32) != 1)
+        throw std::runtime_error(openssl_error("RAND_bytes"));
+
+    // 5. Seal the ephemeral key to the recipient.
+    const demo::Bytes aad = demo::text("session-2026-02-14");
+    Bytes envelope = seal(recipient_pub.get(),
+        std::span<const std::uint8_t>(ephemeral.data(), 32),
+        std::span<const std::uint8_t>(aad));
+
+    // 6. Seed the cipher from the ephemeral key, encrypt.
+    MyCipher enc;
+    enc.seed(std::span<const std::uint8_t>(ephemeral.data(), 32), {});
+    const demo::Bytes ct = enc.encrypt(pt);
+
+    // 7. Recipient opens the envelope, seeds its own cipher, decrypts.
+    Bytes recovered_key = open(kem.private_key.get(),
+        std::span<const std::uint8_t>(envelope),
+        std::span<const std::uint8_t>(aad));
+
+    MyCipher dec;
+    dec.seed(std::span<const std::uint8_t>(recovered_key), {});
+    const demo::Bytes out = dec.decrypt(ct);
+
+    std::cout << "envelope   : " << envelope.size()  << " B\n"
+              << "ciphertext : " << ct.size()        << " B\n"
+              << "recovered  : " << out.size()       << " B\n"
+              << "roundtrip  : " << (out == pt ? "OK" : "FAILED") << "\n";
+    return out == pt ? 0 : 2;
+}
 ```
 
-### Settings that change output
+The order is PQC first: `seal` authenticates the ephemeral key before the genetic cipher ever sees it. `open` authenticates before returning the key; a modified envelope throws and no decryption is attempted. `OPENSSL_cleanse` of the shared secret and derived key happens inside `seal`/`open`; the caller does not need to wipe those.
 
-`scatter_passes`, `shuffle_passes`, `diffusion_rounds`, `noise_level`, `enable_rotation`, `enable_flip`, `parallel_threads`, `shape_distribution.*`, `minimum_encrypted_size` (AEAD only).
+---
 
-Changing any of these between encrypt and decrypt breaks the round-trip — the geometry or the draw counts diverge.
+## Part V: A Pool Object, Encapsulated
 
-### Settings that do not change output
+Two ways to obtain a pool: hand-written `RoundRobinSkipEngine` over child PRNGs, or a `gcgen`-generated `gc_pool_t` over named ciphers. Both are shown here.
 
-`window_size`, `chunk_size`, `stream_buffer_size`, `read_buffer_size`, `container_chunk_size`, `file_access_mode`, `preserve_timestamps`, `key_derivation_rounds`, `enable_avalanche_boost`, the `enable_*_noise` flags (the noise *tags* select behaviour, not these flags).
+### V.1 Hand-Written `RoundRobinSkipEngine`
 
-### Hard constraints
+`genetic_prng.hpp` exposes `RoundRobinSkipEngine<Children...>` and the alias `UltimatePrng = RoundRobinSkipEngine<EnhancedPrng, EnhancedPrng, EnhancedPrng, EnhancedPrng>`. It reshuffles child order, skips a bounded number of outputs per pass, and applies a derivation mode selected from `DIRECT`, `XOR_SALT`, `ADD_SALT`, `ROTATE_MIX`, `MULTIPLY_MIX`, `CHAOTIC_MAP_MIX`. The salt array is updated after every output.
 
-- Terminal AEAD/PQC: last, once, scalar-only, no custom transforms.
-- `StealthGrowth`: last.
-- `BufferBitwiseTransform128`: `WORD64`, even element count.
-- `ModExpTransform` / `DiscreteLogTransform`: width ≥ 4.
-- Word operations: bits ≥ 32 and even.
-- `reinterpret_width`: widths must divide, nodes uniform.
-- Structural operations: never inside a bulk window.
+**`example_roundrobin.cpp`:**
 
-### The one rule to remember
+```cpp
+#include "template_app.hpp"
+#include "genetic_prng.hpp"
+#include "genetic_cipher_prng_adapter.hpp"
+#include <iostream>
 
-Every operation must be a bijection for a given keystream, and its randomness must depend only on the keystream — never on the data. Break either half and the inverse silently stops being an inverse.
+using MyPool = genetic_prng::RoundRobinSkipEngine<
+    genetic_prng::ConglomeratePrng<
+        genetic_prng::SplitMix64Engine,
+        genetic_prng::Xoshiro256PlusPlusEngine>,
+    genetic_prng::EnhancedPrng,
+    genetic_prng::ChaChaPrng>;
+
+int demo_run(int, char**) {
+    MyPool pool(0xC0FFEE1234567890ULL);
+
+    std::cout << "pool integrity: "
+              << (pool.verify_integrity() ? "OK" : "FAILED") << "\n";
+
+    const auto salt = pool.get_salt();
+    std::cout << "salt[0]: 0x" << std::hex << salt[0] << std::dec << "\n";
+
+    for (int i = 0; i < 5; ++i) {
+        const std::uint64_t v = pool.generate_u64();
+        std::cout << "output " << i << ": 0x" << std::hex << v << std::dec << "\n";
+    }
+
+    const auto perm = pool.generate_permutation(8);
+    std::cout << "permutation:";
+    for (auto x : perm) std::cout << " " << x;
+    std::cout << "\n";
+    return 0;
+}
+```
+
+Children of `RoundRobinSkipEngine` must expose `seed_all(uint64_t)`, `generate_u64()`, and `verify_integrity() const`. `ConglomeratePrng` and `RoundRobinSkipEngine` do. `SelectablePrng` does not, so it cannot be a direct child.
+
+### V.2 Generated `gc_pool_t` — Encapsulated
+
+From the `multicipher.gc` in Part II.4, the generated `_core.hpp` declares:
+
+```cpp
+using pool_main_t = gc_pool_t<fast_t, deep_t, wide_t>;
+```
+
+The `gc_pool_t` template (emitted into the same header) has:
+
+```cpp
+template<typename... Members>
+class gc_pool_t {
+public:
+    static constexpr size_t size();
+    static std::vector<rec> schedule(uint64_t seed, size_t rounds,
+                                     size_t lo, size_t hi);
+    void apply(gc::container_t& d, uint64_t seed, size_t rounds,
+               size_t lo, size_t hi, bool fwd, gc_pool_key k,
+               const std::vector<uint8_t>& canon);
+};
+```
+
+`rec` is `{size_t member, size_t rounds}`. `schedule` uses `selected_prng_t` seeded from the given seed to draw member indices and round counts; it never reads data, so decryption regenerates the identical schedule and walks it in reverse. `apply` runs each member’s `encrypt_container` or `decrypt_container` for its slice of rounds, with the member’s own `member_settings<I>()` and the same `canon` params blob extended into the electronic password.
+
+**`example_pool_encapsulated.cpp`:**
+
+```cpp
+#include "template_app.hpp"
+#include "multicipher_core.hpp"
+#include <iostream>
+
+namespace core = multicipher_core;
+
+int demo_run(int, char**) {
+    // 1. Build a container with embedded plaintext.
+    genetic_cipher::container_t c(4096, genetic_cipher::BitMode::BYTE);
+    const demo::Bytes pt = demo::text(
+        "pool payload: three ciphers, one schedule, walked backwards for decrypt");
+    c.append_bytes(pt.data(), pt.size());
+
+    // 2. Choose parameters. Seed and rounds drive the schedule.
+    const std::uint64_t seed   = 0xDEADBEEFCAFEBABEULL;
+    const std::size_t   rounds = 24;
+    const std::size_t   lo = 1, hi = 4;
+
+    // 3. Canonical params blob (empty here; pool_main has no params).
+    const std::vector<std::uint8_t> canon =
+        core::canonical_params(nullptr, 0);
+
+    // 4. Key material.
+    const std::string pw = "pool-password";
+    const std::string ep = "pool-electronic";
+    core::gc_pool_key key{
+        reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size(),
+        reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size()
+    };
+
+    // 5. Encrypt.
+    core::pool_main_t pool;
+    pool.apply(c, seed, rounds, lo, hi, /*fwd=*/true, key, canon);
+
+    const auto ct = c.to_bytes();
+    std::cout << "ciphertext " << ct.size() << " B after " << rounds
+              << " pool rounds\n";
+
+    // 6. Decrypt with a fresh pool on the ciphertext container.
+    genetic_cipher::container_t d(4096, genetic_cipher::BitMode::BYTE);
+    d.append_bytes(ct.data(), ct.size());
+    core::pool_main_t pool2;
+    pool2.apply(d, seed, rounds, lo, hi, /*fwd=*/false, key, canon);
+
+    const auto out = d.to_bytes();
+    std::cout << "recovered  " << out.size() << " B, roundtrip "
+              << (out == pt ? "OK" : "FAILED") << "\n";
+
+    // 7. Inspect the schedule without touching data.
+    const auto sched = core::pool_main_t::schedule(seed, rounds, lo, hi);
+    std::cout << "schedule:";
+    for (const auto& r : sched)
+        std::cout << " [m=" << r.member << " r=" << r.rounds << "]";
+    std::cout << "\n";
+    return out == pt ? 0 : 2;
+}
+```
+
+The pool is encapsulated: the schedule is recomputed from `(seed, rounds, lo, hi, N)` on both sides; the ciphertext container is just bytes; the key is a `gc_pool_key` struct. Nothing about the schedule is transmitted. If the seed, rounds, or the member list differs, decryption fails; the pool does not authenticate the ciphertext beyond what the member ciphers provide, so a MAC (or the `chacha_aead` terminal) is required if tampering is in scope.
+
+### V.3 Pool Over the C ABI
+
+The generated `_component.cpp` exposes `gc_pool_count`, `gc_pool_name`, `gc_pool_members`, `gc_pool_encrypt/decrypt`, and `gc_pool_encrypt_ex/decrypt_ex`. The `_loader.hpp` wraps them as `apply_pool(fn, which, rounds, seed, pw, ep, in, n)`. The console binary exposes `pool list`, `pool enc <name> <rounds> <seed> <in> <out>`, `pool dec …`. Credentials come from `GC_PASSWORD` and `GC_ELECTRONIC`, never argv.
+
+---
+
+## Part VI: PRNG Backend Selection
+
+`gcgen` sets the backend via `--prng` or `prng` in the `.gc`. The generated `_core.hpp` contains a scoped `#define`/`#undef` around the `#include "genetic_cipher.hpp"`. Hand-written code uses the same pattern locally.
+
+### VI.1 Values `gcgen` Accepts
+
+| `--prng` | Generated type |
+|----------|----------------|
+| `CryptographicPRNG` | `genetic_cipher::CryptographicPRNG` |
+| `GeneticPrng` | `SelectablePrng<genetic_prng::GeneticPrng>` |
+| `LegacyGeneticPrng` | `SelectablePrng<genetic_prng::LegacyGeneticPrng>` |
+| `EnhancedPrng` | `SelectablePrng<genetic_prng::EnhancedPrng>` |
+| `ChaChaPrng` | `SelectablePrng<genetic_prng::ChaChaPrng>` |
+| `UltimatePrng` | `SelectablePrng<genetic_prng::UltimatePrng>` |
+
+Any other value is rejected by `gcgen` before emission.
+
+### VI.2 Hand-Written `#define`
+
+```cpp
+// myprng.hpp
+#pragma once
+#include "genetic_prng.hpp"
+#include "genetic_cipher_prng_adapter.hpp"
+
+#define GC_PRNG_ENGINE genetic_prng::AdaptiveRanrotEngine
+using MyPrng = genetic_cipher::SelectablePrng<GC_PRNG_ENGINE>;
+```
+
+`SelectablePrng` checks the engine with `requires` and produces a `static_assert` failure if neither `seed(uint64_t)` nor `seed_all(uint64_t)` exists. The three experimental engines (`AdaptiveRanrotEngine`, `Box3DEngine`, `DynamicTapEngine`) satisfy both and compile, but have no published statistical analysis. The header itself states that these engines are deterministic PRNGs, not CSPRNGs, and are not for key generation.
+
+**Example:**
+
+```cpp
+#include "template_app.hpp"
+#include "myprng.hpp"
+#include "genetic_cipher.hpp"
+#include <iostream>
+
+using C = genetic_cipher::GeneticCipherT<
+    genetic_cipher::DefaultBitModes,
+    genetic_cipher::BitMode::BYTE,
+    genetic_cipher::BitwiseXor,
+    MyPrng>;
+
+int demo_run(int, char**) {
+    C c;
+    const std::string pw = "pw", ep = "ep";
+    c.seed(std::span<const std::uint8_t>(
+             reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size()),
+           std::span<const std::uint8_t>(
+             reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size()));
+    const auto pt = demo::text("backend: AdaptiveRanrotEngine");
+    const auto ct = c.encrypt(pt);
+    C d; d.seed(/* same seeds */);
+    const auto out = d.decrypt(ct);
+    std::cout << "roundtrip: " << (out == pt ? "OK" : "FAILED") << "\n";
+    return out == pt ? 0 : 2;
+}
+```
+
+---
+
+## Part VII: Long-Running Operation
+
+The generated `socket` target is the intended path for a continuous link. Each frame is `"GCS1" | u64 counter LE | u32 len LE | ciphertext`; the counter is injected into the component’s `nonce` parameter (index 1), and the receiver rejects any counter ≤ the last seen. That is anti-replay, not a MAC.
+
+For the hand-written cipher, the pattern is stateless per message: derive a per-message key or electronic password from a counter, and reseed each side independently. `reseed(token)` avalanches the master seed with the token and does **not** add entropy; it is for synchronisation, not key rotation.
+
+**`example_stream.cpp`:**
+
+```cpp
+#include "template_app.hpp"
+#include "pqc_crypto.hpp"
+#include "genetic_cipher.hpp"
+#include "genetic_prng.hpp"
+#include "genetic_cipher_prng_adapter.hpp"
+#include <iostream>
+
+using C = genetic_cipher::GeneticCipherT<
+    genetic_cipher::DefaultBitModes,
+    genetic_cipher::BitMode::BYTE,
+    genetic_cipher::BitwiseXor,
+    genetic_cipher::SelectablePrng<genetic_prng::EnhancedPrng>>;
+
+int demo_run(int, char**) {
+    const std::string pw = "session-password", ep = "session-electronic";
+    for (std::uint64_t n = 1; n <= 5; ++n) {
+        const demo::Bytes pt = demo::text("message-" + std::to_string(n));
+        const std::string per_msg = ep + std::to_string(n);
+        C enc;
+        enc.seed(std::span<const std::uint8_t>(
+                   reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size()),
+                 std::span<const std::uint8_t>(
+                   reinterpret_cast<const std::uint8_t*>(per_msg.data()), per_msg.size()));
+        const auto ct = enc.encrypt(pt);
+        C dec;
+        dec.seed(/* same */);
+        const auto out = dec.decrypt(ct);
+        std::cout << "msg " << n << ": "
+                  << (out == pt ? "OK" : "DESYNC") << "\n";
+        if (out != pt) return 3;
+    }
+    return 0;
+}
+```
+
+For true long-running state, keep the cipher object alive across messages; both sides advance in lockstep and any lost message desynchronises the stream. Combine with the pool from Part V for periodic rekeying: rebuild the pool’s seed from a fresh PQC envelope and start a new epoch.
+
+---
+
+## Part VIII: Operational Checklist
+
+**Before deployment**
+
+- [ ] `openssl list -kem-algorithms | grep ML-KEM` reports ML-KEM-1024.
+- [ ] `openssl list -signature-algorithms | grep ML-DSA` reports ML-DSA-87.
+- [ ] Generate the recipient ML-KEM keypair offline; store the private key in an HSM or encrypted keystore. Export public DER for distribution.
+- [ ] Run a full `seal`/`open` round-trip and a one-byte-flip test on the envelope; the flip must cause `open` to throw.
+- [ ] If using `gcgen`, run once with `--emit-only` and inspect `_core.hpp` for the expected type aliases and stage list.
+
+**Per session**
+
+- [ ] `RAND_bytes` a fresh 32-byte ephemeral key. Never reuse.
+- [ ] `seal` it to the recipient’s ML-KEM public key with a session AAD.
+- [ ] Seed the cipher (or the pool) from the ephemeral key.
+- [ ] Transmit the envelope, then the ciphertext.
+- [ ] On receipt, `open` first; if it throws, abort.
+
+**Periodic**
+
+- [ ] Rotate ML-KEM keypairs per your crypto period.
+- [ ] Watch OpenSSL releases for provider updates to ML-KEM and ML-DSA.
+- [ ] If using experimental PRNG engines, run Dieharder/PractRand against the specific compiled binary; compiler optimisation level changes the results.
+- [ ] Regenerate `gcgen` components when `genetic_cipher.hpp` changes, and re-run the harness (`--run-tests`) to confirm the wire format is unchanged.
+
+**Known limitations**
+
+- The genetic cipher is not a standard; no external cryptanalysis of the full construction has been published. The PQC layer provides the confidentiality guarantee.
+- The directory format does not record the PRNG backend, so archives produced under one backend cannot be decrypted under another unless the backend is known out-of-band.
+- `container_t` permits one bulk window at a time; a throw between `begin_bulk` and `end_bulk` deadlocks without `bulk_guard`.
+- `deserialize_and_verify` clears the directory on any integrity failure; there is no partial recovery.
+- `gcgen`’s loader hash is tamper detection, not prevention; an attacker who can rewrite the library can rewrite the expected hash.
+- The `socket` target rejects definitions without a `u64 nonce` parameter at index 1; this is by design.
+
+---
+
+*End of manual. Describes version 2.0.0 of the headers and `gcgen.cpp`. Behaviour may change without notice.*
