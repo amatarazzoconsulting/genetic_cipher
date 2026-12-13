@@ -4,15 +4,14 @@
 // 
 // ADVANCED ENGINES ADDED:
 // 1. AdaptiveRanrotEngine: Uses the variance of a secondary engine to dynamically 
-//    modify the rotation constants of a RANROT generator, creating a non-autonomous 
-//    chaotic system with extreme bifurcation.
+//    modify the rotation constants of a RANROT generator (a non-autonomous
+//    variant; its statistical quality has not been independently established).
 // 2. Box3DEngine: Utilizes a 3-dimensional cellular automaton state buffer. 
-//    This creates a massive state space with multi-dimensional feedback paths, 
-//    aligning with Fog's principle that "the best random number generators are 
-//    likely to be the ones that are most difficult to analyze theoretically."
+//    This gives a 64-word state with multi-dimensional feedback paths. Being
+//    hard to analyze is not evidence of being secure; no cryptanalysis exists.
 // 3. DynamicTapEngine: Modifies the tap values (lag indices) on the fly based on 
 //    the current state. This destroys fixed lattice structures, defeating spectral 
-//    tests and ensuring theoretical intractability.
+//    tests (an untested design goal, not an established property).
 //
 // REFERENCES & CITATIONS FROM PROVIDED SOURCES:
 // - "Pseudo-Random Number Generators for Vector Processors and Multicore Processors" (randomvector.pdf)
@@ -34,6 +33,8 @@
 #include <cstddef>
 #include <limits>
 #include <utility>
+#include <span>
+#include "genetic_seed.hpp"
 
 namespace genetic_prng {
 
@@ -44,6 +45,12 @@ class IPrngEngine {
 public:
     virtual ~IPrngEngine() = default;
     virtual void seed(uint64_t seed_val) = 0;
+    // Full-width seeding. Engines override this to fill their ENTIRE state from
+    // the material. The default folds to 64 bits (the legacy ceiling), so an
+    // engine without an override is still correct but not wider.
+    virtual void seed_wide(std::span<const uint8_t> material) {
+        seed(genetic_seed::fold64(material));
+    }
     virtual uint64_t generate_u64() = 0;
     virtual bool is_invertible() const = 0;
     virtual bool self_test() const { return true; }
@@ -80,7 +87,11 @@ inline uint64_t splitmix64_next(uint64_t& state) {
 class SplitMix64Engine : public IPrngEngine {
     uint64_t state_ = 0x9E3779B97F4A7C15ULL;
 public:
+    static constexpr size_t state_bytes = 8;
     void seed(uint64_t value) override { state_ = value; }
+    void seed_wide(std::span<const uint8_t> m) override {
+        genetic_seed::SeedReader r(m); state_ = r.u64();
+    }
     uint64_t generate_u64() override { return splitmix64_next(state_); }
     bool is_invertible() const override { return true; }
 };
@@ -96,6 +107,15 @@ class Pcg32Engine : public IPrngEngine {
         return rotl32(xorshifted, rot) ;
     }
 public:
+    static constexpr size_t state_bytes = 16;
+    void seed_wide(std::span<const uint8_t> m) override {
+        genetic_seed::SeedReader r(m);
+        state_ = 0;
+        increment_ = (r.u64() << 1U) | 1U;
+        (void)next32();
+        state_ += r.u64();
+        (void)next32();
+    }
     void seed(uint64_t value) override {
         uint64_t sm = value;
         state_ = 0;
@@ -115,7 +135,13 @@ public:
 class Xoshiro256PlusPlusEngine : public IPrngEngine {
     std::array<uint64_t, 4> s_{};
 public:
+    static constexpr size_t state_bytes = 32;
     Xoshiro256PlusPlusEngine() { seed(0x9E3779B97F4A7C15ULL); }
+    void seed_wide(std::span<const uint8_t> m) override {
+        genetic_seed::SeedReader r(m);
+        for (auto& word : s_) word = r.u64();
+        if ((s_[0] | s_[1] | s_[2] | s_[3]) == 0) s_[0] = 1;
+    }
     void seed(uint64_t value) override {
         for (auto& word : s_) word = splitmix64_next(value);
         if ((s_[0] | s_[1] | s_[2] | s_[3]) == 0) s_[0] = 1;
@@ -159,7 +185,25 @@ class ChaCha20Engine : public IPrngEngine {
         word_index_ = 0;
     }
 public:
+    // 256-bit key + 64-bit nonce = 40 bytes of state. This is the only engine
+    // here whose width is capped by a standard cipher (256-bit key).
+    static constexpr size_t state_bytes = 40;
     ChaCha20Engine() { seed(0x9E3779B97F4A7C15ULL); }
+    void seed_wide(std::span<const uint8_t> m) override {
+        static constexpr uint32_t sigma[4] = {0x61707865U,0x3320646eU,0x79622d32U,0x6b206574U};
+        genetic_seed::SeedReader r(m);
+        for (size_t i=0;i<4;++i) state_[i]=sigma[i];
+        for (size_t i=0;i<4;++i) {
+            const uint64_t w=r.u64();
+            state_[4+2*i]=static_cast<uint32_t>(w);
+            state_[5+2*i]=static_cast<uint32_t>(w>>32U);
+        }
+        state_[12]=state_[13]=0;
+        const uint64_t nonce=r.u64();
+        state_[14]=static_cast<uint32_t>(nonce);
+        state_[15]=static_cast<uint32_t>(nonce>>32U);
+        word_index_=16; exhausted_=false;
+    }
     void seed(uint64_t value) override {
         static constexpr uint32_t sigma[4] = {0x61707865U,0x3320646eU,0x79622d32U,0x6b206574U};
         for (size_t i=0;i<4;++i) state_[i]=sigma[i];
@@ -193,7 +237,17 @@ private:
     size_t idx_;
 
 public:
+    static constexpr size_t state_bytes = K * 8;
     RanrotB3Engine() : idx_(0) { state_.fill(0x9E3779B97F4A7C15ULL); }
+
+    void seed_wide(std::span<const uint8_t> m) override {
+        genetic_seed::SeedReader r(m);
+        uint64_t any = 0;
+        for (size_t i = 0; i < K; ++i) { state_[i] = r.u64(); any |= state_[i]; }
+        if (!any) state_[0] = 0x9E3779B97F4A7C15ULL;
+        idx_ = 0;
+        for (size_t i = 0; i < K * 2; ++i) generate_u64();
+    }
 
     void seed(uint64_t seed_val) override {
         for (size_t i = 0; i < K; ++i) {
@@ -224,7 +278,14 @@ private:
     static constexpr uint64_t A = 1181783497276652981ULL; 
     uint64_t x_, c_;
 public:
+    static constexpr size_t state_bytes = 16;
     Mwc64Engine() : x_(0x9E3779B97F4A7C15ULL), c_(0x123456789ABCDEF0ULL) {}
+    void seed_wide(std::span<const uint8_t> m) override {
+        genetic_seed::SeedReader r(m);
+        x_ = r.u64();
+        c_ = r.u64() % A;               // carry must stay below the multiplier
+        if (x_ == 0 && c_ == 0) x_ = 1; // the all-zero state is a fixed point
+    }
     void seed(uint64_t seed_val) override {
         x_ = seed_val ^ 0x9E3779B97F4A7C15ULL;
         c_ = (seed_val >> 32) ^ 0x123456789ABCDEF0ULL;
@@ -245,7 +306,13 @@ class Xoshiro256StarStarEngine : public IPrngEngine {
 private:
     std::array<uint64_t, 4> s_;
 public:
+    static constexpr size_t state_bytes = 32;
     Xoshiro256StarStarEngine() { s_.fill(0x9E3779B97F4A7C15ULL); }
+    void seed_wide(std::span<const uint8_t> m) override {
+        genetic_seed::SeedReader r(m);
+        for (auto& w : s_) w = r.u64();
+        if ((s_[0] | s_[1] | s_[2] | s_[3]) == 0) s_[0] = 1;
+    }
     void seed(uint64_t seed_val) override {
         for (int i = 0; i < 4; ++i) {
             seed_val += 0x9E3779B97F4A7C15ULL;
@@ -272,7 +339,12 @@ class EquidistributedSmallRangeEngine : public IPrngEngine {
 private:
     uint64_t state_;
 public:
+    static constexpr size_t state_bytes = 8;
     EquidistributedSmallRangeEngine() : state_(0x9E3779B97F4A7C15ULL) {}
+    void seed_wide(std::span<const uint8_t> m) override {
+        genetic_seed::SeedReader r(m);
+        state_ = (r.u64() ^ 0x9E3779B97F4A7C15ULL) | 1ULL;
+    }
     void seed(uint64_t seed_val) override { state_ = (seed_val ^ 0x9E3779B97F4A7C15ULL) | 1ULL; }
     uint64_t generate_u64() override {
         state_ = state_ * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -290,7 +362,7 @@ public:
 // generators that involve multiplication... and complex bit-mixing."
 // Design: Uses a secondary LCG to dynamically mutate the rotation constants 
 // of a RANROT generator on every step. This creates a non-autonomous system 
-// where the state transition function f changes over time, destroying periodicity.
+// where the state transition function f changes over time (cycle length is not proven).
 // ============================================================================
 class AdaptiveRanrotEngine : public IPrngEngine {
 private:
@@ -305,8 +377,19 @@ private:
     }
 
 public:
+    static constexpr size_t state_bytes = K * 8 + 8;
     AdaptiveRanrotEngine() : idx_(0), modifier_(0x123456789ABCDEF0ULL) {
         state_.fill(0x9E3779B97F4A7C15ULL);
+    }
+
+    void seed_wide(std::span<const uint8_t> m) override {
+        genetic_seed::SeedReader r(m);
+        modifier_ = r.u64();
+        uint64_t any = 0;
+        for (size_t i = 0; i < K; ++i) { state_[i] = r.u64(); any |= state_[i]; }
+        if (!any) state_[0] = 0x9E3779B97F4A7C15ULL;
+        idx_ = 0;
+        for (size_t i = 0; i < K * 2; ++i) generate_u64();
     }
 
     void seed(uint64_t seed_val) override {
@@ -337,7 +420,7 @@ public:
         idx_ = (idx_ + 1) % K;
         return val;
     }
-    bool is_invertible() const override { return false; } // Non-autonomous, practically uninvertible
+    bool is_invertible() const override { return false; } // no inversion is implemented; this is not a hardness claim
 };
 
 // ============================================================================
@@ -346,7 +429,7 @@ public:
 // be the ones that are most difficult to analyze theoretically."
 // Design: State is a 3D lattice (4x4x4 = 64 elements). Updates involve 
 // multi-dimensional neighbor feedback. This creates a massive state space 
-// with complex, non-linear feedback paths that defeat linear complexity tests.
+// with non-linear feedback paths (linear-complexity resistance has not been measured).
 // ============================================================================
 class Box3DEngine : public IPrngEngine {
 private:
@@ -360,7 +443,17 @@ private:
     }
 
 public:
+    static constexpr size_t state_bytes = TOTAL * 8;
     Box3DEngine() : sweep_idx_(0) { state_.fill(0x9E3779B97F4A7C15ULL); }
+
+    void seed_wide(std::span<const uint8_t> m) override {
+        genetic_seed::SeedReader r(m);
+        uint64_t any = 0;
+        for (size_t i = 0; i < TOTAL; ++i) { state_[i] = r.u64(); any |= state_[i]; }
+        if (!any) state_[0] = 0x9E3779B97F4A7C15ULL;
+        sweep_idx_ = 0;
+        for (size_t i = 0; i < TOTAL * 2; ++i) generate_u64();
+    }
 
     void seed(uint64_t seed_val) override {
         for (size_t i = 0; i < TOTAL; ++i) {
@@ -402,10 +495,10 @@ public:
 // ============================================================================
 // Engine 7: DynamicTapEngine (Modifying Tap Values)
 // Source: chaosran.pdf - Table 3 shows worst-case lattice structures for fixed taps.
-// Design: The tap indices (j, k) are not fixed. They are derived from the current 
+// Design (experimental, untested against test batteries): tap indices (j, k) are not fixed. They are derived from the current 
 // state itself. By forcing the taps to be odd, we maintain the invariant that they 
-// are relatively prime to the buffer size (K=32), but the lattice hyperplanes 
-// change on every single iteration, making spectral analysis impossible.
+// are relatively prime to the buffer size (K=32). Varying taps changes the
+// lattice structure but does not by itself make spectral analysis impossible.
 // ============================================================================
 class DynamicTapEngine : public IPrngEngine {
 private:
@@ -415,8 +508,18 @@ private:
     size_t base_j_, base_k_;
 
 public:
+    static constexpr size_t state_bytes = K * 8;
     DynamicTapEngine() : idx_(0), base_j_(5), base_k_(17) {
         state_.fill(0x9E3779B97F4A7C15ULL);
+    }
+
+    void seed_wide(std::span<const uint8_t> m) override {
+        genetic_seed::SeedReader r(m);
+        uint64_t any = 0;
+        for (size_t i = 0; i < K; ++i) { state_[i] = r.u64(); any |= state_[i]; }
+        if (!any) state_[0] = 0x9E3779B97F4A7C15ULL;
+        idx_ = 0;
+        for (size_t i = 0; i < K * 2; ++i) generate_u64();
     }
 
     void seed(uint64_t seed_val) override {
@@ -472,6 +575,25 @@ public:
     ConglomeratePrng(uint64_t seed = 0x9E3779B97F4A7C15ULL) 
         : has_spare_gaussian_(false), spare_gaussian_(0.0) {
         seed_all(seed);
+    }
+
+    // Smallest power-of-two root that covers every engine's own power-of-two
+    // sub-seed. Used for automatic seed sizing.
+    static constexpr size_t seed_bytes_required() {
+        return genetic_seed::next_pow2(
+            (size_t{0} + ... + genetic_seed::next_pow2(Engines::state_bytes)));
+    }
+
+    // Full-width seeding: each engine receives its own domain-separated,
+    // power-of-two sized sub-seed expanded from the whole material, so the
+    // 64-bit-per-engine ceiling of seed_all() does not apply.
+    void seed_wide(std::span<const uint8_t> material) {
+        [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+            (std::get<Is>(engines_).seed_wide(genetic_seed::expand(
+                 material, "conglomerate/engine", Is,
+                 genetic_seed::next_pow2(Engines::state_bytes))), ...);
+        }(std::index_sequence_for<Engines...>{});
+        has_spare_gaussian_ = false;
     }
 
     void seed_all(uint64_t seed_val) {
@@ -593,6 +715,16 @@ class RoundRobinSkipEngine {
     }
 
     template <size_t I = 0>
+    void seed_children_wide(std::span<const uint8_t> material) {
+        if constexpr (I < NumChildren) {
+            using Child = std::tuple_element_t<I, std::tuple<ChildPrngs...>>;
+            std::get<I>(children_).seed_wide(genetic_seed::expand(
+                material, "roundrobin/child", I, Child::seed_bytes_required()));
+            seed_children_wide<I + 1>(material);
+        }
+    }
+
+    template <size_t I = 0>
     uint64_t child_output(size_t index) {
         if constexpr (I < NumChildren) {
             if (index == I) return std::get<I>(children_).generate_u64();
@@ -640,6 +772,26 @@ public:
         active_salt_ = salt_;
         order_prng_.seed(splitmix64_next(sm));
         seed_children(sm);
+        next_child_ = 0;
+        skip_count_ = 0;
+        current_mode_ = DerivationMode::DIRECT;
+        has_spare_gaussian_ = false;
+        reshuffle_order();
+    }
+
+    static constexpr size_t seed_bytes_required() {
+        return genetic_seed::next_pow2(
+            32 + 16 + (size_t{0} + ... + ChildPrngs::seed_bytes_required()));
+    }
+
+    // Full-width seeding of salts, scheduler and every child.
+    void seed_wide(std::span<const uint8_t> material) {
+        const auto salt_bytes = genetic_seed::expand(material, "roundrobin/salt", 0, 32);
+        genetic_seed::SeedReader salts{std::span<const uint8_t>(salt_bytes)};
+        for (auto& word : salt_) word = salts.u64();
+        active_salt_ = salt_;
+        order_prng_.seed_wide(genetic_seed::expand(material, "roundrobin/order", 0, 16));
+        seed_children_wide(material);
         next_child_ = 0;
         skip_count_ = 0;
         current_mode_ = DerivationMode::DIRECT;
@@ -749,7 +901,8 @@ using LegacyGeneticPrng = ConglomeratePrng<
 using GeneticPrng = LegacyGeneticPrng;
 
 // Better-established general-purpose engines. This is not a cryptographic
-// security claim: seed() accepts only 64 bits and uses deterministic expansion.
+// security claim. seed(uint64_t) is limited to 64 bits; use seed_wide() with
+// genetic_seed::SeedMaterial (power-of-two width) to fill the full engine state.
 using EnhancedPrng = ConglomeratePrng<
     SplitMix64Engine, Pcg32Engine, Xoshiro256PlusPlusEngine
 >;
