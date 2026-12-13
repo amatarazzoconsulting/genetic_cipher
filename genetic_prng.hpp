@@ -18,6 +18,8 @@
 // - "Pseudo-Random Number Generators for Vector Processors and Multicore Processors" (randomvector.pdf)
 // - "Chaotic Random Number Generators with Random Cycle Lengths" (chaosran.pdf)
 // - "Calculation Methods for Wallenius' Noncentral Hypergeometric Distribution" (nchyp1.pdf)
+//
+// Implementation by Anthony Matarazzo (c) 2026 MIT License
 
 #ifndef GENETIC_PRNG_HPP
 #define GENETIC_PRNG_HPP
@@ -541,6 +543,197 @@ public:
 };
 
 // ============================================================================
+// Round-robin orchestration layer. Each child must expose:
+//   seed_all(uint64_t), generate_u64(), verify_integrity() const
+// This layer is a deterministic mixer/orchestrator, not a cryptographic
+// construction. Salt is state-mixing metadata, not an authentication tag.
+// ============================================================================
+enum class DerivationMode : uint8_t {
+    DIRECT = 0,
+    XOR_SALT,
+    ADD_SALT,
+    ROTATE_MIX,
+    MULTIPLY_MIX,
+    CHAOTIC_MAP_MIX
+};
+
+template <typename... ChildPrngs>
+class RoundRobinSkipEngine {
+    static_assert(sizeof...(ChildPrngs) > 0,
+                  "RoundRobinSkipEngine requires at least one child PRNG");
+    static constexpr size_t NumChildren = sizeof...(ChildPrngs);
+    std::tuple<ChildPrngs...> children_{};
+    std::array<size_t, NumChildren> order_{};
+    size_t order_index_ = NumChildren;
+    size_t next_child_ = 0;
+    size_t skip_count_ = 0;
+    std::array<uint64_t, 4> salt_{};
+    std::array<uint64_t, 4> active_salt_{};
+    SplitMix64Engine order_prng_{};
+    DerivationMode current_mode_ = DerivationMode::DIRECT;
+    bool has_spare_gaussian_ = false;
+    double spare_gaussian_ = 0.0;
+
+    uint64_t order_below(uint64_t bound) {
+        if (bound == 0) throw std::invalid_argument("order_below bound is zero");
+        const uint64_t threshold = static_cast<uint64_t>(-bound) % bound;
+        for (;;) {
+            const uint64_t x = order_prng_.generate_u64();
+            const __uint128_t product = static_cast<__uint128_t>(x) * bound;
+            if (static_cast<uint64_t>(product) >= threshold)
+                return static_cast<uint64_t>(product >> 64U);
+        }
+    }
+
+    template <size_t I = 0>
+    void seed_children(uint64_t& master) {
+        if constexpr (I < NumChildren) {
+            const uint64_t child_seed = splitmix64_next(master) ^ salt_[I % 4];
+            std::get<I>(children_).seed_all(child_seed);
+            seed_children<I + 1>(master);
+        }
+    }
+
+    template <size_t I = 0>
+    uint64_t child_output(size_t index) {
+        if constexpr (I < NumChildren) {
+            if (index == I) return std::get<I>(children_).generate_u64();
+            return child_output<I + 1>(index);
+        } else {
+            throw std::logic_error("invalid child PRNG index");
+        }
+    }
+
+    void reshuffle_order() {
+        for (size_t i = 0; i < NumChildren; ++i) order_[i] = i;
+        for (size_t i = NumChildren; i > 1; --i)
+            std::swap(order_[i - 1], order_[static_cast<size_t>(order_below(i))]);
+        order_index_ = 0;
+    }
+
+    uint64_t apply_mode(uint64_t value, size_t child) const {
+        const uint64_t k = active_salt_[child % 4];
+        switch (current_mode_) {
+            case DerivationMode::DIRECT: return value;
+            case DerivationMode::XOR_SALT: return value ^ k;
+            case DerivationMode::ADD_SALT: return value + k;
+            case DerivationMode::ROTATE_MIX:
+                return rotl64(value ^ k, static_cast<unsigned>((k >> 58U) + 1U));
+            case DerivationMode::MULTIPLY_MIX:
+                return (value ^ k) * (k | 1ULL);
+            case DerivationMode::CHAOTIC_MAP_MIX: {
+                uint64_t x = value + k + 0x9E3779B97F4A7C15ULL;
+                x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+                x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+                return x ^ (x >> 31U);
+            }
+        }
+        return value;
+    }
+
+public:
+    explicit RoundRobinSkipEngine(uint64_t seed_value = 0x9E3779B97F4A7C15ULL) {
+        seed(seed_value);
+    }
+
+    void seed(uint64_t seed_value) {
+        uint64_t sm = seed_value;
+        for (auto& word : salt_) word = splitmix64_next(sm);
+        active_salt_ = salt_;
+        order_prng_.seed(splitmix64_next(sm));
+        seed_children(sm);
+        next_child_ = 0;
+        skip_count_ = 0;
+        current_mode_ = DerivationMode::DIRECT;
+        has_spare_gaussian_ = false;
+        reshuffle_order();
+    }
+
+    uint64_t generate_u64() {
+        if (order_index_ >= NumChildren) reshuffle_order();
+        const size_t child = order_[order_index_++];
+        // A small, bounded skip schedule prevents one child from being queried
+        // on every pass; skipped values are deliberately discarded.
+        const uint64_t skip = order_below(3);
+        for (uint64_t i = 0; i < skip; ++i) (void)child_output(child);
+        uint64_t value = apply_mode(child_output(child), child);
+        current_mode_ = static_cast<DerivationMode>(
+            order_below(static_cast<uint64_t>(DerivationMode::CHAOTIC_MAP_MIX) + 1U));
+        for (size_t i = 0; i < 4; ++i) {
+            salt_[i] ^= rotl64(value + (0x9E3779B97F4A7C15ULL * (i + 1)),
+                               static_cast<unsigned>((value >> (i * 8U)) & 63U));
+            salt_[i] += 0xD1B54A32D192ED03ULL ^ (value >> ((i + 1) * 7U));
+        }
+        active_salt_ = salt_;
+        ++next_child_;
+        return value;
+    }
+
+    uint64_t generate_range_u64(uint64_t min_val, uint64_t max_val) {
+        if (min_val > max_val) std::swap(min_val, max_val);
+        if (min_val == max_val) return min_val;
+        const uint64_t range = max_val - min_val + 1U;
+        if (range == 0) return generate_u64();
+        const uint64_t threshold = static_cast<uint64_t>(-range) % range;
+        for (;;) {
+            const __uint128_t product = static_cast<__uint128_t>(generate_u64()) * range;
+            if (static_cast<uint64_t>(product) >= threshold)
+                return min_val + static_cast<uint64_t>(product >> 64U);
+        }
+    }
+
+    double generate_double() {
+        return static_cast<double>(generate_u64() >> 11U) *
+               (1.0 / 9007199254740992.0);
+    }
+
+    double generate_gaussian(double mean, double stddev) {
+        if (!std::isfinite(mean) || !std::isfinite(stddev) || stddev < 0.0)
+            throw std::invalid_argument("Gaussian mean/stddev must be finite and stddev nonnegative");
+        if (stddev == 0.0) return mean;
+        if (has_spare_gaussian_) {
+            has_spare_gaussian_ = false;
+            return mean + spare_gaussian_ * stddev;
+        }
+        double u1, u2;
+        do { u1 = generate_double(); u2 = generate_double(); } while (u1 <= 0.0);
+        const double mag = std::sqrt(-2.0 * std::log(u1));
+        const double angle = 6.28318530717958647692 * u2;
+        spare_gaussian_ = mag * std::sin(angle);
+        has_spare_gaussian_ = true;
+        return mean + mag * std::cos(angle) * stddev;
+    }
+
+    std::vector<size_t> generate_permutation(size_t n) {
+        std::vector<size_t> result(n);
+        std::iota(result.begin(), result.end(), size_t{0});
+        for (size_t i = n; i > 1; --i)
+            std::swap(result[i - 1], result[static_cast<size_t>(generate_range_u64(0, i - 1))]);
+        return result;
+    }
+
+    std::array<uint64_t, 4> get_salt() const { return active_salt_; }
+
+    void mix_salt_into(uint64_t& value) const {
+        for (size_t i = 0; i < active_salt_.size(); ++i)
+            value ^= rotl64(active_salt_[i], static_cast<unsigned>((i * 13U + 7U) & 63U));
+    }
+
+    void inject_salt(const std::array<uint64_t, 4>& external) {
+        for (size_t i = 0; i < salt_.size(); ++i)
+            salt_[i] ^= external[i];
+        active_salt_ = salt_;
+        has_spare_gaussian_ = false;
+    }
+
+    bool verify_integrity() const {
+        return std::apply([](const auto&... child) {
+            return (child.verify_integrity() && ...);
+        }, children_);
+    }
+};
+
+// ============================================================================
 // Ultimate Default Typedef: 7-Engine Conglomerate
 // Combines Baseline, Star, Small-Range, Adaptive (Variance), 3D Box, and Dynamic Tap.
 // ============================================================================
@@ -563,6 +756,9 @@ using EnhancedPrng = ConglomeratePrng<
     SplitMix64Engine, Pcg32Engine, Xoshiro256PlusPlusEngine
 >;
 using ChaChaPrng = ConglomeratePrng<ChaCha20Engine>;
+using UltimatePrng = RoundRobinSkipEngine<
+    EnhancedPrng, EnhancedPrng, EnhancedPrng, EnhancedPrng
+>;
 
 } // namespace genetic_prng
 
