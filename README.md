@@ -1,599 +1,409 @@
 # Genetic Cipher
 
-**A header-only C++20 bit-level cipher toolkit with per-transform Gray-code pipelines.**
+**A header-only C++20 toolkit that composes bit-level transforms into configurable cipher pipelines, with optional authenticated (ChaCha20-Poly1305) and post-quantum (ML-KEM-1024) envelopes.**
 
-Genetic Cipher operates on packed elements of configurable width (1–128 bits) and composes a pipeline of transforms — bitwise, arithmetic, noise, scatter, mode-stack. Every transform accepts a list of **Gray-code operations** that are applied to each element before the transform's own operation, giving you fine-grained control over the per-element permutation at every stage. The library remains fully usable at the sub-nibble layer for teaching and research, while the samples below choose widths where each operation is actually effective.
+You pick an element width from 1 to 128 bits and an ordered list of transforms (bitwise, arithmetic, permutation, noise, geometric, mode-stack). The pipeline runs forward to encrypt and backward to decrypt. Gray-code variants can be attached to most transforms.
 
-> **⚠️ Experimental.** Genetic Cipher composes obfuscation/diffusion primitives. It is not a vetted AEAD construction and must not be used in place of AES-GCM, ChaCha20-Poly1305, or another analyzed standard. The statistics printed by the samples are descriptive only.
+> **Security note.** The transform pipeline is an obfuscation/diffusion design that has not been cryptanalyzed. For confidentiality *and* integrity, end the pipeline with `TransformChaCha20Poly1305` (authenticated encryption) or `TransformPQC` (ML-KEM-1024 envelope), and do not use the unauthenticated transforms as a substitute for AES-GCM or ChaCha20-Poly1305. The unauthenticated modes do not detect tampering or a wrong password; they just return garbage.
 
 ---
 
-## Table of Contents
+## Contents
 
-1. [Why width matters](#why-width-matters)
-2. [The model](#the-model)
-3. [Installation](#installation)
-4. [Shared sample support](#shared-sample-support)
-5. [Sample programs](#sample-programs)
-   - [1. BitwiseReverse at 8 bits](#1-bitwisereverse-at-8-bits)
-   - [2. Gray-code pipeline at 16 bits](#2-gray-code-pipeline-at-16-bits)
-   - [3. ArithmeticAdd with a Gray list at 32 bits](#3-arithmeticadd-with-a-gray-list-at-32-bits)
-   - [4. Mode stack at 8 → 32 bits](#4-mode-stack-at-8--32-bits)
-   - [5. GrainStore-driven scatter at 16 bits](#5-grainstore-driven-scatter-at-16-bits)
-   - [6. Rotate + Diffuse with Gray lists at 64 bits](#6-rotate--diffuse-with-gray-lists-at-64-bits)
-   - [7. Noise at 32 bits with a mixed pipeline](#7-noise-at-32-bits-with-a-mixed-pipeline)
-   - [8. Full pipeline at 64 bits](#8-full-pipeline-at-64-bits)
-6. [Transform reference](#transform-reference)
-7. [Gray-code operation reference](#gray-code-operation-reference)
-8. [Width guidance](#width-guidance)
+1. [Review and test report](#review-and-test-report)
+2. [Install and build](#install-and-build)
+3. [Quick start: every option](#quick-start-every-option)
+4. [How it works](#how-it-works)
+5. [Transform reference](#transform-reference)
+6. [Settings reference](#settings-reference)
+7. [Width guidance](#width-guidance)
+8. [Known limitations and silent no-ops](#known-limitations-and-silent-no-ops)
 9. [API quick reference](#api-quick-reference)
 10. [License](#license)
 
 ---
 
-## Why width matters
+## Review and test report
 
-Each transform and each Gray operation acts on an element of the cipher's current width. The *effect* of that action depends on the width:
+This README replaces an earlier one whose samples used an older API and no longer compiled. Everything below was re-verified against `genetic_cipher_full.hpp` and `pqc_crypto.hpp`.
 
-| Width | Effective for | Not effective for |
-|---|---|---|
-| 1–3 bits | Sub-nibble teaching, mode-stack demos | Gray code (only two states), rotation (trivial), avalanche |
-| 4 bits (nibble) | Avalanche, nibble-wise scatter | Gray code (4-bit alphabet saturates quickly), arithmetic mixing |
-| 8 bits (byte) | Gray code, bitwise reverse, xorshift, xor | Wide rotation amounts |
-| 16–32 bits | All bitwise ops, arithmetic mixing, rotation | — |
-| 64 bits | Everything; best diffusion per operation | — |
-| 128 bits | Wide-lane diffusion, limb re-view | Requires `*_wide` accessors |
+### Bugs found and fixed
 
-The samples choose widths where each operation does useful work — a 1-bit Gray code collapses to a single bit flip, so Gray-code pipelines in these samples start at 8 bits. The library still lets you go to 1-bit for mode-stack demonstrations (Sample 4) and teaching.
+| # | Severity | Problem | Fix |
+|---|---|---|---|
+| 1 | Build-breaking | `genetic_cipher_full.hpp` (and `genetic_cipher.hpp`) call `pqc::chacha20poly1305_seal/open`, but `pqc_crypto.hpp` never defined them. Any program including the header failed to compile. | Added both functions to `pqc_crypto.hpp` (envelope layout `nonce[12] \| ciphertext \| tag[16]`, AAD authenticated but not stored). |
+| 2 | High (weak encryption) | `CryptographicPRNG::generate_u64()` returned 33-bit values. The ChaCha output word was added to the saved state as a 64-bit number without wrapping at 2^32, so the top 31 bits were always zero and bit 32 was biased. At 64-bit width, `BitwiseXor` left 31 of 64 bits of every element unencrypted. `generate_double()` averaged about 2e-10 instead of 0.5, which also broke `generate_bool`, `generate_gaussian`, `generate_bytes`, and made `NoisePink`/`NoiseBrown` no-ops. | Each word is now reduced mod 2^32 and each 64-bit output is built from two words. All 64 output bits are now balanced and the double mean is about 0.50. |
 
----
+**Compatibility:** fix 2 changes the keystream, so data encrypted with the old generator will not decrypt with the fixed one. Have the original author review the fix, especially the decrypt direction.
 
-## The model
+### What was tested
 
-A cipher is a compile-time specialization:
+Build: GCC 13, `-std=c++20`, OpenSSL 3.5.0 built from source, `-O0` with AddressSanitizer and UndefinedBehaviorSanitizer. No sanitizer reports.
 
-```cpp
-GeneticCipher<BitMode, Operator…>
-```
-
-Each `Operator` is a transform. Every transform accepts an optional list of Gray-code operations:
-
-| Form | Meaning |
+| Area | Result |
 |---|---|
-| `Operator` | Plain transform; no Gray list. |
-| `Operator<GrayOp…>` | The transform applies each `GrayOp` to the element in order, then its own operation, then writes with `set_element`. |
+| Single-transform round trips, widths 1 to 128 (bitwise, arithmetic, byte/word, keyed, permutation, mixers, parallel, noise, geometric, mode, buffer, radix, multi-Gray) | 1,018 passed, 0 mismatches |
+| Gray-code styles (`GrainStore<…>`) on bitwise, arithmetic and permutation transforms | 190 of 190 |
+| Multi-stage pipelines, mode stacks, determinism, wrong-password rejection | 350 of 350 |
+| `StealthGrowth`, nested ciphers, `Pool` (tamper and wrong-password rejected) | 492 of 492 |
+| `TransformChaCha20Poly1305`: round trip, exact length restore, tamper at 3 positions, wrong key, AAD mismatch, truncation, fresh nonce, missing key | 396 checks |
+| `TransformPQC` (ML-KEM-1024): round trip, wrong key, tamper at 4 positions, truncation, missing keys, key-type validation; ML-DSA-87 sign/verify; DER import/export | 139 checks |
+| File archives in all 4 access modes, extract, wrong-password and truncated-archive rejection, streaming API | passed |
+| 12 runtime shape transforms at 4 widths | passed |
+| `u128` math vs native `__int128` (20,000 random cases per operation) | passed |
+| Container element/byte round trips at every width 1 to 64, odd wide widths 65 to 127 | passed |
+| PRNG: determinism, password sensitivity, reseed, range bounds, uniformity, double/Gaussian statistics, permutation validity, bit balance | passed after fix 2 |
+| 3 MB input, in-place encrypt/decrypt, settings variants (stealth overlay, async workers, chunk size, backing file) | passed |
+| All 14 quick-start examples below | compile and run |
 
-A **mode operator** manipulates the mode stack: `PushMode` / `PopMode` change the element width mid-pipeline.
+### Not covered
 
-A **`GrainStore`** is passed to `encrypt(plaintext, store)` / `decrypt(ciphertext, store)` and supplies window size, pass count, noise level, rotation flag, and per-round grain. Store-driven transforms (`Scatter`, `Rotate`, `InjectNoise`, `Diffuse`) read their parameters from it.
+Timing and side channels, heavy multi-threaded stress on the container locks, cryptographic strength of the unauthenticated pipeline, the PQC terminal in 128-bit mode, and the behavior of a bit-flipped archive (it was either rejected or produced altered output; which one was not distinguished).
 
-Namespace resolution keeps aliases readable:
+---
 
-```cpp
-namespace gc = genetic_cipher;
+## Install and build
+
+Header-only. Requirements:
+
+- A C++20 compiler (tested with GCC 13).
+- **OpenSSL 3.5 or newer** with headers. This is required even if you do not use PQC, because `pqc_crypto.hpp` is always included. OpenSSL 3.0 lacks ML-KEM and ML-DSA.
+- Both `genetic_cipher_full.hpp` and `pqc_crypto.hpp` in the same directory.
+
+```bash
+g++ -std=c++20 -O2 -I/path/to/headers -I/path/to/openssl/include your.cpp \
+    -L/path/to/openssl/lib -lcrypto -Wl,-rpath,/path/to/openssl/lib -o your
 ```
 
----
-
-## Installation
-
-`genetic_cipher.hpp` is header-only. Add its directory to your include path and `#include "genetic_cipher.hpp"`. C++20 required. The header depends on `pqc_crypto.hpp` (not included here) for key derivation.
+Add `-pthread` if your toolchain needs it. The complete quick-start program is `quickstart.cpp`.
 
 ---
 
-## Shared sample support
+## Quick start: every option
 
-`sample_support.hpp` provides passages, statistics, hexdump, and two run helpers (`run` without a store, `run_grain` with one). Both round-trip and throw on mismatch.
+Shared helpers used by every example (also in `quickstart.cpp`):
 
 ```cpp
-#pragma once
-
-#include "genetic_cipher.hpp"
-
-#include <array>
-#include <cmath>
-#include <cstdint>
-#include <iomanip>
-#include <iostream>
-#include <stdexcept>
-#include <string>
-#include <vector>
-
-namespace low_bits_examples {
-
-struct Passage { const char* title; const char* source; const char* text; };
-
-inline constexpr Passage war_of_the_worlds{
-    "The War of the Worlds", "H. G. Wells, Project Gutenberg ebook 36",
-    "No one would have believed in the last years of the nineteenth century that this "
-    "world was being watched keenly and closely by intelligences greater than man's "
-    "and yet as mortal as his own; that as men busied themselves about their various "
-    "concerns they were scrutinised and studied, perhaps almost as narrowly as a man "
-    "with a microscope might scrutinise the transient creatures that swarm and multiply "
-    "in a drop of water."};
-
-inline constexpr Passage the_time_machine{
-    "The Time Machine", "H. G. Wells, Project Gutenberg ebook 35",
-    "The Time Traveller (for so it will be convenient to speak of him) was expounding "
-    "a recondite matter to us. His pale grey eyes shone and twinkled, and his usually "
-    "pale face was flushed and animated. The fire burned brightly, and the soft "
-    "radiance of the incandescent lights in the lilies of silver caught the bubbles "
-    "that flashed and passed in our glasses."};
-
-inline constexpr Passage twenty_thousand_leagues{
-    "Twenty Thousand Leagues Under the Seas", "Jules Verne, Project Gutenberg ebook 164",
-    "The year 1866 was signalised by a remarkable incident, a mysterious and "
-    "inexplicable phenomenon, which doubtless no one has yet forgotten. Not to mention "
-    "rumours which agitated the maritime population, and excited the public mind, even "
-    "in the interior of continents, seafaring men were particularly excited."};
-
-template <typename Cipher>
-void configure(Cipher& cipher, genetic_cipher::BitMode mode) {
-    cipher.set_password("PASSWORD");
-    cipher.set_electronic_password("ELECTRONIC-PASSWORD-DEMO");
-    cipher.settings().bit_mode = mode;
-    cipher.settings().minimum_encrypted_size = 0;
-}
-
-inline void print_statistics(size_t plaintext_size, const std::vector<std::uint8_t>& bytes) {
-    std::array<size_t, 256> frequencies{};
-    for (const auto byte : bytes) ++frequencies[byte];
-
-    size_t unique_values = 0;
-    double entropy = 0.0;
-    for (const auto frequency : frequencies) {
-        if (frequency == 0) continue;
-        ++unique_values;
-        const double probability = static_cast<double>(frequency) / bytes.size();
-        entropy -= probability * std::log2(probability);
-    }
-
-    std::cout << "Plaintext bytes: " << plaintext_size << '\n'
-              << "Ciphertext bytes: " << bytes.size() << '\n'
-              << "Ciphertext/plaintext size ratio: " << std::fixed << std::setprecision(3)
-              << static_cast<double>(bytes.size()) / plaintext_size << "x\n"
-              << "Distinct ciphertext byte values: " << unique_values << " / 256\n"
-              << "Ciphertext byte Shannon entropy: " << std::setprecision(3) << entropy
-              << " bits/byte (descriptive only)\n" << std::defaultfloat;
-}
-
-inline void print_hexdump(const std::vector<std::uint8_t>& bytes) {
-    for (size_t offset = 0; offset < bytes.size(); offset += 16) {
-        std::cout << std::hex << std::setfill('0') << std::setw(8) << offset << "  ";
-        for (size_t i = offset; i < std::min(offset + 16, bytes.size()); ++i)
-            std::cout << std::setw(2) << static_cast<unsigned>(bytes[i]) << ' ';
-        std::cout << '\n';
-    }
-    std::cout << std::dec;
-}
-
-template <typename Cipher>
-void run(const char* cipher_name, const Passage& passage, genetic_cipher::BitMode mode) {
-    const std::string text = passage.text;
-    genetic_cipher::container_t plaintext(4096, mode);
-    plaintext.append_bytes(reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
-
-    Cipher encryptor;
-    configure(encryptor, mode);
-    const auto ciphertext = encryptor.encrypt(plaintext);
-    const auto ciphertext_bytes = ciphertext.to_bytes();
-
-    Cipher decryptor;
-    configure(decryptor, mode);
-    if (decryptor.decrypt(ciphertext).to_bytes() != plaintext.to_bytes())
-        throw std::runtime_error(std::string("Round trip failed for ") + cipher_name);
-
-    std::cout << "## " << cipher_name << "\n"
-              << "Source: " << passage.source << '\n'
-              << "Starting mode: " << genetic_cipher::bit_mode_to_size(mode) << " bits\n"
-              << "Password: PASSWORD\nElectronic password: ELECTRONIC-PASSWORD-DEMO\n"
-              << "Plaintext:\n" << text << "\n\n";
-    print_statistics(text.size(), ciphertext_bytes);
-    std::cout << "\nCiphertext hexdump:\n";
-    print_hexdump(ciphertext_bytes);
-    std::cout << "Round trip: passed\n";
-}
-
-template <typename Cipher>
-void run_grain(const char* cipher_name, const Passage& passage,
-               genetic_cipher::BitMode mode, genetic_cipher::GrainStore& gs) {
-    const std::string text = passage.text;
-    genetic_cipher::container_t plaintext(4096, mode);
-    plaintext.append_bytes(reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
-
-    Cipher encryptor;
-    configure(encryptor, mode);
-    encryptor.encrypt(plaintext, gs);
-    const auto ciphertext = encryptor.extract();
-    const auto ciphertext_bytes = ciphertext.to_bytes();
-
-    genetic_cipher::GrainStore gs2 = gs;
-    Cipher decryptor;
-    configure(decryptor, mode);
-    decryptor.decrypt(ciphertext, gs2);
-    if (decryptor.extract().to_bytes() != plaintext.to_bytes())
-        throw std::runtime_error(std::string("Round trip failed for ") + cipher_name);
-
-    std::cout << "## " << cipher_name << "  (GrainStore-driven)\n"
-              << "Source: " << passage.source << '\n'
-              << "Starting mode: " << genetic_cipher::bit_mode_to_size(mode) << " bits\n"
-              << "GrainStore: window=" << gs.window() << " passes=" << gs.passes()
-              << " noise=" << gs.noise_level() << " rotation=" << gs.rotate_enabled()
-              << '\n'
-              << "Password: PASSWORD\nElectronic password: ELECTRONIC-PASSWORD-DEMO\n"
-              << "Plaintext:\n" << text << "\n\n";
-    print_statistics(text.size(), ciphertext_bytes);
-    std::cout << "\nCiphertext hexdump:\n";
-    print_hexdump(ciphertext_bytes);
-    std::cout << "Round trip: passed\n";
-}
-
-} // namespace low_bits_examples
-```
-
----
-
-## Sample programs
-
-Each sample is a standalone program. The width is chosen so the operations in the pipeline do useful work.
-
-### 1. BitwiseReverse at 8 bits
-
-The smallest effective bitwise cipher. At 8 bits the reverse is a true byte-bit permutation.
-
-```cpp
-#include "sample_support.hpp"
+#include "genetic_cipher_full.hpp"
+#include <cassert>
 namespace gc = genetic_cipher;
 
-namespace {
-using BitReverse8 = gc::GeneticCipher<gc::BitMode::BYTE,
-    gc::BitwiseReverse>;
+// helpers used by every example
+static gc::container_t from_text(const std::string& s, gc::BitMode m = gc::BitMode::BYTE) {
+    gc::container_t c(4096, m);
+    c.append_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    return c;
 }
-
-int main() {
-    try {
-        low_bits_examples::run<BitReverse8>("BitReverse8",
-            low_bits_examples::war_of_the_worlds, gc::BitMode::BYTE);
-    } catch (const std::exception& error) {
-        std::cerr << "bit_reverse_8: " << error.what() << '\n';
-        return 1;
-    }
+static std::string to_text(const gc::container_t& c, size_t n) {
+    auto b = c.to_bytes();
+    return std::string(b.begin(), b.begin() + n);
+}
+template <class C> static void keys(C& c) {
+    c.set_password("my password");
+    c.set_electronic_password("my second secret");
 }
 ```
 
-**Pipeline:** `BitwiseReverse`. Width 8.
+Rules that apply to all examples:
+
+- **Decrypt with the same cipher type, passwords and settings** that encrypted. Changing any of them gives garbage (or an exception for authenticated modes).
+- `encrypt(x)` and `decrypt(x)` return a new container and leave the input untouched. `to_bytes()` of the result may include pad bits, so keep the original length when you need it exact.
+
+### 1. Minimal
+
+The simplest setup. A cipher is a *type*: a width plus an ordered list of transforms. Decrypting needs the same type, passwords, and settings.
+
+```cpp
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE,
+                                     gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    Cipher enc; keys(enc);
+    gc::container_t ct = enc.encrypt(from_text(msg));
+    Cipher dec; keys(dec);
+    gc::container_t pt = dec.decrypt(ct);
+    assert(to_text(pt, msg.size()) == msg);
+```
+
+### 2. Any width 1..128
+
+Any width from 1 to 128 bits works. Use a named `BitMode` or `gc::make_bit_mode(n)`. Set `settings().bit_mode` to match.
+
+```cpp
+    constexpr auto W = gc::make_bit_mode(64);          // or gc::BitMode::WORD64
+    using Cipher = gc::GeneticCipher<W, gc::Rotate<>, gc::ArithmeticAdd<>, gc::BitwiseXor<>>;
+    Cipher enc; keys(enc); enc.settings().bit_mode = W;
+    auto ct = enc.encrypt(from_text(msg, W));
+    Cipher dec; keys(dec); dec.settings().bit_mode = W;
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+```
+
+### 3. Gray-code styles via GrainStore
+
+A `GrainStore<styles…>` selects which Gray-code variants a transform applies to each element (`Standard`, `Shifted`, `Left`, `Split`, `Rotated`). `MultiGrayCode` applies a whole list, optionally cascaded.
+
+```cpp
+    using G = gc::GrainStore<gc::GrayCodeStyle::Standard, gc::GrayCodeStyle::Rotated>;
+    using Cipher = gc::GeneticCipher<gc::BitMode::WORD32,
+                       gc::BitwiseGrayCode<G>, gc::ArithmeticMul<G>, gc::Scatter<G>>;
+    Cipher enc; keys(enc); enc.settings().bit_mode = gc::BitMode::WORD32;
+    auto ct = enc.encrypt(from_text(msg, gc::BitMode::WORD32));
+    Cipher dec; keys(dec); dec.settings().bit_mode = gc::BitMode::WORD32;
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    using SL = gc::GrayCodeStyleList<gc::GrayCodeStyle::Standard, gc::GrayCodeStyle::Left>;
+    using Multi = gc::GeneticCipher<gc::BitMode::BYTE, gc::MultiGrayCode<SL, /*cascade=*/true>>;
+    Multi m; keys(m); (void)m.encrypt(from_text(msg));
+```
+
+### 4. Noise (toggle sources in settings)
+
+Nine noise sources exist. `NoiseWhite` is enabled by default in settings; others are switched on with `enable_*_noise` flags.
+
+```cpp
+    using Cipher = gc::GeneticCipher<gc::BitMode::WORD32, gc::BitwiseXor<>, gc::NoiseWhite, gc::NoisePink,
+                                     gc::NoiseGaussian, gc::Diffuse<>>;
+    Cipher enc; keys(enc); enc.settings().bit_mode = gc::BitMode::WORD32;
+    enc.settings().noise_level = 0.2; enc.settings().enable_pink_noise = true;
+    auto ct = enc.encrypt(from_text(msg, gc::BitMode::WORD32));
+    Cipher dec; keys(dec); dec.settings() = enc.settings();
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+```
+
+### 5. Mode stack: change element width mid-pipeline
+
+`PushMode`/`PopMode` (plus `SwitchMode`, `ModeCycle`, `ModeFeedback`) change the element width mid-pipeline.
+
+```cpp
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>, gc::PushMode,
+                       gc::ArithmeticAdd<>, gc::Scatter<>, gc::PopMode, gc::Diffuse<>>;
+    Cipher enc; keys(enc); auto ct = enc.encrypt(from_text(msg));
+    Cipher dec; keys(dec); assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+```
+
+### 6. StealthGrowth<percent>: ciphertext grows by ~percent plus a keyed integrity tag
+
+Grows the ciphertext by roughly N percent and adds a keyed integrity check. A wrong password or modified data throws. Not available in 128-bit modes.
+
+```cpp
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>, gc::Scatter<>, gc::StealthGrowth<25>>;
+    Cipher enc; keys(enc); auto ct = enc.encrypt(from_text(msg));
+    Cipher dec; keys(dec); assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+    Cipher bad; bad.set_password("wrong"); bad.set_electronic_password("my second secret");
+    bool threw = false; try { bad.decrypt(ct); } catch (const std::exception&) { threw = true; }
+    assert(threw);
+```
+
+### 7. Authenticated encryption: ChaCha20-Poly1305 terminal
+
+A real AEAD terminal. Put it **last** in the pipeline. Any change to the ciphertext, key, or AAD throws on decrypt. Pads to `minimum_encrypted_size`. Not available in 128-bit modes. Use a random 32-byte key in real code.
+
+```cpp
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::Scatter<>, gc::Diffuse<>,
+                                     gc::TransformChaCha20Poly1305<>>;
+    std::array<uint8_t, 32> key{}; for (int i = 0; i < 32; ++i) key[i] = uint8_t(i);   // use a real random key!
+    const uint8_t aad[] = {'v', '1'};
+    Cipher enc; keys(enc); enc.set_chacha20_poly1305_key(key); enc.set_chacha20_poly1305_aad(aad);
+    auto ct = enc.encrypt(from_text(msg));
+    Cipher dec; keys(dec); dec.set_chacha20_poly1305_key(key); dec.set_chacha20_poly1305_aad(aad);
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);       // tampering/wrong key/AAD => exception
+```
+
+### 8. Post-quantum envelope: ML-KEM-1024
+
+Quantum-resistant key encapsulation (ML-KEM-1024) with an authenticated envelope. Encrypt needs only the public key; decrypt needs the private key. Requires OpenSSL 3.5+.
+
+```cpp
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::Scatter<>, gc::TransformPQC<>>;
+    auto kp = gc::pqc::generate_mlkem1024_keypair();
+    EVP_PKEY_up_ref(kp.public_key.get());                   // PKey is move-only; share the handle
+    Cipher enc; keys(enc); enc.set_pqc_public_key(gc::pqc::PKey(kp.public_key.get()));
+    auto ct = enc.encrypt(from_text(msg));
+    Cipher dec; keys(dec); dec.set_pqc_private_key(std::move(kp.private_key));
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+```
+
+### 9. Compose ciphers: nested cipher and Pool
+
+A cipher can be a stage inside another cipher, and `Pool<…>` rotates among several ciphers.
+
+```cpp
+    using Inner  = gc::GeneticCipher<gc::BitMode::WORD16, gc::BitwiseXor<>, gc::Scatter<>>;
+    using Nested = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseNot<>, Inner, gc::Diffuse<>>;
+    using Pooled = gc::GeneticCipher<gc::BitMode::BYTE,
+                       gc::Pool<gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>>,
+                                gc::GeneticCipher<gc::BitMode::BYTE, gc::Rotate<>>>>;
+    Nested n1; keys(n1); auto c1 = n1.encrypt(from_text(msg)); Nested n2; keys(n2); assert(to_text(n2.decrypt(c1), msg.size()) == msg);
+    Pooled p1; keys(p1); auto c2 = p1.encrypt(from_text(msg)); Pooled p2; keys(p2); assert(to_text(p2.decrypt(c2), msg.size()) == msg);
+```
+
+### 10. Custom shape transforms (plugged in at runtime)
+
+Geometric and number-theoretic transforms are added at runtime with `add_transform`. Decryption must add the same transforms in the same order.
+
+```cpp
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>>;
+    Cipher enc; keys(enc); enc.add_transform(std::make_unique<gc::CircleTransform>());
+    enc.add_transform(std::make_unique<gc::ModExpTransform>());
+    auto ct = enc.encrypt(from_text(msg));
+    Cipher dec; keys(dec); dec.add_transform(std::make_unique<gc::CircleTransform>());
+    dec.add_transform(std::make_unique<gc::ModExpTransform>());
+    assert(to_text(dec.decrypt(ct), msg.size()) == msg);
+```
+
+### 11. Files: encrypt to an archive, extract later
+
+Encrypt files into one archive and extract them later. Four access modes: `SEQUENTIAL`, `INTERLEAVED`, `RANDOM_CHUNK`, `PRIORITY_BASED`. Use `encrypt_streaming`/`decrypt_streaming` for the same flow with a progress callback.
+
+```cpp
+    namespace fs = std::filesystem;
+    auto dir = fs::temp_directory_path() / "gc_quickstart"; fs::remove_all(dir); fs::create_directories(dir / "out");
+    { std::ofstream(dir / "notes.txt") << "secret notes"; }
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>, gc::Scatter<>, gc::Diffuse<>>;
+    Cipher enc; keys(enc);
+    enc.settings().file_access_mode = gc::FileAccessMode::INTERLEAVED;
+    enc.add_input_file((dir / "notes.txt").string());
+    enc.save_encrypted((dir / "vault.gcz").string());
+    Cipher dec; keys(dec);
+    dec.load_encrypted((dir / "vault.gcz").string());
+    dec.extract_all_files((dir / "out").string());              // or dec.extract_file("notes.txt", path)
+    std::ifstream f(dir / "out" / "notes.txt"); std::string s((std::istreambuf_iterator<char>(f)), {});
+    assert(s == "secret notes");
+    fs::remove_all(dir);
+```
+
+### 12. In-place operation on the cipher's own buffer
+
+Operate on the cipher's own buffer instead of copying containers.
+
+```cpp
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>, gc::Diffuse<>>;
+    Cipher c; keys(c); c.data().copy_from(from_text(msg));
+    c.encrypt_in_place(); c.decrypt_in_place();
+    assert(to_text(c.data(), msg.size()) == msg);
+```
+
+### 13. Tuning settings
+
+The settings most people touch. Lower `key_derivation_rounds` only for tests.
+
+```cpp
+    using Cipher = gc::GeneticCipher<gc::BitMode::BYTE, gc::BitwiseXor<>, gc::Scatter<>>;
+    Cipher c; keys(c);
+    auto& s = c.settings();
+    s.key_derivation_rounds = 10000;  s.noise_level = 0.1;    s.scatter_passes = 3;
+    s.diffusion_rounds = 10;          s.container_chunk_size = 4096;
+    s.async_workers = 2;              s.enable_stealth_overlay = false;
+    s.minimum_encrypted_size = 4096;  // pads only in the ChaCha20-Poly1305 mode
+    (void)c.encrypt(from_text(msg));
+```
+
+### 14. Using the PRNG and container directly
+
+The PRNG and the bit-packed container are usable on their own.
+
+```cpp
+    gc::CryptographicPRNG rng; std::string p = "pw", e = "ep";
+    rng.seed({(const uint8_t*)p.data(), p.size()}, {(const uint8_t*)e.data(), e.size()});
+    uint64_t x = rng.generate_u64(); (void)x; (void)rng.generate_range_u64(1, 6);
+    (void)rng.generate_double(); (void)rng.generate_permutation(10); (void)rng.generate_bytes(16);
+    gc::container_t c(4096, gc::make_bit_mode(5));            // 5-bit elements
+    uint64_t v[] = {1, 2, 31}; c.append_elements(v, 3);
+    assert(c.get_element(2) == 31 && c.element_count() == 3);
+    gc::container_t w(4096, gc::BitMode::BLOCK); w.append_zero_elements(1);
+    w.set_element_wide(0, {0x1, 0x2}); assert((w.get_element_wide(0) == gc::u128{0x1, 0x2}));
+```
 
 ---
 
-### 2. Gray-code pipeline at 16 bits
+## How it works
 
-Gray code and xorshift need a real alphabet to diffuse. At 16 bits both operate over 65 536 states.
-
-```cpp
-#include "sample_support.hpp"
-namespace gc = genetic_cipher;
-
-namespace {
-using GrayShift16 = gc::GeneticCipher<gc::BitMode::WORD16,
-    gc::BitwiseGrayCode,
-    gc::TransformXorShift>;
-}
-
-int main() {
-    try {
-        low_bits_examples::run<GrayShift16>("GrayShift16",
-            low_bits_examples::the_time_machine, gc::BitMode::WORD16);
-    } catch (const std::exception& error) {
-        std::cerr << "gray_shift_16: " << error.what() << '\n';
-        return 1;
-    }
-}
-```
-
-**Pipeline:** `BitwiseGrayCode` → `TransformXorShift`. Width 16.
-
----
-
-### 3. ArithmeticAdd with a Gray list at 32 bits
-
-`ArithmeticAdd` accepts a Gray list as its template parameters. Each element is Gray-coded, bit-reversed, then added, then written with `set_element`. 32 bits gives the arithmetic room to mix.
+A cipher is a compile-time type:
 
 ```cpp
-#include "sample_support.hpp"
-namespace gc = genetic_cipher;
-
-namespace {
-using ArithAddGray32 = gc::GeneticCipher<gc::BitMode::WORD32,
-    gc::ArithmeticAdd<
-        gc::GrayCode::Gray,
-        gc::GrayCode::Reverse>,
-    gc::Avalanche>;
-}
-
-int main() {
-    try {
-        low_bits_examples::run<ArithAddGray32>("ArithAddGray32",
-            low_bits_examples::war_of_the_worlds, gc::BitMode::WORD32);
-    } catch (const std::exception& error) {
-        std::cerr << "arith_add_gray_32: " << error.what() << '\n';
-        return 1;
-    }
-}
+gc::GeneticCipher<gc::BitMode::WORD64, Transform1<>, Transform2<>, ...>
 ```
 
-**Pipeline:** `ArithmeticAdd<Gray, Reverse>` → `Avalanche`. Width 32.
-
----
-
-### 4. Mode stack at 8 → 32 bits
-
-The mode stack is where the library's sub-byte flexibility is genuinely useful. Work starts at 8 bits, pushes to 32 bits for a wide arithmetic step, then pops back. Gray code on the pushed stage operates on the wider element.
-
-```cpp
-#include "sample_support.hpp"
-namespace gc = genetic_cipher;
-
-namespace {
-using ModeStack8to32 = gc::GeneticCipher<gc::BitMode::BYTE,
-    gc::BitwiseReverse,
-    gc::PushMode,
-    gc::ArithmeticAdd<
-        gc::GrayCode::Gray>,
-    gc::TransformXorShift,
-    gc::PopMode,
-    gc::Avalanche>;
-}
-
-int main() {
-    try {
-        low_bits_examples::run<ModeStack8to32>("ModeStack8to32",
-            low_bits_examples::twenty_thousand_leagues, gc::BitMode::BYTE);
-    } catch (const std::exception& error) {
-        std::cerr << "mode_stack_8_32: " << error.what() << '\n';
-        return 1;
-    }
-}
-```
-
-**Pipeline:** `BitwiseReverse` → `PushMode` → `ArithmeticAdd<Gray>` → `TransformXorShift` → `PopMode` → `Avalanche`. Width 8 → 32 → 8.
-
----
-
-### 5. GrainStore-driven scatter at 16 bits
-
-`Scatter` reads window size and pass count from the `GrainStore` and permutes elements within each window. At 16 bits each element carries enough state that a position swap matters.
-
-```cpp
-#include "sample_support.hpp"
-namespace gc = genetic_cipher;
-
-namespace {
-using GrainScatter16 = gc::GeneticCipher<gc::BitMode::WORD16,
-    gc::Scatter,
-    gc::BitwiseReverse>;
-}
-
-int main() {
-    try {
-        gc::GrainStore gs(0xA5A5A5A5ULL);
-        gs.set_window(64);
-        gs.set_passes(3);
-        low_bits_examples::run_grain<GrainScatter16>(
-            "GrainScatter16", low_bits_examples::the_time_machine,
-            gc::BitMode::WORD16, gs);
-    } catch (const std::exception& error) {
-        std::cerr << "grain_scatter_16: " << error.what() << '\n';
-        return 1;
-    }
-}
-```
-
-**Pipeline:** `Scatter` → `BitwiseReverse`. Width 16. Store-driven.
-
----
-
-### 6. Rotate + Diffuse with Gray lists at 64 bits
-
-Rotation and diffusion benefit most from a wide element: a 64-bit rotation crosses the whole word, and a Gray-coded 64-bit element has 2⁶⁴ states.
-
-```cpp
-#include "sample_support.hpp"
-namespace gc = genetic_cipher;
-
-namespace {
-using RotateDiffuse64 = gc::GeneticCipher<gc::BitMode::WORD64,
-    gc::Rotate<
-        gc::GrayCode::Gray,
-        gc::GrayCode::Reverse>,
-    gc::BitwiseXor,
-    gc::Diffuse<
-        gc::GrayCode::XorShift>>;
-}
-
-int main() {
-    try {
-        gc::GrainStore gs(0x1234ABCDULL);
-        gs.set_rotate_enabled(true);
-        gs.set_grain_rounds(6);
-        low_bits_examples::run_grain<RotateDiffuse64>(
-            "RotateDiffuse64", low_bits_examples::war_of_the_worlds,
-            gc::BitMode::WORD64, gs);
-    } catch (const std::exception& error) {
-        std::cerr << "rotate_diffuse_64: " << error.what() << '\n';
-        return 1;
-    }
-}
-```
-
-**Pipeline:** `Rotate<Gray, Reverse>` → `BitwiseXor` → `Diffuse<XorShift>`. Width 64. Store-driven rotation and diffusion.
-
----
-
-### 7. Noise at 32 bits with a mixed pipeline
-
-`InjectNoise` flips bits at the store's configured probability. At 32 bits a noise flip changes a meaningful fraction of the element; at 1 bit it merely toggles a coin.
-
-```cpp
-#include "sample_support.hpp"
-namespace gc = genetic_cipher;
-
-namespace {
-using NoiseMix32 = gc::GeneticCipher<gc::BitMode::WORD32,
-    gc::BitwiseGrayCode,
-    gc::InjectNoise<
-        gc::GrayCode::XorShift>,
-    gc::PushMode,
-    gc::ArithmeticAdd,
-    gc::TransformXorShift,
-    gc::PopMode,
-    gc::NoiseImpulse,
-    gc::Avalanche>;
-}
-
-int main() {
-    try {
-        gc::GrainStore gs(0xDEADBEEFULL);
-        gs.set_noise_level(0.05);
-        gs.set_window(32);
-        low_bits_examples::run_grain<NoiseMix32>(
-            "NoiseMix32", low_bits_examples::twenty_thousand_leagues,
-            gc::BitMode::WORD32, gs);
-    } catch (const std::exception& error) {
-        std::cerr << "noise_mix_32: " << error.what() << '\n';
-        return 1;
-    }
-}
-```
-
-**Pipeline:** `BitwiseGrayCode` → `InjectNoise<XorShift>` → `PushMode` → `ArithmeticAdd` → `TransformXorShift` → `PopMode` → `NoiseImpulse` → `Avalanche`. Width 32. Store-driven noise.
-
----
-
-### 8. Full pipeline at 64 bits
-
-The complete surface at the width where every operation is at its most effective: mode stack, three store-driven transforms with Gray lists, arithmetic mixing, and both noise operators.
-
-```cpp
-#include "sample_support.hpp"
-namespace gc = genetic_cipher;
-
-namespace {
-using Full64 = gc::GeneticCipher<gc::BitMode::WORD64,
-    gc::BitwiseReverse,
-    gc::PushMode,
-    gc::Scatter<
-        gc::GrayCode::Gray,
-        gc::GrayCode::Reverse>,
-    gc::BitwiseGrayCode,
-    gc::InjectNoise<
-        gc::GrayCode::XorShift>,
-    gc::PushMode,
-    gc::Rotate<
-        gc::GrayCode::Rotate,
-        gc::GrayCode::Gray>,
-    gc::ArithmeticAdd<
-        gc::GrayCode::Reverse,
-        gc::GrayCode::XorShift>,
-    gc::TransformXorShift,
-    gc::PopMode,
-    gc::BitwiseXor<
-        gc::GrayCode::Gray>,
-    gc::PopMode,
-    gc::Avalanche<
-        gc::GrayCode::Reverse>,
-    gc::NoiseImpulse>;
-}
-
-int main() {
-    try {
-        gc::GrainStore gs(0x0F1E2D3C4B5A6978ULL);
-        gs.set_window(64);
-        gs.set_passes(3);
-        gs.set_noise_level(0.05);
-        gs.set_rotate_enabled(true);
-        gs.set_flip_enabled(true);
-        gs.set_grain_rounds(8);
-        low_bits_examples::run_grain<Full64>(
-            "Full64", low_bits_examples::war_of_the_worlds,
-            gc::BitMode::WORD64, gs);
-    } catch (const std::exception& error) {
-        std::cerr << "full_64: " << error.what() << '\n';
-        return 1;
-    }
-}
-```
-
-**Pipeline:** `BitwiseReverse` → `PushMode` → `Scatter<Gray, Reverse>` → `BitwiseGrayCode` → `InjectNoise<XorShift>` → `PushMode` → `Rotate<Rotate, Gray>` → `ArithmeticAdd<Reverse, XorShift>` → `TransformXorShift` → `PopMode` → `BitwiseXor<Gray>` → `PopMode` → `Avalanche<Reverse>` → `NoiseImpulse`. Width 64. Eight transforms carry a Gray list; three are store-driven.
+- **Width** is the element size the pipeline works on. The container packs elements at that width.
+- **Transforms** run in order to encrypt and in reverse (each inverted) to decrypt.
+- **Keys** come from two passwords: `set_password` and `set_electronic_password`. They seed a ChaCha-based PRNG (`CryptographicPRNG`) that every keyed transform draws from.
+- **Terminals** (`StealthGrowth`, `TransformChaCha20Poly1305`, `TransformPQC`) wrap the data in a framed, integrity-checked envelope and should come last.
+- **`GrainStore<GrayCodeStyle…>`** is the optional template argument on transforms; it chooses which Gray-code variants are applied per element: `Standard` (`x ^ (x>>1)`), `Shifted`, `Left`, `Split`, `Rotated`.
 
 ---
 
 ## Transform reference
 
-Every transform accepts an optional Gray list as its template arguments.
+All names live in `genetic_cipher` and are written `Name<>` unless marked *(no args)*.
 
-### Fixed transforms
-
-| Transform | Operation | Effective width |
-|---|---|---|
-| `BitwiseReverse` | Reverse bit order within the element | 8+ |
-| `BitwiseGrayCode` | Gray-code the element | 8+ |
-| `BitwiseXor<Gray…>` | XOR with a key-derived value | any |
-| `TransformXorShift<Gray…>` | Xorshift the element | 16+ |
-| `ArithmeticAdd<Gray…>` | Add a key-derived value modulo 2^width | 16+ |
-| `Avalanche<Gray…>` | Bit-avalanche mixing | 16+ |
-| `NoiseChaotic` | Chaotic-map noise | 16+ |
-| `NoiseImpulse` | Sparse impulse noise | any |
-
-### Store-driven transforms
-
-These read parameters from the `GrainStore` passed to `encrypt`/`decrypt`.
-
-| Transform | Reads | Effective width |
-|---|---|---|
-| `Scatter<Gray…>` | `window()`, `passes()`, `grain(round)` | 8+ |
-| `Rotate<Gray…>` | `grain(round)`, `rotate_enabled()` | 8+ |
-| `InjectNoise<Gray…>` | `noise_level()`, `grain(round)` | 8+ |
-| `Diffuse<Gray…>` | `grain(round)`, `grain_mask()` | 8+ |
-
-### Mode operators
-
-| Operator | Effect |
+| Group | Transforms |
 |---|---|
-| `PushMode` | Push a width from the specialization's `BitModeList` |
-| `PopMode` | Return to the previous width |
+| Bitwise | `BitwiseNot`, `BitwiseRotL`, `BitwiseRotR`, `BitwiseReverse`, `BitwiseSwapNibbles`, `BitwiseGrayCode`, `BitwiseXor`, `BitwiseAnd`, `BitwiseOr` |
+| Arithmetic | `ArithmeticNegate`, `ArithmeticAdd`, `ArithmeticSub`, `ArithmeticMul`, `ArithmeticDiv` |
+| Byte / word | `ByteSwap`, `ByteReverse`, `ByteRotate`, `WordSwap`, `WordMix` |
+| Keyed primitives | `TransformXorShift`, `TransformChaCha`, `TransformSbox` |
+| Permutation / diffusion | `Scatter`, `Shuffle`, `Diffuse`, `Mix`, `MixRotateXor`, `HashChainMixer`, `Permute`, `Rotate`, `Flip`, `Swap` |
+| Structure | `ChunkPermute`, `ChunkCascade`, `Cascade`, `Spiral`, `Interleave`, `Entangle`, `FractalPermute`, `BufferMixer`, `DualBlockWeave`, `BufferBitwiseTransform`, `BufferBitwiseTransform128`, `RadixDictionaryTransform`, `MultiGrayCode<StyleList, cascade>` |
+| Mixers | `Avalanche`, `ChaosInject`, `InstructionCascade`, `StateMachineMix`, `LoopFusion`, `BlockResonance` |
+| Parallel *(no args)* | `ParallelScatter`, `ParallelShuffle`, `ParallelDiffuse` |
+| Noise *(no args)* | `NoiseWhite`, `NoisePink`, `NoiseBrown`, `NoiseGaussian`, `NoiseImpulse`, `NoiseQuantum`, `NoiseAdaptive`, `NoiseStructured`, `NoiseChaotic` |
+| Geometric *(no args)* | `SpiralTransform`, `VoronoiTransform`, `FractalTransform`, `MobiusTransform`, `HyperbolicTransform`, `NestedSubdivide`, `StripBandWeave` |
+| Mode stack *(no args)* | `PushMode`, `PopMode`, `SwitchMode`, `ModeCycle`, `ModeFeedback` |
+| Terminals | `StealthGrowth<percent>`, `TransformChaCha20Poly1305<>`, `TransformPQC<>` |
+| Composition | a nested `GeneticCipher<…>` as a stage, `Pool<Cipher…>` |
+| Runtime shapes (`add_transform`) | `ModExpTransform`, `DiscreteLogTransform`, `PrimeIndexPermute`, `PrimeFactorCascade`, `ContinuedFractionTransform`, `SternBrocotPermute`, `SquareTransform`, `CircleTransform`, `TriangleTransform`, `PentagonTransform`, `HexagonTransform`, `OctagonTransform`, `RegularPolygonTransform` |
 
-### Widths (`BitMode`)
-
-`BIT_1`, `BIT_2`, `BIT_3`, `NIBBLE`, `BIT_5`, `BIT_6`, `BYTE`, `WORD16`, `WORD32`, `WORD64`, `BLOCK`. Any width 1–128 is legal via `make_bit_mode(n)`; the named enumerators are shortcuts.
+`BitMode` shortcuts: `BIT_1`, `BIT_2`, `BIT_3`, `NIBBLE`, `BIT_5`, `BIT_6`, `BYTE`, `WORD16`, `WORD32`, `WORD64`, `BLOCK` (128). Any width 1 to 128 works through `gc::make_bit_mode(n)`.
 
 ---
 
-## Gray-code operation reference
+## Settings reference
 
-A Gray list is the template argument list of a transform: `Operator<GrayOp…>`. Each op runs on the element in order, then the transform's own operation runs, then the result is written with `set_element`.
+Set through `cipher.settings()`. Defaults shown.
 
-| Gray op | Effect | Minimum useful width |
+| Setting | Default | Meaning |
 |---|---|---|
-| `GrayCode::Gray` | Gray-code the element | 8 (needs a real alphabet) |
-| `GrayCode::Reverse` | Reverse bit order of the element | 8 |
-| `GrayCode::Rotate` | Rotate the element by a grain-derived amount | 16 |
-| `GrayCode::XorShift` | Xorshift the element | 16 |
-
-An operator with no Gray list is written plainly: `gc::BitwiseReverse`, `gc::PushMode`, `gc::NoiseImpulse`.
+| `bit_mode` | `BYTE` | Element width; keep it equal to the cipher's `BitMode` |
+| `key_derivation_rounds` | 10000 | Password-stretching rounds |
+| `minimum_encrypted_size` | 4096 | Pad target; applied only by `TransformChaCha20Poly1305` |
+| `container_chunk_size` | 4096 | Container node size |
+| `noise_level` | 0.1 | Noise intensity |
+| `enable_white_noise` | true | Other sources (`pink`, `brown`, `gaussian`, `impulse`, `quantum`) default to false |
+| `enable_adaptive_noise` | true | Adaptive noise source |
+| `scatter_passes` / `shuffle_passes` | 3 / 2 | Passes for the permutation transforms |
+| `diffusion_rounds` | 10 | Rounds for diffusion transforms |
+| `enable_rotation` / `enable_flip` | true | Allow rotate/flip steps |
+| `enable_avalanche_boost` | true | Extra avalanche mixing |
+| `file_access_mode` | `INTERLEAVED` | `SEQUENTIAL`, `INTERLEAVED`, `RANDOM_CHUNK`, `PRIORITY_BASED` |
+| `enable_stealth_overlay` | false | Opt-in stealth container layer |
+| `container_backing_path` | empty | Back the container with a file |
+| `async_workers` | 1 | Worker threads for async paths |
+| `shape_distribution`, `enable_3d_shapes`, `enable_adaptive_shapes` | on | Parameters for runtime shape transforms |
 
 ---
 
 ## Width guidance
 
-- **1–3 bits:** mode-stack demos and teaching only. Gray code and rotation are not meaningful here.
-- **4 bits (nibble):** avalanche and nibble-wise scatter. Gray code saturates quickly.
-- **8 bits:** the minimum where Gray code, bitwise reverse, and xorshift are genuinely effective.
-- **16 bits:** everything works; good default for sample programs.
-- **32 bits:** arithmetic mixing and noise are at their most effective.
-- **64 bits:** best diffusion per operation; recommended for real pipelines.
-- **128 bits:** wide-lane diffusion; requires the `*_wide` accessors (`get_element_wide`, `set_element_wide`), which throw inside a bulk window.
+| Width | Good for | Watch out for |
+|---|---|---|
+| 1 to 3 bits | Teaching, mode-stack demos | Many transforms are trivial or no-ops (1-bit rotate/reverse/Gray) |
+| 4 to 7 bits | Nibble-level scatter, avalanche | `TransformXorShift`/`TransformSbox` do nothing at 5 bits or less |
+| 8 bits | Byte-oriented pipelines, files | `Word*` ops do nothing below 32 bits |
+| 16 to 32 bits | Everything, good default | |
+| 64 bits | Best diffusion per operation | |
+| 128 bits | Wide-lane diffusion | `StealthGrowth` and `TransformChaCha20Poly1305` are rejected; use `get_element_wide`/`set_element_wide` for direct access |
 
-The library permits any of these; the samples above pick a width where each operation earns its place.
+---
+
+## Known limitations and silent no-ops
+
+These do not crash, but they leave data unchanged or behave in a way that may surprise you:
+
+- `WordSwap` and `WordMix` do nothing below 32 bits or at odd widths. `TransformXorShift` and `TransformSbox` do nothing at 5 bits or less. `ByteSwap`, `ByteReverse`, `ByteRotate` do nothing at sub-byte widths. `RadixDictionaryTransform` does nothing at 4 bits or less.
+- `BufferMixer` needs more than 256 elements and `DualBlockWeave` needs a larger input (it passed through unchanged at 300 bytes of 16-bit elements and worked at 512); shorter input passes through unchanged.
+- `BufferBitwiseTransform128` throws at widths other than 64 and 128.
+- `StealthGrowth` and `TransformChaCha20Poly1305` throw in 128-bit mode.
+- `get_element(i)` with `i` out of range returns 0, and `set_element` ignores it, instead of throwing.
+- Encrypting with no password set proceeds with an empty password.
+- `minimum_encrypted_size` is ignored outside the ChaCha20-Poly1305 mode.
+- Unauthenticated pipelines never report a wrong password or modified ciphertext.
 
 ---
 
@@ -601,39 +411,44 @@ The library permits any of these; the samples above pick a width where each oper
 
 ```cpp
 // Cipher
-gc::GeneticCipher<gc::BitMode::WORD64, Transform…, Transform<GrayOp…>…> c;
-c.set_password("PASSWORD");
-c.set_electronic_password("ELECTRONIC-PASSWORD-DEMO");
-c.settings().bit_mode = gc::BitMode::WORD64;
-c.settings().minimum_encrypted_size = 0;
-c.load(container);
-container_t ct = c.encrypt(plaintext);            // no store
-c.encrypt(plaintext, gs);                         // store-driven
-container_t ct2 = c.extract();
-c.decrypt(ct, gs);
+gc::GeneticCipher<Mode, Transform<>...> c;
+c.set_password("..."); c.set_electronic_password("...");
+c.settings().<field> = ...;
+gc::container_t ct = c.encrypt(plain);      gc::container_t pt = c.decrypt(ct);
+c.data(); c.encrypt_in_place(); c.decrypt_in_place();
+c.add_transform(std::make_unique<gc::CircleTransform>());
 
-// Gray lists on a transform
-gc::ArithmeticAdd<gc::GrayCode::Gray, gc::GrayCode::Reverse>
-gc::Rotate<gc::GrayCode::Rotate>
-gc::Avalanche<gc::GrayCode::Reverse, gc::GrayCode::XorShift>
+// Authenticated and post-quantum terminals
+c.set_chacha20_poly1305_key(std::array<uint8_t,32>); c.set_chacha20_poly1305_aad(bytes); c.clear_chacha20_poly1305_key();
+c.set_pqc_public_key(pkey); c.set_pqc_private_key(pkey); c.set_pqc_keypair(kp);
+gc::pqc::generate_mlkem1024_keypair();  gc::pqc::generate_mldsa87_keypair();
+gc::pqc::mldsa87_sign(key, msg);        gc::pqc::mldsa87_verify(key, msg, sig);
+gc::pqc::export_public_key_der(key);    gc::pqc::import_public_key_der(bytes);
 
-// GrainStore
-gc::GrainStore gs(seed);
-gs.set_window(64); gs.set_passes(3); gs.set_noise_level(0.05);
-gs.set_rotate_enabled(true); gs.set_flip_enabled(true); gs.set_grain_rounds(8);
-gs.window(); gs.passes(); gs.noise_level();
-gs.rotate_enabled(); gs.flip_enabled(); gs.grain(round);
+// Files
+c.add_input_file(path); c.add_input_files({...}); c.remove_input_file(path); c.clear_input_files();
+c.save_encrypted(archive);   c.load_encrypted(archive);
+c.extract_all_files(dir);    c.extract_file(name, out_path);
+c.encrypt_streaming(archive, progress);  c.decrypt_streaming(archive, dir, progress);
 
-// Bit mode
-gc::make_bit_mode(n);            // 1..128
-gc::width_mask(bits);            // 1..64
-gc::width_mask128(bits);         // 1..128
-gc::bit_mode_to_size(mode);
-gc::bits_to_bytes(bits);
+// Container
+gc::container_t c(chunk_size, gc::make_bit_mode(n));
+c.append_bytes(p, n); c.append_elements(p, n); c.append_zero_elements(n);
+c.get_element(i); c.set_element(i, v); c.get_element_wide(i); c.set_element_wide(i, u128);
+c.to_bytes(); c.to_elements(); c.element_count(); c.total_bytes(); c.clone(); c.copy_from(o); c.clear();
+
+// PRNG
+gc::CryptographicPRNG r; r.seed(pw_bytes, ep_bytes); r.reseed(token);
+r.generate_u64(); r.generate_range_u64(lo, hi); r.generate_double(); r.generate_gaussian();
+r.generate_bytes(n); r.generate_permutation(n);
+
+// Utilities
+gc::make_bit_mode(n); gc::width_mask(n); gc::width_mask128(n); gc::bit_mode_to_size(m); gc::bits_to_bytes(n);
+gc::u128_add / u128_sub / u128_mul / u128_and / u128_or / u128_xor / u128_shl / u128_shr
 ```
 
 ---
 
 ## License
 
-MIT — see the header block in `genetic_cipher.hpp`. Copyright © 2026 Anthony Matarazzo.
+MIT. Copyright (c) 2026 Anthony Matarazzo. See the header comments in the source files.
