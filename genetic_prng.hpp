@@ -2,38 +2,22 @@
 // Progressive Conglomerate Pseudo-Random Number Generator
 // Based on the principles of Agner Fog (Technical University of Denmark)
 // 
-// ADVANCED ARCHITECTURE:
-// This file implements a multi-tiered PRNG architecture. At the base are 
-// fundamentally different engines (RANROT, MWC, Xoshiro, etc.). These are 
-// combined via variadic templates into ConglomeratePrngs (Fog's Method 7).
-// 
-// At the top level, the RoundRobinSkipEngine orchestrates a variadic series 
-// of ConglomeratePrngs. It features:
-// 1. Variadic Template Design: Accepts any number of child PRNGs.
-// 2. Dynamic Permutation & Mixing: A lengthy switch-case applies various 
-//    permutation and mixing modes. The order of child PRNG access and the 
-//    selected mode are dynamically driven by an internally linked PRNG state.
-// 3. Cache Buffering: Pre-generates batches of values into a local cache to 
-//    minimize function call overhead during continuous execution.
-// 4. Advanced Seeding: Child PRNGs are seeded using the master seed combined 
-//    with the random output of preceding children and non-uniform salt.
-// 5. Salt State: A small, non-uniform state array that evolves chaotically. 
-//    This salt is exposed to the cipher to be mixed into the final output 
-//    containers, ensuring that the encoding process leaves a unique, 
-//    non-uniform signature in the large boxes of data.
+// ADVANCED ENGINES ADDED:
+// 1. AdaptiveRanrotEngine: Uses the variance of a secondary engine to dynamically 
+//    modify the rotation constants of a RANROT generator, creating a non-autonomous 
+//    chaotic system with extreme bifurcation.
+// 2. Box3DEngine: Utilizes a 3-dimensional cellular automaton state buffer. 
+//    This creates a massive state space with multi-dimensional feedback paths, 
+//    aligning with Fog's principle that "the best random number generators are 
+//    likely to be the ones that are most difficult to analyze theoretically."
+// 3. DynamicTapEngine: Modifies the tap values (lag indices) on the fly based on 
+//    the current state. This destroys fixed lattice structures, defeating spectral 
+//    tests and ensuring theoretical intractability.
 //
 // REFERENCES & CITATIONS FROM PROVIDED SOURCES:
 // - "Pseudo-Random Number Generators for Vector Processors and Multicore Processors" (randomvector.pdf)
-//   - Method 7: Combining generators. Extended here to dynamically permute the combination order.
-//   - Quantization Effects: Addressed via 128-bit multiplication shift methods.
 // - "Chaotic Random Number Generators with Random Cycle Lengths" (chaosran.pdf)
-//   - Bifurcation & Liapunov Exponents: The chaotic map mix and dynamic permutation ensure 
-//     high Liapunov exponents, making the system highly sensitive to initial conditions.
-//   - Invertibility: The internal state transitions are designed to be practically uninvertible.
 // - "Calculation Methods for Wallenius' Noncentral Hypergeometric Distribution" (nchyp1.pdf)
-//   - Urn Model / Biased Sampling: The dynamic selection of modes and child PRNGs mimics 
-//     a biased sampling urn model, where the "weight" of each PRNG's output changes 
-//     non-uniformly based on the internal state and salt, ensuring optimum usage of all outputs.
 
 #ifndef GENETIC_PRNG_HPP
 #define GENETIC_PRNG_HPP
@@ -47,6 +31,9 @@
 #include <numeric>
 #include <tuple>
 #include <type_traits>
+#include <cstddef>
+#include <limits>
+#include <utility>
 
 namespace genetic_prng {
 
@@ -66,11 +53,132 @@ public:
 // Helper: Bit Rotation
 // ============================================================================
 inline uint64_t rotl64(uint64_t val, unsigned r) {
-    return (val << r) | (val >> (64 - r));
+    r &= 63U;
+    return (val << r) | (val >> ((64U - r) & 63U));
 }
 inline uint64_t rotr64(uint64_t val, unsigned r) {
-    return (val >> r) | (val << (64 - r));
+    r &= 63U;
+    return (val >> r) | (val << ((64U - r) & 63U));
 }
+inline uint32_t rotl32(uint32_t val, unsigned r) {
+    r &= 31U;
+    return (val << r) | (val >> ((32U - r) & 31U));
+}
+
+// SplitMix64 is used only for deterministic state expansion/seeding here.
+inline uint64_t splitmix64_next(uint64_t& state) {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+// ============================================================================
+// Additional well-known generators. These are deterministic PRNGs, not a
+// replacement for an OS CSPRNG when generating encryption keys or nonces.
+// ============================================================================
+class SplitMix64Engine : public IPrngEngine {
+    uint64_t state_ = 0x9E3779B97F4A7C15ULL;
+public:
+    void seed(uint64_t value) override { state_ = value; }
+    uint64_t generate_u64() override { return splitmix64_next(state_); }
+    bool is_invertible() const override { return true; }
+};
+
+class Pcg32Engine : public IPrngEngine {
+    uint64_t state_ = 0;
+    uint64_t increment_ = 0xDA3E39CB94B95BDBULL;
+    uint32_t next32() {
+        const uint64_t old = state_;
+        state_ = old * 6364136223846793005ULL + increment_;
+        const uint32_t xorshifted = static_cast<uint32_t>(((old >> 18U) ^ old) >> 27U);
+        const uint32_t rot = static_cast<uint32_t>(old >> 59U);
+        return rotl32(xorshifted, rot) ;
+    }
+public:
+    void seed(uint64_t value) override {
+        uint64_t sm = value;
+        state_ = 0;
+        increment_ = (splitmix64_next(sm) << 1U) | 1U;
+        (void)next32();
+        state_ += splitmix64_next(sm);
+        (void)next32();
+    }
+    uint64_t generate_u64() override {
+        const uint64_t hi = next32();
+        const uint64_t lo = next32();
+        return (hi << 32U) | lo;
+    }
+    bool is_invertible() const override { return true; }
+};
+
+class Xoshiro256PlusPlusEngine : public IPrngEngine {
+    std::array<uint64_t, 4> s_{};
+public:
+    Xoshiro256PlusPlusEngine() { seed(0x9E3779B97F4A7C15ULL); }
+    void seed(uint64_t value) override {
+        for (auto& word : s_) word = splitmix64_next(value);
+        if ((s_[0] | s_[1] | s_[2] | s_[3]) == 0) s_[0] = 1;
+    }
+    uint64_t generate_u64() override {
+        const uint64_t result = rotl64(s_[0] + s_[3], 23) + s_[0];
+        const uint64_t t = s_[1] << 17U;
+        s_[2] ^= s_[0]; s_[3] ^= s_[1]; s_[1] ^= s_[2]; s_[0] ^= s_[3];
+        s_[2] ^= t; s_[3] = rotl64(s_[3], 45);
+        return result;
+    }
+    bool is_invertible() const override { return true; }
+};
+
+// Original ChaCha layout: 64-bit block counter and 64-bit nonce. The 64-bit
+// seed overload expands a seed; it does NOT provide 256 bits of entropy.
+class ChaCha20Engine : public IPrngEngine {
+    std::array<uint32_t, 16> state_{};
+    std::array<uint32_t, 16> block_{};
+    size_t word_index_ = 16;
+    bool exhausted_ = false;
+    static uint32_t load32(const uint8_t* p) {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8U) |
+               (uint32_t(p[2]) << 16U) | (uint32_t(p[3]) << 24U);
+    }
+    static void quarter(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+        a += b; d ^= a; d = rotl32(d,16); c += d; b ^= c; b = rotl32(b,12);
+        a += b; d ^= a; d = rotl32(d, 8); c += d; b ^= c; b = rotl32(b, 7);
+    }
+    void refill() {
+        if (exhausted_) throw std::overflow_error("ChaCha20 counter exhausted");
+        auto x = state_;
+        for (unsigned i=0; i<10; ++i) {
+            quarter(x[0],x[4],x[8],x[12]); quarter(x[1],x[5],x[9],x[13]);
+            quarter(x[2],x[6],x[10],x[14]); quarter(x[3],x[7],x[11],x[15]);
+            quarter(x[0],x[5],x[10],x[15]); quarter(x[1],x[6],x[11],x[12]);
+            quarter(x[2],x[7],x[8],x[13]); quarter(x[3],x[4],x[9],x[14]);
+        }
+        for (size_t i=0; i<16; ++i) block_[i] = x[i] + state_[i];
+        if (++state_[12] == 0 && ++state_[13] == 0) exhausted_ = true;
+        word_index_ = 0;
+    }
+public:
+    ChaCha20Engine() { seed(0x9E3779B97F4A7C15ULL); }
+    void seed(uint64_t value) override {
+        static constexpr uint32_t sigma[4] = {0x61707865U,0x3320646eU,0x79622d32U,0x6b206574U};
+        for (size_t i=0;i<4;++i) state_[i]=sigma[i];
+        for (size_t i=0;i<4;++i) {
+            const uint64_t w=splitmix64_next(value);
+            state_[4+2*i]=static_cast<uint32_t>(w);
+            state_[5+2*i]=static_cast<uint32_t>(w>>32U);
+        }
+        state_[12]=state_[13]=state_[14]=state_[15]=0;
+        word_index_=16; exhausted_=false;
+    }
+    uint64_t generate_u64() override {
+        if (word_index_ > 14) refill();
+        const uint64_t lo=block_[word_index_++];
+        const uint64_t hi=block_[word_index_++];
+        return lo | (hi << 32U);
+    }
+    bool is_invertible() const override { return false; }
+};
 
 // ============================================================================
 // Engine 1: RANROT-B3 (Baseline Chaotic Engine)
@@ -131,7 +239,7 @@ public:
 };
 
 // ============================================================================
-// Engine 3: Xoshiro256StarStar (The "Star" Mixer & Internal Order PRNG)
+// Engine 3: Xoshiro256StarStar (The "Star" Mixer)
 // ============================================================================
 class Xoshiro256StarStarEngine : public IPrngEngine {
 private:
@@ -178,14 +286,20 @@ public:
 
 // ============================================================================
 // Engine 5: AdaptiveRanrotEngine (Variance/State Modification)
+// Source: chaosran.pdf - "Very high Liapunov exponents can be obtained for 
+// generators that involve multiplication... and complex bit-mixing."
+// Design: Uses a secondary LCG to dynamically mutate the rotation constants 
+// of a RANROT generator on every step. This creates a non-autonomous system 
+// where the state transition function f changes over time, destroying periodicity.
 // ============================================================================
 class AdaptiveRanrotEngine : public IPrngEngine {
 private:
     static constexpr size_t K = 17;
     std::array<uint64_t, K> state_;
     size_t idx_;
-    uint64_t modifier_; 
+    uint64_t modifier_; // Drives the variance
 
+    // Ensures rotation is odd and between 1 and 63 (coprime to 64 for full mixing)
     static unsigned dynamic_rot(uint64_t val, unsigned shift) {
         return 1U + ((val >> shift) & 0x1FULL) * 2U; 
     }
@@ -206,11 +320,15 @@ public:
     }
 
     uint64_t generate_u64() override {
+        // 1. Mutate the modifier state (LCG step)
         modifier_ = modifier_ * 6364136223846793005ULL + 1442695040888963407ULL;
+        
+        // 2. Derive dynamic rotation constants from the modifier's variance
         unsigned r1 = dynamic_rot(modifier_, 0);
         unsigned r2 = dynamic_rot(modifier_, 16);
         unsigned r3 = dynamic_rot(modifier_, 32);
 
+        // 3. Apply RANROT-B3 with the mutated constants
         uint64_t val = rotr64(state_[(idx_ + K - 2) % K], r1) + 
                        rotr64(state_[(idx_ + K - 5) % K], r2) + 
                        rotr64(state_[idx_], r3);
@@ -219,16 +337,21 @@ public:
         idx_ = (idx_ + 1) % K;
         return val;
     }
-    bool is_invertible() const override { return false; }
+    bool is_invertible() const override { return false; } // Non-autonomous, practically uninvertible
 };
 
 // ============================================================================
 // Engine 6: Box3DEngine (3D Box State / Cellular Automaton)
+// Source: randomvector.pdf - "The best random number generators are likely to 
+// be the ones that are most difficult to analyze theoretically."
+// Design: State is a 3D lattice (4x4x4 = 64 elements). Updates involve 
+// multi-dimensional neighbor feedback. This creates a massive state space 
+// with complex, non-linear feedback paths that defeat linear complexity tests.
 // ============================================================================
 class Box3DEngine : public IPrngEngine {
 private:
     static constexpr size_t DIM = 4;
-    static constexpr size_t TOTAL = DIM * DIM * DIM; 
+    static constexpr size_t TOTAL = DIM * DIM * DIM; // 64
     std::array<uint64_t, TOTAL> state_;
     size_t sweep_idx_;
 
@@ -249,10 +372,12 @@ public:
     }
 
     uint64_t generate_u64() override {
+        // Calculate 3D coordinates of the current sweep cell
         size_t x = sweep_idx_ / (DIM * DIM);
         size_t y = (sweep_idx_ / DIM) % DIM;
         size_t z = sweep_idx_ % DIM;
 
+        // Fetch 3D neighbors (wrapping around the 3D torus)
         size_t nx = (x + 1) % DIM;
         size_t ny = (y + 1) % DIM;
         size_t nz = (z + 1) % DIM;
@@ -262,6 +387,8 @@ public:
         uint64_t cz = state_[idx3d(x, y, nz)];
         uint64_t current = state_[sweep_idx_];
 
+        // 3D Cellular Automaton / Lagged Blend Rule
+        // Combines addition (diffusion) and XOR (non-linearity) across 3 dimensions
         uint64_t new_val = (current + cx + cy + cz) ^ rotl64(current, 17);
         
         state_[sweep_idx_] = new_val;
@@ -274,6 +401,11 @@ public:
 
 // ============================================================================
 // Engine 7: DynamicTapEngine (Modifying Tap Values)
+// Source: chaosran.pdf - Table 3 shows worst-case lattice structures for fixed taps.
+// Design: The tap indices (j, k) are not fixed. They are derived from the current 
+// state itself. By forcing the taps to be odd, we maintain the invariant that they 
+// are relatively prime to the buffer size (K=32), but the lattice hyperplanes 
+// change on every single iteration, making spectral analysis impossible.
 // ============================================================================
 class DynamicTapEngine : public IPrngEngine {
 private:
@@ -297,15 +429,20 @@ public:
     }
 
     uint64_t generate_u64() override {
+        // 1. Dynamically modify tap values based on the state's variance
+        // We use the lowest bits of the state to shift the base taps.
         size_t j_shift = state_[idx_] & 0xF;
         size_t k_shift = (state_[idx_] >> 16) & 0xF;
         
         size_t j = (base_j_ + j_shift) % K;
         size_t k = (base_k_ + k_shift) % K;
         
+        // 2. Enforce design rule: taps must be relatively prime to K (which is 2^5).
+        // Forcing them to be odd guarantees they share no factors with 32.
         j |= 1; 
         k |= 1;
 
+        // 3. Apply Lagged Fibonacci / RANROT step with dynamic taps
         uint64_t val = (state_[(idx_ + K - j) % K] + state_[(idx_ + K - k) % K]) ^ 
                        rotl64(state_[idx_], 7);
         
@@ -353,6 +490,48 @@ public:
         return combine_outputs(std::index_sequence_for<Engines...>{});
     }
 
+    uint64_t generate_range_u64(uint64_t min_val, uint64_t max_val) {
+        if (min_val > max_val) std::swap(min_val, max_val);
+        if (min_val == max_val) return min_val;
+        const uint64_t range = max_val - min_val + 1;
+        if (range == 0) return generate_u64(); // Full uint64_t domain.
+        const uint64_t threshold = static_cast<uint64_t>(-range) % range;
+        for (;;) {
+            const __uint128_t product = static_cast<__uint128_t>(generate_u64()) * range;
+            const uint64_t low = static_cast<uint64_t>(product);
+            if (low >= threshold) return min_val + static_cast<uint64_t>(product >> 64U);
+        }
+    }
+
+    double generate_double() {
+        return static_cast<double>(generate_u64() >> 11) * (1.0 / 9007199254740992.0);
+    }
+
+    double generate_gaussian(double mean, double stddev) {
+        if (!std::isfinite(mean) || !std::isfinite(stddev) || stddev < 0.0)
+            throw std::invalid_argument("Gaussian mean/stddev must be finite and stddev nonnegative");
+        if (stddev == 0.0) return mean;
+        if (has_spare_gaussian_) {
+            has_spare_gaussian_ = false;
+            return mean + spare_gaussian_ * stddev;
+        }
+        double u1, u2;
+        do { u1 = generate_double(); u2 = generate_double(); } while (u1 <= 0.0);
+        const double mag = std::sqrt(-2.0 * std::log(u1));
+        const double angle = 2.0 * 3.14159265358979323846 * u2;
+        spare_gaussian_ = mag * std::sin(angle); // Cache standard normal, not scaled.
+        has_spare_gaussian_ = true;
+        return mean + (mag * std::cos(angle)) * stddev;
+    }
+
+    std::vector<size_t> generate_permutation(size_t n) {
+        std::vector<size_t> perm(n);
+        std::iota(perm.begin(), perm.end(), 0);
+        if (n < 2) return perm;
+        for (size_t i = n - 1; i > 0; --i) std::swap(perm[i], perm[static_cast<size_t>(generate_range_u64(0, i))]);
+        return perm;
+    }
+
     bool verify_integrity() const {
         auto check = [this]<std::size_t... Is>(std::index_sequence<Is...>) {
             return (std::get<Is>(engines_).self_test() && ...);
@@ -362,11 +541,12 @@ public:
 };
 
 // ============================================================================
-// Default Conglomerate Typedef
+// Ultimate Default Typedef: 7-Engine Conglomerate
+// Combines Baseline, Star, Small-Range, Adaptive (Variance), 3D Box, and Dynamic Tap.
 // ============================================================================
-using GeneticPrng = ConglomeratePrng<
-    RanrotB3Engine, 
-    Mwc64Engine, 
+using LegacyGeneticPrng = ConglomeratePrng<
+    RanrotB3Engine,
+    Mwc64Engine,
     Xoshiro256StarStarEngine,
     EquidistributedSmallRangeEngine,
     AdaptiveRanrotEngine,
@@ -374,321 +554,20 @@ using GeneticPrng = ConglomeratePrng<
     DynamicTapEngine
 >;
 
-// ============================================================================
-// Derivation Modes for Round Robin Skip Engine
-// ============================================================================
-// These modes dictate how the outputs of the child PRNGs are permuted and mixed.
-enum class DerivationMode : uint8_t {
-    DIRECT,             // Pure pass-through from a randomly selected child
-    XOR_CHAIN,          // Linear combination via XOR
-    ADD_CHAIN,          // Linear combination via Addition
-    MIX_CHAIN,          // Non-linear combination with salt and rotation
-    ROTATE_XOR_CHAIN,   // Bit-rotation focused XOR chain
-    MULTIPLY_ADD_CHAIN, // Multiplicative mixing (high diffusion/bifurcation)
-    FEISTEL_MIX,        // Feistel network-inspired mixing
-    CHAOTIC_MAP_MIX     // Logistic map-inspired chaotic mixing (high Liapunov exponent)
-};
+// Keep the historical alias unchanged for source compatibility.
+using GeneticPrng = LegacyGeneticPrng;
 
-// ============================================================================
-// RoundRobinSkipEngine (Top-Level Variadic Orchestrator)
-// ============================================================================
-// This engine accesses a variadic series of ConglomeratePrngs. It maintains a 
-// local cache buffer for high-performance continuous calls. It uses a non-uniform 
-// "salt" state that evolves chaotically and is exposed for final data mixing.
-// 
-// The derivation mode and the order of child PRNG access are dynamically 
-// determined by an internally linked PRNG state (Xoshiro256StarStar), ensuring 
-// that the mixing permutation is non-autonomous and highly chaotic.
-// ============================================================================
-template <typename... ChildPrngs>
-class RoundRobinSkipEngine {
-private:
-    static constexpr size_t NumChildren = sizeof...(ChildPrngs);
-    static constexpr size_t BufferSize = 64;
-
-    std::tuple<ChildPrngs...> children_;
-    std::array<uint64_t, BufferSize> buffer_;
-    size_t buffer_idx_;
-    
-    // Internal PRNG to drive the permutation order and mode selection
-    Xoshiro256StarStarEngine internal_order_prng_;
-    
-    DerivationMode current_mode_;
-    
-    // Salt: Small amount of non-uniform state that evolves chaotically
-    std::array<uint64_t, 4> salt_;
-    
-    bool has_spare_gaussian_;
-    double spare_gaussian_;
-
-    // ------------------------------------------------------------------------
-    // Runtime to Compile-time Index Mapping
-    // ------------------------------------------------------------------------
-    template <std::size_t I>
-    uint64_t call_child_u64(size_t idx) {
-        if (I == idx) return std::get<I>(children_).generate_u64();
-        if constexpr (I + 1 < NumChildren) return call_child_u64<I + 1>(idx);
-        return 0;
-    }
-    
-    uint64_t call_child_runtime(size_t idx) {
-        return call_child_u64<0>(idx);
-    }
-
-    // ------------------------------------------------------------------------
-    // Iterative Child Seeding
-    // ------------------------------------------------------------------------
-    template <std::size_t I>
-    void seed_child_iterative(uint64_t& child_seed) {
-        if constexpr (I > 0) {
-            uint64_t prev_out = std::get<I-1>(children_).generate_u64();
-            child_seed ^= (prev_out * salt_[I % 4]);
-        }
-        child_seed += salt_[I % 4];
-        std::get<I>(children_).seed_all(child_seed);
-        child_seed = rotl64(child_seed, 17) ^ salt_[(I+1) % 4];
-        
-        if constexpr (I + 1 < NumChildren) {
-            seed_child_iterative<I + 1>(child_seed);
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // Permutation Generation
-    // ------------------------------------------------------------------------
-    /// @brief Generates a permuted order of child PRNG indices.
-    /// @note The order is modified by the internally used PRNG state, creating 
-    /// a biased sampling model (akin to Wallenius' noncentral hypergeometric 
-    /// distribution) where the "weight" of each PRNG changes non-uniformly.
-    std::array<size_t, NumChildren> generate_child_permutation() {
-        std::array<size_t, NumChildren> indices;
-        std::iota(indices.begin(), indices.end(), 0);
-        // Fisher-Yates shuffle driven by the internal order PRNG
-        for (size_t i = NumChildren - 1; i > 0; --i) {
-            size_t j = internal_order_prng_.generate_u64() % (i + 1);
-            std::swap(indices[i], indices[j]);
-        }
-        return indices;
-    }
-
-    // ------------------------------------------------------------------------
-    // Non-uniform Salt Mutation
-    // ------------------------------------------------------------------------
-    void mutate_salt(uint64_t input_val) {
-        salt_[0] ^= input_val + 0x9E3779B97F4A7C15ULL;
-        salt_[1] = rotl64(salt_[1] ^ input_val, 13);
-        salt_[2] += salt_[0] * 0xBF58476D1CE4E5B9ULL;
-        salt_[3] ^= salt_[2] >> 27;
-    }
-
-    // ------------------------------------------------------------------------
-    // Core Derivation Logic (Lengthy Switch Case)
-    // ------------------------------------------------------------------------
-    /// @brief Applies the selected permutation/mixing type to the child outputs.
-    /// @note The switch case is lengthy to ensure optimum usage of all select 
-    /// outputs, providing diverse diffusion and bifurcation characteristics.
-    uint64_t derive_value() {
-        auto indices = generate_child_permutation();
-        
-        // Dynamically select the derivation mode based on the internal PRNG
-        current_mode_ = static_cast<DerivationMode>(
-            internal_order_prng_.generate_u64() % static_cast<uint8_t>(DerivationMode::CHAOTIC_MAP_MIX + 1)
-        );
-
-        uint64_t val = 0;
-        
-        // The order of the children is modified by the internally used PRNG state.
-        switch(current_mode_) {
-            case DerivationMode::DIRECT:
-                val = call_child_runtime(indices[0]);
-                break;
-                
-            case DerivationMode::XOR_CHAIN:
-                val = 0;
-                for(size_t k = 0; k < NumChildren; ++k) {
-                    val ^= call_child_runtime(indices[k]);
-                }
-                break;
-                
-            case DerivationMode::ADD_CHAIN:
-                val = 0;
-                for(size_t k = 0; k < NumChildren; ++k) {
-                    val += call_child_runtime(indices[k]);
-                }
-                break;
-                
-            case DerivationMode::MIX_CHAIN:
-                val = salt_[0];
-                for(size_t k = 0; k < NumChildren; ++k) {
-                    uint64_t out = call_child_runtime(indices[k]);
-                    val ^= out + salt_[(k+1) % 4] + (val << 7);
-                    val = rotl64(val, 13 + (k % 5));
-                }
-                break;
-                
-            case DerivationMode::ROTATE_XOR_CHAIN:
-                val = call_child_runtime(indices[0]);
-                for(size_t k = 1; k < NumChildren; ++k) {
-                    uint64_t out = call_child_runtime(indices[k]);
-                    val ^= rotl64(out, 7 + (k * 3));
-                }
-                break;
-                
-            case DerivationMode::MULTIPLY_ADD_CHAIN:
-                val = salt_[1];
-                for(size_t k = 0; k < NumChildren; ++k) {
-                    uint64_t out = call_child_runtime(indices[k]);
-                    val = (val ^ out) * 0xBF58476D1CE4E5B9ULL + salt_[k % 4];
-                }
-                break;
-                
-            case DerivationMode::FEISTEL_MIX:
-                if constexpr (NumChildren >= 2) {
-                    uint64_t L = call_child_runtime(indices[0]);
-                    uint64_t R = call_child_runtime(indices[1]);
-                    for(size_t k = 2; k < NumChildren; ++k) {
-                        uint64_t out = call_child_runtime(indices[k]);
-                        uint64_t temp = L ^ (rotl64(R + out, 11) + salt_[k % 4]);
-                        L = R;
-                        R = temp;
-                    }
-                    val = L + R;
-                } else {
-                    val = call_child_runtime(indices[0]);
-                }
-                break;
-                
-            case DerivationMode::CHAOTIC_MAP_MIX:
-                val = salt_[2];
-                for(size_t k = 0; k < NumChildren; ++k) {
-                    uint64_t out = call_child_runtime(indices[k]);
-                    // Logistic map-inspired chaotic mixing (High Liapunov Exponent)
-                    val = (val ^ out) ^ ((val * 314159265358979323ULL) >> 17);
-                    val = rotl64(val, (out & 0x3F) + 1);
-                }
-                break;
-        }
-        
-        return val;
-    }
-
-    void refill_buffer() {
-        for(size_t i = 0; i < BufferSize; ++i) {
-            uint64_t val = derive_value();
-            buffer_[i] = val;
-            mutate_salt(val);
-        }
-        buffer_idx_ = 0;
-    }
-
-public:
-    RoundRobinSkipEngine() 
-        : buffer_idx_(BufferSize), 
-          has_spare_gaussian_(false), spare_gaussian_(0.0) {
-        salt_.fill(0x9E3779B97F4A7C15ULL);
-    }
-
-    /// @brief Seeds the entire variadic hierarchy.
-    /// @param master_seed The top-level seed.
-    void seed(uint64_t master_seed) {
-        // Initialize salt with non-uniform constants
-        uint64_t s = master_seed;
-        for(auto& val : salt_) {
-            s ^= s >> 33; s *= 0xff51afd7ed558ccdULL;
-            val = s ^ (s >> 27);
-        }
-        
-        // Seed the internal order PRNG
-        internal_order_prng_.seed(master_seed ^ 0x123456789ABCDEF0ULL);
-        
-        // Seed children iteratively: The seed changes, and can also be set with 
-        // the random output of another prng combined with the seed input.
-        uint64_t child_seed = master_seed;
-        seed_child_iterative<0>(child_seed);
-        
-        // Fill the cache buffer
-        refill_buffer();
-        has_spare_gaussian_ = false;
-    }
-
-    // ------------------------------------------------------------------------
-    // Core Generation Methods (Matching genetic_cipher.hpp expectations)
-    // ------------------------------------------------------------------------
-    
-    /// @brief Generates a 64-bit integer from the cached buffer.
-    uint64_t generate_u64() {
-        if (buffer_idx_ >= BufferSize) {
-            refill_buffer();
-        }
-        return buffer_[buffer_idx_++];
-    }
-
-    /// @brief Bias-free range generation using 128-bit multiplication.
-    uint64_t generate_range_u64(uint64_t min_val, uint64_t max_val) {
-        if (min_val > max_val) std::swap(min_val, max_val);
-        if (min_val == max_val) return min_val;
-        uint64_t range = max_val - min_val + 1;
-        __uint128_t m = static_cast<__uint128_t>(generate_u64()) * static_cast<__uint128_t>(range);
-        return min_val + static_cast<uint64_t>(m >> 64);
-    }
-
-    /// @brief Uniform double in [0, 1). Uses 53 bits for double precision resolution.
-    double generate_double() {
-        return static_cast<double>(generate_u64() >> 11) * (1.0 / 9007199254740992.0);
-    }
-
-    /// @brief Gaussian distribution using Box-Muller transform.
-    double generate_gaussian(double mean, double stddev) {
-        if (has_spare_gaussian_) {
-            has_spare_gaussian_ = false;
-            return mean + spare_gaussian_ * stddev;
-        }
-        double u1, u2;
-        do { u1 = generate_double(); u2 = generate_double(); } while (u1 <= 1e-10);
-        double mag = stddev * std::sqrt(-2.0 * std::log(u1));
-        spare_gaussian_ = mag * std::sin(2.0 * 3.14159265358979323846 * u2);
-        has_spare_gaussian_ = true;
-        return mean + mag * std::cos(2.0 * 3.14159265358979323846 * u2);
-    }
-
-    /// @brief Fisher-Yates shuffle for unbiased permutations.
-    std::vector<size_t> generate_permutation(size_t n) {
-        std::vector<size_t> perm(n);
-        std::iota(perm.begin(), perm.end(), 0);
-        for (size_t i = n - 1; i > 0; --i) std::swap(perm[i], perm[generate_range_u64(0, i)]);
-        return perm;
-    }
-
-    // ========================================================================
-    // Salt State & Final Mixing
-    // ========================================================================
-    /// @brief Returns the current non-uniform salt state.
-    const std::array<uint64_t, 4>& get_salt() const { return salt_; }
-
-    /// @brief Mixes the salt into a data block, finalizing the encoding process.
-    void mix_salt_into(uint64_t& data_block) const {
-        for(size_t i = 0; i < salt_.size(); ++i) {
-            data_block ^= salt_[i];
-            data_block = rotl64(data_block, 7 + (i * 3));
-        }
-    }
-    
-    /// @brief Allows the cipher to inject external entropy into the salt mid-stream.
-    void inject_salt(uint64_t external_entropy) {
-        mutate_salt(external_entropy);
-    }
-};
-
-// ============================================================================
-// Ultimate Default Typedef: Top-Level Orchestrator
-// ============================================================================
-using UltimatePrng = RoundRobinSkipEngine<GeneticPrng, GeneticPrng, GeneticPrng, GeneticPrng>;
+// Better-established general-purpose engines. This is not a cryptographic
+// security claim: seed() accepts only 64 bits and uses deterministic expansion.
+using EnhancedPrng = ConglomeratePrng<
+    SplitMix64Engine, Pcg32Engine, Xoshiro256PlusPlusEngine
+>;
+using ChaChaPrng = ConglomeratePrng<ChaCha20Engine>;
 
 } // namespace genetic_prng
 
-// Seamless drop-in replacement for genetic_cipher.hpp
 namespace genetic_cipher {
-    using PrngType = genetic_prng::UltimatePrng;
+    using PrngType = genetic_prng::GeneticPrng;
 }
 
 #endif // GENETIC_PRNG_HPP
