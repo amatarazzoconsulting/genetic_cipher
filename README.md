@@ -63,6 +63,926 @@ g++ -std=c++20 -O2 -Ibuild/tuned/linux -I/opt/gc/include \
 
 ---
 
+# `.gc` Format — Introduction and Ten Pipelines
+
+The `.gc` format is the build-time description that `gcgen` compiles into a C++ component. It is a small, line-oriented language: a required `/* … */` header comment, then indentation-structured sections. Tabs are forbidden. `#` starts a line comment. An unknown key or operation is a hard error, because a misspelled operation would otherwise become a silent no-op in both directions.
+
+**Why the format exists.** The library's operation tags have three different declaration forms — templates (`Scatter<G>`), plain structs (`PushMode`), and `ShapeTransform` subclasses (`SquareTransform`). Getting the form wrong in hand-written C++ is either a compile error or a silent no-op. The `.gc` registry is an allow-list that refuses unknown names before any C++ is emitted.
+
+**What the format gives you.** A single `.gc` file produces a complete component: the cipher type (`pipeline_t` and any named ciphers), a C ABI, a loader with an embedded SHA-256, Python bindings, a throughput harness, and optional console, file/directory, and socket front-ends. The build settings (`cxx`, `std`, `opt`, `include`, `link`) live in the same file, so a component is a self-contained unit.
+
+**Section grammar.** Each section starts at column 0 and is followed by indented lines. The parser tracks indentation with a stack: a line indented under a `cipher` belongs to that cipher, a line indented under an operation belongs to that operation. The operation catalogue, settings table, width keywords, mixer names, and Gray-code styles are all fixed in `gcgen.cpp`'s registry.
+
+**Feature highlights.** Per-operation parameters (`rounds`, `passes`, `level`, `percent`) override the corresponding setting for that operation only. `prng <name>` selects the keystream engine at component level. `declares / cpp` injects verbatim C++ before the generated namespace, so custom mixers, custom shape transforms, and helper functions can be referenced by bare name in the pipeline. `params` declares the runtime TLV block; the `socket` target requires a `u64` param named `nonce` at index 1. `pool` groups named ciphers into a deterministic round-robin schedule. `review <width>` re-views the container's element width mid-pipeline, which is how `stealth_growth` gets its BYTE-mode precondition back before it runs.
+
+The ten pipelines below range from a four-line baseline to a full multi-member pool with PQC. Each shows the `.gc` file and the emitted `pipeline_t` type alias in C++ so you can see what the description compiles to.
+
+---
+
+## 1 — Minimal baseline
+
+The smallest useful component. One pipeline, three operations, one target.
+
+```
+/* 01_baseline.gc — byte pipeline, the smallest useful component. */
+component baseline
+    version 1.0.0
+
+targets
+    shared
+
+pipeline
+    width byte
+    scatter
+    diffuse
+    mix
+```
+
+**Emitted `pipeline_t`:**
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<>,
+    gc::Diffuse<>,
+    gc::Mix<>>;
+```
+
+---
+
+## 2 — Narrow lanes with grain
+
+Two-bit elements, a single Gray-code style attached to every operation's store. The grain policy is declared inline with the operations that use it.
+
+```
+/* 02_narrow.gc — 2-bit lanes, Standard grain at every store. */
+component narrow
+    version 1.0.0
+
+settings
+    diffusion_rounds 12
+
+targets
+    shared
+    tests
+
+pipeline
+    width bit2
+    scatter
+        grain standard
+    diffuse
+        grain standard
+    rotate
+        grain standard
+```
+
+**Emitted `pipeline_t`:**
+
+```cpp
+using grain_p0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
+using grain_p0_1 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
+using grain_p0_2 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
+
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BIT_2,
+    gc::Scatter<grain_p0_0>,
+    gc::Diffuse<grain_p0_1>,
+    gc::Rotate<grain_p0_2>>;
+```
+
+Identical grain lists produce separate aliases that name the same type; the aliases exist so each operation's declaration is self-contained.
+
+---
+
+## 3 — Custom mixer inside three packs
+
+A user mixer defined in the `declares` block, referenced by bare name in three packs. Built-ins get the `gc::` prefix automatically; anything else is emitted bare.
+
+```
+/* 03_custom_mixer.gc — user mixer inside three packs. */
+component custom_mixer
+    version 1.0.0
+
+settings
+    scatter_passes 4
+
+targets
+    shared
+    python
+    tests
+
+declares
+    cpp
+        struct mixer_xsl {
+            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                v &= m;
+                if (bits < 2) return v;
+                const unsigned k = 1u + unsigned(key % (bits - 1));
+                return (v ^ ((v << k) & m)) & m;
+            }
+            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                v &= m;
+                if (bits < 2) return v;
+                const unsigned k = 1u + unsigned(key % (bits - 1));
+                uint64_t x = 0;
+                for (size_t i = 0; i < bits; ++i) {
+                    const uint64_t p = (i >= k) ? ((x >> (i - k)) & 1u) : 0u;
+                    if (((v >> i) & 1u) ^ p) x |= (uint64_t{1} << i);
+                }
+                return x & m;
+            }
+        };
+
+pipeline
+    width word32
+    scatter
+        grain standard rotated
+    avalanche
+        mixers xor mixer_xsl multiply
+    dual_block_weave
+        mixers add rotate
+    loop_fusion
+        mixers mixer_xsl
+    hash_chain_mixer
+```
+
+**Emitted `pipeline_t`:**
+
+```cpp
+// declares/cpp block emitted verbatim here.
+struct mixer_xsl { /* … */ };
+
+using grain_p0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard,
+                                  gc::GrayCodeStyle::Rotated>;
+
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
+    gc::Scatter<grain_p0_0>,
+    gc::Avalanche<gc::MixerXor, mixer_xsl, gc::MixerMultiply>,
+    gc::DualBlockWeave<gc::MixerAdd, gc::MixerRotate>,
+    gc::LoopFusion<mixer_xsl>,
+    gc::HashChainMixer<>>;
+```
+
+---
+
+## 4 — Custom lanes and full mode stack
+
+A custom `modes` list, all five mode operations, and a pipeline that exercises the stack from depth 1 up to 3 and back down.
+
+```
+/* 04_mode_stack.gc — custom lanes, all five mode operations. */
+component mode_stack
+    version 1.0.0
+
+settings
+    diffusion_rounds 10
+
+targets
+    shared
+    tests
+
+pipeline
+    width byte
+    modes 2 4 8 16
+    push_mode
+    scatter
+    mode_feedback
+    diffuse
+    mode_cycle
+    switch_mode
+    pop_mode
+    cascade
+```
+
+**Emitted `pipeline_t`:**
+
+```cpp
+using lanes_t = gc::BitModeList<
+    gc::bitmode::size<2>, gc::bitmode::size<4>,
+    gc::bitmode::size<8>, gc::bitmode::size<16>>;
+
+using pipeline_t = gc::GeneticCipherT<lanes_t, gc::BitMode::BYTE,
+    gc::PushMode,
+    gc::Scatter<>,
+    gc::ModeFeedback,
+    gc::Diffuse<>,
+    gc::ModeCycle,
+    gc::SwitchMode,
+    gc::PopMode,
+    gc::Cascade<>>;
+```
+
+Once the mode stack's depth exceeds 1, every non-mode operation is wrapped with a mode-XOR reseed before and after the operation, using the stack top as the lane width. The inverse replays only the stack side effects before running the inverse pipeline, so decryption knows the stack shape at every stage without running the data transforms.
+
+---
+
+## 5 — 128-bit limbs with `buffer_bitwise128`
+
+Block mode, the 128-bit buffer transform, then a WORD64 re-view for the operations that need scalar access. `run_on_limbs` re-views the container as WORD64 on entry and restores BLOCK on exit.
+
+```
+/* 05_block128.gc — 128-bit elements through the limb pathway. */
+component block128
+    version 1.0.0
+
+targets
+    shared
+    tests
+
+pipeline
+    width block
+    buffer_bitwise128
+    scatter
+    diffuse
+    mix
+    review block
+```
+
+**Emitted `pipeline_t`:**
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BLOCK,
+    gc::BufferBitwiseTransform128<>,
+    gc::Scatter<>,
+    gc::Diffuse<>,
+    gc::Mix<>>;
+```
+
+`BufferBitwiseTransform128` is the only operation in the shipped header that uses `modular128_t`. It requires width 128, or WORD64 with an even element count, since `run_on_limbs` re-views BLOCK as two WORD64 limbs.
+
+---
+
+## 6 — Shapes, math, and geometry
+
+Rasterised shapes and math plugins, all `ShapeTransform` subclasses listed bare. The `settings` block feeds the shape distribution; they are read only when a shape plugin is in the pack.
+
+```
+/* 06_shapes_math.gc — shapes, math plugins, and geometry. */
+component shapes_math
+    version 1.0.0
+
+settings
+    shape_coverage    90.0
+    shape_subdivision 75.0
+    shape_min_size    8
+    shape_max_size    1024
+    shape_recursive   yes
+    shape_depth       4
+
+targets
+    shared
+    tests
+
+pipeline
+    width byte
+    scatter
+    square
+    circle
+    hexagon
+    voronoi_transform
+    mobius_transform
+    prime_index
+    modexp
+    continued_fraction
+    stern_brocot
+    strip_band_weave
+```
+
+**Emitted `pipeline_t`:**
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<>,
+    gc::SquareTransform,
+    gc::CircleTransform,
+    gc::HexagonTransform,
+    gc::VoronoiTransform,
+    gc::MobiusTransform,
+    gc::PrimeIndexPermute,
+    gc::ModExpTransform,
+    gc::ContinuedFractionTransform,
+    gc::SternBrocotPermute,
+    gc::StripBandWeave>;
+```
+
+Below the minimum element count, the geometric transforms return the identity permutation. The round-trip test will pass; the operation did nothing. This is the most common silent-no-op case, and the reason `gcgen` warns about unused settings.
+
+---
+
+## 7 — Noise, parallel, and per-op parameters
+
+Ten noise and parallel stages with per-operation parameter overrides. The `level` on `noise_adaptive` overrides `settings().noise_level` for that operation only.
+
+```
+/* 07_noise_parallel.gc — noise and parallel families with per-op overrides. */
+component noise_parallel
+    version 1.0.0
+
+settings
+    noise_level      0.02
+    parallel_threads 4
+
+targets
+    shared
+    tests
+
+pipeline
+    width byte
+    parallel_scatter
+    parallel_shuffle
+    parallel_diffuse
+    noise_white
+    noise_pink
+    noise_brown
+    noise_gaussian
+    noise_impulse
+    noise_quantum
+    noise_adaptive
+        level 0.01
+    noise_structured
+    noise_chaotic
+    cascade
+```
+
+**Emitted `pipeline_t` and per-op settings:**
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::ParallelScatter,
+    gc::ParallelShuffle,
+    gc::ParallelDiffuse,
+    gc::NoiseWhite,
+    gc::NoisePink,
+    gc::NoiseBrown,
+    gc::NoiseGaussian,
+    gc::NoiseImpulse,
+    gc::NoiseQuantum,
+    gc::NoiseAdaptive,
+    gc::NoiseStructured,
+    gc::NoiseChaotic,
+    gc::Cascade<>>;
+
+gc::EncryptionSettings base_settings() {
+    gc::EncryptionSettings s;
+    s.noise_level = 0.02;
+    s.parallel_threads = 4;
+    // per-op override emitted by the emitter:
+    // s.noise_level = 0.01;  before the NoiseAdaptive stage
+    return s;
+}
+```
+
+`parallel_threads` sets the block size for `ParallelDiffuse`, not a thread count. Changing it changes the ciphertext.
+
+---
+
+## 8 — Multi-gray and grain around math
+
+`multi_gray` selects from a style list using the keystream, with a separate grain stage applied after the Gray code. Math plugins are wrapped in grain-tagged operations so the surrounding stages contribute to the keystream.
+
+```
+/* 08_multi_gray_math.gc — multi_gray with styles + separate grain, math stages. */
+component multi_gray_math
+    version 1.0.0
+
+settings
+    diffusion_rounds 16
+
+targets
+    shared
+    python
+    tests
+
+pipeline
+    width word16
+    modes 4 8 16
+    push_mode
+    mix
+        grain rotated
+    multi_gray
+        styles standard left split
+        prng yes
+        grain shifted
+    prime_cascade
+    modexp
+    mode_cycle
+    diffuse
+        rounds 20
+        grain split
+    pop_mode
+```
+
+**Emitted `pipeline_t`:**
+
+```cpp
+using lanes_t = gc::BitModeList<
+    gc::bitmode::size<4>, gc::bitmode::size<8>, gc::bitmode::size<16>>;
+
+using styles_t = gc::GrayCodeStyleList<
+    gc::GrayCodeStyle::Standard,
+    gc::GrayCodeStyle::Left,
+    gc::GrayCodeStyle::Split>;
+
+using grain_p0_1 = gc::GrainStore<gc::GrayCodeStyle::Rotated>;
+using grain_p0_2 = gc::GrainStore<gc::GrayCodeStyle::Shifted>;
+using grain_p0_4 = gc::GrainStore<gc::GrayCodeStyle::Split>;
+
+using pipeline_t = gc::GeneticCipherT<lanes_t, gc::BitMode::WORD16,
+    gc::PushMode,
+    gc::Mix<grain_p0_1>,
+    gc::MultiGrayCode<styles_t, /*UsePRNG=*/true, grain_p0_2>,
+    gc::PrimeFactorCascade,
+    gc::ModExpTransform,
+    gc::ModeCycle,
+    gc::Diffuse<grain_p0_4>,
+    gc::PopMode>;
+```
+
+`UsePRNG = true` selects the style from the keystream; `false` selects by element index. The third parameter is a separate grain stage applied after the Gray code, so the inverse undoes grain first.
+
+---
+
+## 9 — Named ciphers and a pool
+
+Two named ciphers with independent pipelines, grouped into a pool. At runtime, a PRNG seeded from the pool's `seed` picks a member and a run length, applies that member for that many rounds, and repeats. Decryption replays the recorded schedule in reverse.
+
+```
+/* 09_pool.gc — two named ciphers grouped into a deterministic pool. */
+component pool_demo
+    version 1.0.0
+    prng UltimatePrng
+
+settings
+    diffusion_rounds 12
+
+params
+    seed   u64  required
+    nonce  u64  default 0
+    rounds u64  default 12
+
+targets
+    shared
+    python
+    tests
+
+cipher fast
+    settings
+        shuffle_passes 4
+    pipeline
+        width byte
+        shuffle
+        mix
+
+cipher deep
+    pipeline
+        width word32
+        arith_add
+        arith_mul
+        avalanche
+            mixers xor multiply
+        diffuse
+            rounds 20
+
+pool main
+    seed 0xA5A5A5A5A5A5A5A5
+    run  2 6
+    member fast
+    member deep
+
+pipeline
+    width byte
+    push_mode
+    scatter
+    diffuse
+    pop_mode
+    pool main
+    review byte
+    cascade
+```
+
+**Emitted aliases:**
+
+```cpp
+#define GENETIC_CIPHER_PRNG_TYPE \
+    genetic_cipher::SelectablePrng<genetic_prng::UltimatePrng>
+#include "genetic_cipher.hpp"
+#undef GENETIC_CIPHER_PRNG_TYPE
+using selected_prng_t = genetic_cipher::SelectablePrng<genetic_prng::UltimatePrng>;
+
+namespace pool_demo_core {
+
+gc::EncryptionSettings fast_settings() {
+    gc::EncryptionSettings s;
+    s.diffusion_rounds = 12;
+    s.shuffle_passes = 4;
+    return s;
+}
+gc::EncryptionSettings deep_settings() {
+    gc::EncryptionSettings s;
+    s.diffusion_rounds = 20;   // per-op `rounds 20` overrides
+    return s;
+}
+
+using fast_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Shuffle<>, gc::Mix<>>;
+
+using deep_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
+    gc::ArithmeticAdd<>, gc::ArithmeticMul<>,
+    gc::Avalanche<gc::MixerXor, gc::MixerMultiply>,
+    gc::Diffuse<>>;
+
+using pool_main_t = gc_pool_t<fast_t, deep_t>;
+
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::PushMode,
+    gc::Scatter<>,
+    gc::Diffuse<>,
+    gc::PopMode,
+    pool_main_t,          // stage reference: pool_main_t runs one pool round
+    gc::Cascade<>>;
+
+} // namespace pool_demo_core
+```
+
+Pool member widths must divide the pool container width (`32 % 8 == 0`, so `deep_t` at `word32` can run inside a `byte` container via `reinterpret_width`). The `review byte` after the pool restores BYTE mode before the trailing `cascade`.
+
+---
+
+## 10 — Full component with PQC, custom mixer, pool, and stealth growth
+
+The largest sample: a PQC-keyed component with a custom mixer, a pool of two named ciphers, a full mode stack, grain throughout, and headerless growth at the end.
+
+```
+/* 10_full.gc — PQC-first, custom mixer, pool, mode stack, and stealth growth. */
+component full
+    version 1.0.0
+    abi     2
+    prng    GeneticPrng
+
+settings
+    diffusion_rounds  24
+    scatter_passes    4
+    shuffle_passes    3
+    noise_level       0.015
+    parallel_threads  4
+    enable_rotation   yes
+    enable_flip       yes
+    shape_coverage    85.0
+    shape_subdivision 70.0
+    shape_min_size    8
+    shape_max_size    512
+
+params
+    seed   u64  required
+    nonce  u64  required
+    rounds u64  default 16
+    label  text default "full"
+
+build
+    cxx     g++
+    std     c++20
+    opt     2
+    include /opt/gc/include
+    link    crypto
+    link    pthread
+
+targets
+    shared
+    python
+    tests
+    console
+    socket
+
+declares
+    cpp
+        struct mixer_mulrot {
+            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
+                v = (v * odd) & m;
+                if (bits < 2) return v;
+                const unsigned r = unsigned(key % bits);
+                return r ? (((v << r) | (v >> (bits - r))) & m) : v;
+            }
+            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                if (bits >= 2) {
+                    const unsigned r = unsigned(key % bits);
+                    v = r ? (((v >> r) | (v << (bits - r))) & m) : v;
+                }
+                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
+                uint64_t x = odd;
+                for (int i = 0; i < 6; ++i) x *= 2 - odd * x;
+                return (v * x) & m;
+            }
+        };
+
+cipher shaped_member
+    pipeline
+        width byte
+        scatter
+            grain standard
+        square
+        voronoi_transform
+        diffuse
+            rounds 8
+            grain split
+
+cipher word_member
+    pipeline
+        width word32
+        arith_add
+        arith_mul
+        avalanche
+            mixers xor mixer_mulrot multiply
+        diffuse
+            rounds 20
+
+pool mixed
+    seed 0xFEEDFACECAFEBEEF
+    run  1 3
+    member shaped_member
+    member word_member
+
+pipeline
+    width word32
+    modes 2 4 8 16
+    push_mode
+    scatter
+        grain standard shifted
+        passes 5
+    diffuse
+        rounds 24
+        grain split
+    multi_gray
+        styles standard shifted left
+        prng yes
+        grain rotated
+    avalanche
+        mixers xor mixer_mulrot add
+    mode_cycle
+    parallel_diffuse
+    noise_adaptive
+        level 0.015
+    pop_mode
+    review byte
+    stealth_growth
+        percent 40
+```
+
+**Emitted core, abridged:**
+
+```cpp
+#define GENETIC_CIPHER_PRNG_TYPE \
+    genetic_cipher::SelectablePrng<genetic_prng::GeneticPrng>
+#include "genetic_cipher.hpp"
+#undef GENETIC_CIPHER_PRNG_TYPE
+using selected_prng_t = genetic_cipher::SelectablePrng<genetic_prng::GeneticPrng>;
+
+struct mixer_mulrot { /* … */ };
+
+namespace full_core {
+
+gc::EncryptionSettings base_settings() {
+    gc::EncryptionSettings s;
+    s.diffusion_rounds = 24;
+    s.scatter_passes = 4;
+    s.shuffle_passes = 3;
+    s.noise_level = 0.015;
+    s.parallel_threads = 4;
+    s.enable_rotation = true;
+    s.enable_flip = true;
+    s.shape_distribution.coverage_percentage = 85.0;
+    // …
+    return s;
+}
+
+gc::EncryptionSettings shaped_member_settings() { return base_settings(); }
+gc::EncryptionSettings word_member_settings()   { return base_settings(); }
+
+using grain_c0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
+using grain_c0_3 = gc::GrainStore<gc::GrayCodeStyle::Split>;
+using shaped_member_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<grain_c0_0>,
+    gc::SquareTransform,
+    gc::VoronoiTransform,
+    gc::Diffuse<grain_c0_3>>;
+
+using word_member_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
+    gc::ArithmeticAdd<>, gc::ArithmeticMul<>,
+    gc::Avalanche<gc::MixerXor, mixer_mulrot, gc::MixerMultiply>,
+    gc::Diffuse<>>;
+
+using pool_mixed_t = gc_pool_t<shaped_member_t, word_member_t>;
+
+using lanes_t = gc::BitModeList<
+    gc::bitmode::size<2>,  gc::bitmode::size<4>,
+    gc::bitmode::size<8>,  gc::bitmode::size<16>>;
+
+using styles_t = gc::GrayCodeStyleList<
+    gc::GrayCodeStyle::Standard,
+    gc::GrayCodeStyle::Shifted,
+    gc::GrayCodeStyle::Left>;
+
+using grain_p0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard,
+                                  gc::GrayCodeStyle::Shifted>;
+using grain_p0_2 = gc::GrainStore<gc::GrayCodeStyle::Split>;
+using grain_p0_3 = gc::GrainStore<gc::GrayCodeStyle::Rotated>;
+
+using pipeline_t = gc::GeneticCipherT<lanes_t, gc::BitMode::WORD32,
+    gc::PushMode,
+    gc::Scatter<grain_p0_0>,
+    gc::Diffuse<grain_p0_2>,
+    gc::MultiGrayCode<styles_t, /*UsePRNG=*/true, grain_p0_3>,
+    gc::Avalanche<gc::MixerXor, mixer_mulrot, gc::MixerAdd>,
+    gc::ModeCycle,
+    gc::ParallelDiffuse,
+    gc::NoiseAdaptive,
+    gc::PopMode,
+    gc::StealthGrowth<40>>;
+
+} // namespace full_core
+```
+
+The PQC connection is **outside** the cipher: the component's key should arrive inside an ML-KEM envelope, not from a user password. The next section shows a `.gc` that puts PQC in the pipeline itself.
+
+---
+
+## PQC as a component
+
+`TransformPQC<>` is a **terminal** stage. It may appear only once, must be the last operation, must be scalar-only (≤ 64 bits), and cannot coexist with `chacha_aead` or `stealth_growth`. The `.gc` validator enforces these at parse time.
+
+### Option A — PQC as the terminal stage
+
+The pipeline runs forward operations, then wraps the result in an ML-KEM-1024 envelope. On decrypt, the envelope is opened first, then the inverse pipeline runs.
+
+```
+/* pqc_terminal.gc — ML-KEM-1024 envelope as the terminal stage. */
+component pqc_terminal
+    version 1.0.0
+    abi     1
+
+targets
+    shared
+    tests
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+
+pipeline
+    width byte
+    scatter
+        grain standard
+    diffuse
+        rounds 16
+    mix
+    chacha_legacy
+    pqc
+```
+
+**Emitted `pipeline_t`:**
+
+```cpp
+using grain_p0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
+
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<grain_p0_0>,
+    gc::Diffuse<>,
+    gc::Mix<>,
+    gc::TransformChaCha<>,
+    gc::TransformPQC<>>;
+```
+
+At runtime, the application must supply the ML-KEM keypair:
+
+```cpp
+auto kem = genetic_cipher::pqc::generate_mlkem1024_keypair();
+
+pqc_terminal_core::pipeline_t enc;
+enc.set_password("pw");
+enc.set_electronic_password("ep");
+enc.set_pqc_public_key(kem.public_key.get());
+// encrypt_container(...)
+
+pqc_terminal_core::pipeline_t dec;
+dec.set_password("pw");
+dec.set_electronic_password("ep");
+dec.set_pqc_private_key(kem.private_key.get());
+// decrypt_container(...)
+```
+
+The C ABI cannot supply `EVP_PKEY*` through the generated `gc_encrypt` / `gc_decrypt` symbols. A component with a `pqc` terminal **must** be driven from C++ using the emitted `pipeline_t` directly; the C ABI path will throw because no keypair is set. Set `targets` to `shared` and `tests` only — `console`, `fileproc`, and `socket` front-ends do not have a place to pass key material.
+
+### Option B — PQC envelope outside the cipher (recommended)
+
+The production pattern is the one from the README: seal an ephemeral cipher key to the recipient's ML-KEM public key, seed the cipher from that key. This keeps the cipher type free of `EVP_PKEY` and lets the C ABI, Python bindings, and socket front-end work normally.
+
+```
+/* pqc_wrapped.gc — cipher has no PQC terminal; the envelope is applied by the caller. */
+component pqc_wrapped
+    version 1.0.0
+
+settings
+    diffusion_rounds 16
+
+params
+    seed  u64 required
+    nonce u64 required
+
+targets
+    shared
+    python
+    tests
+    socket
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+
+pipeline
+    width byte
+    scatter
+    diffuse
+    mix
+    transform_xorshift
+```
+
+**Emitted `pipeline_t`:**
+
+```cpp
+using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
+    gc::Scatter<>,
+    gc::Diffuse<>,
+    gc::Mix<>,
+    gc::TransformXorShift<>>;
+```
+
+The application wraps it like this:
+
+```cpp
+// Sender:
+std::array<std::uint8_t, 32> ephemeral{};
+RAND_bytes(ephemeral.data(), 32);
+auto envelope = genetic_cipher::pqc::seal(recipient_pub.get(), ephemeral, aad);
+
+// Seed the generated cipher with the ephemeral key.
+pqc_wrapped_core::pipeline_t enc;
+enc.set_password(std::span<const std::uint8_t>(ephemeral.data(), 32), {});
+auto ct = pqc_wrapped_core::transform(ephemeral.data(), 32, nullptr, 0,
+                                       params, params_len, msg, msg_len, true);
+
+// Transmit: envelope + ciphertext.
+```
+
+This is what the README’s `sample_06.cpp` does end to end. The envelope is the PQC boundary; the cipher is a deterministic mixer keyed from the envelope’s shared secret.
+
+### Option C — Both `pqc` and `chacha_aead` declared
+
+The validator rejects a `.gc` that places both terminals in the same pipeline:
+
+```
+component bad
+    pipeline
+        width byte
+        scatter
+        pqc
+        chacha_aead
+```
+
+Parsing fails with exit code `1` and the message `"only one terminal stage"`. They are mutually exclusive because each replaces the container with its own envelope; applying one after the other is meaningless.
+
+---
+
+## Summary table
+
+| # | `.gc` file | Width | Key features |
+|---|---|---|---|
+| 1 | `01_baseline` | byte | Three operations, the minimum useful component |
+| 2 | `02_narrow` | bit2 | Narrow lanes, grain at every store |
+| 3 | `03_custom_mixer` | word32 | Custom mixer inside three packs |
+| 4 | `04_mode_stack` | byte | Custom lanes, all five mode operations |
+| 5 | `05_block128` | block | 128-bit limbs through `run_on_limbs` |
+| 6 | `06_shapes_math` | byte | Shapes, math plugins, geometry |
+| 7 | `07_noise_parallel` | byte | Ten noise/parallel stages, per-op `level` |
+| 8 | `08_multi_gray_math` | word16 | `multi_gray` with styles + separate grain |
+| 9 | `09_pool` | byte | Two named ciphers, deterministic pool, `UltimatePrng` |
+| 10 | `10_full` | word32 | Custom mixer, pool, mode stack, grain, `stealth_growth` |
+| — | `pqc_terminal` | byte | PQC as the terminal stage (C++-driven only) |
+| — | `pqc_wrapped` | byte | PQC envelope outside the cipher (C ABI friendly) |
+
+Build any of them with:
+
+```bash
+gcgen --input NN_name.gc --out ./build --target shared
+```
+
+Add `--target tests` to build the harness, `--target python` for ctypes bindings, `--target console` for a CLI, `--target fileproc` for the directory processor, and `--target socket` for the framed transport. The `socket` target additionally requires a `u64` param named `nonce` at index 1; samples 9, 10, and `pqc_wrapped` already declare it.
+
+---
+
 ## `brief.cpp` — the smallest useful program
 
 Thirty lines, no `.gc` file, no build system, no helper headers. This is the whole API in one page.
