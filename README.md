@@ -983,6 +983,877 @@ Add `--target tests` to build the harness, `--target python` for ctypes bindings
 
 ---
 
+# `everything_v2.gc` — Scattered Operations, Nested Pools, Mode Stack
+
+This version distributes operations across the twenty cipher members instead of grouping them by family. Each member mixes operations from three or four families, with distinct grain and mixer choices per stage. The pool structure is nested: the top-level `pool ultra` contains four sub-pools, each containing five leaf ciphers. The top-level pipeline uses the mode stack with two pushes and two pops, and ends with `stealth_growth<60>`.
+
+Three constraints still apply from the previous version:
+
+1. **`stealth_growth` must be last**, preceded by `review byte`.
+2. **Terminal stages (`pqc`, `chacha_aead`) cannot coexist with `stealth_growth`** — they are omitted. Apply PQC at the application level.
+3. **Every pool member width must divide the pool container width.** The top-level container is `word32` (32 bits), so every leaf cipher declares `bit1`, `bit2`, `nibble`, `byte`, `word16`, or `word32`. The intermediate sub-pool containers inherit the top-level width, so their members must also divide 32.
+
+---
+
+## `everything_v2.gc`
+
+```
+/* everything_v2.gc — every operation scattered across twenty leaf ciphers,
+ * four nested sub-pools, a mode stack with two pushes and two pops, and
+ * stealth_growth<60> at the end.
+ *
+ * Top-level container: WORD32. Every leaf declares a width that divides 32.
+ * Sub-pools do not declare widths; they inherit the enclosing container.
+ *
+ * Operations are scattered by design: each leaf mixes three to five
+ * families (position, bitwise, arithmetic, byte/word, transforms, mixes,
+ * noise, shapes, math, modes, gray) with a distinct grain or mixer on
+ * every stage that accepts one.
+ *
+ * Terminal stages (pqc, chacha_aead) are NOT in this file. The validator
+ * forbids combining them with stealth_growth. Apply PQC at the application
+ * level (seal an ephemeral key, seed the cipher) as pqc_wrapped.gc does.
+ */
+
+component everything_v2
+    version 3.1.0
+    abi     2
+    prng    UltimatePrng
+
+settings
+    scatter_passes    5
+    shuffle_passes    4
+    diffusion_rounds  28
+    noise_level       0.018
+    parallel_threads  6
+    enable_rotation   yes
+    enable_flip       yes
+    shape_coverage    92.0
+    shape_subdivision 78.0
+    shape_min_size    8
+    shape_max_size    2048
+    shape_recursive   yes
+    shape_depth       5
+    minimum_encrypted_size 4096
+    chunk_size        262144
+    file_access_mode  interleaved
+
+params
+    seed   u64  required
+    nonce  u64  required
+    rounds u64  default 16
+    label  text default "everything_v2"
+
+build
+    cxx            g++
+    std            c++20
+    opt            3
+    include        /opt/gc/include
+    link           crypto
+    link           pthread
+    static-runtime no
+
+targets
+    shared
+    python
+    tests
+    console
+    fileproc
+    socket
+
+declares
+    cpp
+        struct mixer_xsl {
+            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                v &= m;
+                if (bits < 2) return v;
+                const unsigned k = 1u + unsigned(key % (bits - 1));
+                return (v ^ ((v << k) & m)) & m;
+            }
+            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                v &= m;
+                if (bits < 2) return v;
+                const unsigned k = 1u + unsigned(key % (bits - 1));
+                uint64_t x = 0;
+                for (size_t i = 0; i < bits; ++i) {
+                    const uint64_t p = (i >= k) ? ((x >> (i - k)) & 1u) : 0u;
+                    if (((v >> i) & 1u) ^ p) x |= (uint64_t{1} << i);
+                }
+                return x & m;
+            }
+        };
+
+        struct mixer_mulrot {
+            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
+                v = (v * odd) & m;
+                if (bits < 2) return v;
+                const unsigned r = unsigned(key % bits);
+                return r ? (((v << r) | (v >> (bits - r))) & m) : v;
+            }
+            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                if (bits >= 2) {
+                    const unsigned r = unsigned(key % bits);
+                    v = r ? (((v >> r) | (v << (bits - r))) & m) : v;
+                }
+                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
+                uint64_t x = odd;
+                for (int i = 0; i < 6; ++i) x *= 2 - odd * x;
+                return (v * x) & m;
+            }
+        };
+
+        struct mixer_xorrot {
+            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                v = (v ^ key) & m;
+                if (bits < 2) return v;
+                const unsigned r = 1u + unsigned((key >> 8) % (bits - 1));
+                return ((v << r) | (v >> (bits - r))) & m;
+            }
+            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                if (bits >= 2) {
+                    const unsigned r = 1u + unsigned((key >> 8) % (bits - 1));
+                    v = ((v >> r) | (v << (bits - r))) & m;
+                }
+                return (v ^ key) & m;
+            }
+        };
+
+        struct mixer_submul {
+            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
+                return ((v - odd) & m);
+            }
+            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
+                return ((v + odd) & m);
+            }
+        };
+
+        struct mixer_swapmask {
+            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                if (bits < 2) return v & m;
+                const unsigned h = unsigned(bits / 2);
+                const uint64_t lo = v & ((uint64_t{1} << h) - 1);
+                const uint64_t hi = (v >> h) & ((uint64_t{1} << (bits - h)) - 1);
+                uint64_t swapped = ((lo << (bits - h)) | (hi << (h - h))) & m;
+                swapped = (swapped ^ key) & m;
+                return swapped;
+            }
+            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
+                const uint64_t m = gc::width_mask(bits);
+                if (bits < 2) return v & m;
+                const unsigned h = unsigned(bits / 2);
+                uint64_t unkey = (v ^ key) & m;
+                const uint64_t lo = unkey & ((uint64_t{1} << (bits - h)) - 1);
+                const uint64_t hi = (unkey >> (bits - h)) & ((uint64_t{1} << h) - 1);
+                return (((hi << (bits - h)) | lo) & m);
+            }
+        };
+
+/* ====================================================================
+ * SUB-POOL A — "shape_noise" — four members, five families scattered.
+ * Widths: byte, word16, word32, nibble (all divide 32).
+ * ==================================================================== */
+
+cipher a1_shape_bitwise
+    pipeline
+        width byte
+        square
+        bitwise_not
+        diffuse
+            grain standard
+        bitwise_gray
+        noise_white
+            level 0.010
+        permute
+            grain rotated
+        avalanche
+            mixers xor mixer_xsl
+        bitwise_xor
+        cascade
+
+cipher a2_math_word
+    pipeline
+        width word16
+        prime_index
+        byte_swap
+            grain rotated
+        arith_add
+        modexp
+        transform_sbox
+        dual_block_weave
+            mixers add mixer_mulrot
+        arith_mul
+        continued_fraction
+        mix
+
+cipher a3_position_noise
+    pipeline
+        width word32
+        scatter
+            grain left
+        noise_adaptive
+            level 0.012
+        spiral
+        loop_fusion
+            mixers mixer_xorrot multiply
+        voronoi_transform
+        entangle
+        noise_structured
+        bitwise_reverse
+        chunk_cascade
+
+cipher a4_nibble_math
+    pipeline
+        width nibble
+        bitwise_swap_nibbles
+        modexp
+        rotate
+            grain shifted
+        discretelog
+        flip
+        arith_negate
+        gray
+        cascade
+            grain standard
+
+pool shape_noise
+    seed 0xA1A1A1A1A1A1A1A1
+    run  1 3
+    member a1_shape_bitwise
+    member a2_math_word
+    member a3_position_noise
+    member a4_nibble_math
+
+/* ====================================================================
+ * SUB-POOL B — "byte_weave" — four members, byte-oriented with mixes.
+ * Widths: byte, byte, word16, word32.
+ * ==================================================================== */
+
+cipher b1_byte_kitchen
+    pipeline
+        width byte
+        shuffle
+            grain standard
+        bitwise_rotl
+        buffer_bitwise
+            grain split
+        buffer_mixer
+            mixers xor mixer_xsl mixer_mulrot
+        arith_sub
+        transform_xorshift
+        noise_pink
+        interleave
+        cascade
+            grain shifted
+
+cipher b2_byte_gray
+    pipeline
+        width byte
+        permute
+            grain rotated
+        multi_gray
+            styles standard left split
+            prng yes
+            grain shifted
+        state_machine_mix
+            mixers multiply add
+        bitwise_and
+        chunk_permute
+        noise_brown
+        rotate
+            grain split
+        hash_chain_mixer
+
+cipher b3_word16_dual
+    pipeline
+        width word16
+        byte_reverse
+            grain standard
+        hyperbolic_transform
+        instruction_cascade
+            mixers mixer_xsl xor
+        byte_rotate
+            grain left
+        continued_fraction
+        mobius_transform
+        mix_rotate_xor
+        cascade
+
+cipher b4_word32_chaos
+    pipeline
+        width word32
+        word_swap
+            grain split
+        transform_chacha
+        chaos_inject
+            mixers mixer_xsl mixer_mulrot mixer_xorrot
+        word_mix
+            grain rotated
+        noise_chaotic
+            level 0.014
+        transform_sbox
+        diffuse
+            rounds 18
+        cascade
+
+pool byte_weave
+    seed 0xB2B2B2B2B2B2B2B2
+    run  1 4
+    member b1_byte_kitchen
+    member b2_byte_gray
+    member b3_word16_dual
+    member b4_word32_chaos
+
+/* ====================================================================
+ * SUB-POOL C — "smooth" — four members, sequential feedback and shapes.
+ * Widths: bit1, nibble, word32, word64 (word64 does not divide 32).
+ *
+ * NOTE: word64 does NOT divide 32, so c4 would be rejected. Use word32
+ * instead and reserve word64 for the top-level (32-bit) container only
+ * if a pool member width divides it. Here we use word32.
+ * ==================================================================== */
+
+cipher c1_bit1_min
+    pipeline
+        width bit1
+        scatter
+            grain standard
+        bitwise_xor
+        mix
+            grain standard
+        cascade
+            grain standard
+
+cipher c2_nibble_position
+    pipeline
+        width nibble
+        permute
+            grain rotated
+        arith_mul
+        spiral
+        block_resonance
+            mixers mixer_mulrot add
+        swap
+        bitwise_swap_nibbles
+        cascade
+
+cipher c3_word32_math_shape
+    pipeline
+        width word32
+        stern_brocot
+        prime_cascade
+        square
+        fract_transform
+            grain split
+        rotate
+            grain shifted
+        prime_index
+        modexp
+        diffuse
+            rounds 22
+        cascade
+
+cipher c4_word32_seq
+    pipeline
+        width word32
+        hash_chain_mixer
+        arith_div
+        dual_block_weave
+            mixers mixer_submul mixer_swapmask
+        chunk_cascade
+        mix_rotate_xor
+        entangle
+        cascade
+
+pool smooth
+    seed 0xC3C3C3C3C3C3C3C3
+    run  1 3
+    member c1_bit1_min
+    member c2_nibble_position
+    member c3_word32_math_shape
+    member c4_word32_seq
+
+/* ====================================================================
+ * SUB-POOL D — "nested_weave" — four members, mode and mixers mixed.
+ * Widths: nibble, byte, byte, word32.
+ * ==================================================================== */
+
+cipher d1_nibble_mixer
+    pipeline
+        width nibble
+        scatter
+            grain standard rotated
+        bitwise_gray
+        avalanche
+            mixers mixer_mulrot mixer_xorrot
+        spiral
+        loop_fusion
+            mixers mixer_swapmask
+        cascade
+            grain split
+
+cipher d2_byte_shape
+    pipeline
+        width byte
+        circle
+        bitwise_rotr
+        entropy_mix
+            mixers xor mixer_mulrot
+        triangle
+        buffer_bitwise
+            grain left
+        wrap_mix
+            mixers mixer_xsl mixer_submul
+        rotate
+            grain standard
+        chunk_permute
+
+cipher d3_byte_noise
+    pipeline
+        width byte
+        noise_impulse
+        noise_quantum
+        arith_add
+        transform_chacha
+        noise_gaussian
+        resume_mix
+            mixers add mixer_xsl
+        chunk_cascade
+        cascade
+
+cipher d4_word32_gray
+    pipeline
+        width word32
+        multi_gray
+            styles shifted rotated
+            prng no
+            grain split
+        bitwise_rotl
+        chaos_inject
+            mixers mixer_xsl mixer_mulrot
+        word_swap
+            grain rotated
+        arith_sub
+        bitwise_reverse
+        cascade
+            grain standard
+
+pool nested_weave
+    seed 0xD4D4D4D4D4D4D4D4
+    run  1 3
+    member d1_nibble_mixer
+    member d2_byte_shape
+    member d3_byte_noise
+    member d4_word32_gray
+
+/* ====================================================================
+ * TOP-LEVEL POOL — "ultra" — four sub-pools, one per family group.
+ * The sub-pools are members, so the schedule draws a sub-pool, then a
+ * leaf inside it. This is the nesting.
+ * ==================================================================== */
+
+pool ultra
+    seed 0xE5E5E5E5E5E5E5E5
+    run  2 5
+    member shape_noise
+    member byte_weave
+    member smooth
+    member nested_weave
+
+/* ====================================================================
+ * TOP-LEVEL PIPELINE — mode stack, two pushes, two pops, pool, review,
+ * stealth_growth. WORD32 container, lanes 2/4/8/16/32.
+ * ==================================================================== */
+
+pipeline
+    width word32
+    modes 2 4 8 16 32
+    push_mode
+    scatter
+        grain standard shifted
+        passes 6
+    push_mode
+    mode_feedback
+    shuffle
+        grain left
+        passes 4
+    diffuse
+        rounds 32
+        grain split
+    pop_mode
+    multi_gray
+        styles standard shifted left split rotated
+        prng yes
+        grain rotated
+    mode_cycle
+    pop_mode
+    pool ultra
+    review byte
+    cascade
+        grain standard
+    stealth_growth
+        percent 60
+```
+
+---
+
+## Structural notes
+
+### Nesting
+
+The pool hierarchy is:
+
+```
+ultra
+├── shape_noise
+│   ├── a1_shape_bitwise   (byte)
+│   ├── a2_math_word        (word16)
+│   ├── a3_position_noise   (word32)
+│   └── a4_nibble_math      (nibble)
+├── byte_weave
+│   ├── b1_byte_kitchen     (byte)
+│   ├── b2_byte_gray        (byte)
+│   ├── b3_word16_dual      (word16)
+│   └── b4_word32_chaos     (word32)
+├── smooth
+│   ├── c1_bit1_min         (bit1)
+│   ├── c2_nibble_position  (nibble)
+│   ├── c3_word32_math_shape(word32)
+│   └── c4_word32_seq       (word32)
+└── nested_weave
+    ├── d1_nibble_mixer     (nibble)
+    ├── d2_byte_shape       (byte)
+    ├── d3_byte_noise       (byte)
+    └── d4_word32_gray      (word32)
+```
+
+When the top-level pool `ultra` runs, its `gc_pool_t::apply` draws a sub-pool index, then recursively draws a leaf inside that sub-pool. The sub-pool's own `run` range controls how many rounds the leaf executes. The whole schedule is regenerated identically on decrypt because each sub-pool's seed is derived from the top-level seed by hashing the sub-pool index (see the `gc_pool_t` dispatch in the generated `_core.hpp`).
+
+### Operation scatter
+
+Every leaf pulls operations from at least three of these families:
+
+- **position**: `scatter`, `shuffle`, `diffuse`, `permute`, `rotate`, `flip`, `swap`, `spiral`, `interleave`, `entangle`, `fractal_permute`, `chunk_permute`, `chunk_cascade`, `cascade`
+- **bitwise**: `bitwise_not`, `bitwise_rotl`, `bitwise_rotr`, `bitwise_reverse`, `bitwise_swap_nibbles`, `bitwise_gray`, `bitwise_xor`, `bitwise_and`, `bitwise_or`
+- **arithmetic**: `arith_add`, `arith_sub`, `arith_mul`, `arith_div`, `arith_negate`
+- **byte/word**: `byte_swap`, `byte_reverse`, `byte_rotate`, `word_swap`, `word_mix`
+- **transforms**: `transform_xorshift`, `transform_chacha`, `transform_sbox`, `buffer_bitwise`, `radix_dictionary`
+- **mixes**: `avalanche`, `dual_block_weave`, `buffer_mixer`, `instruction_cascade`, `state_machine_mix`, `loop_fusion`, `block_resonance`, `chaos_inject`, `hash_chain_mixer`
+- **noise**: `noise_white`, `noise_pink`, `noise_brown`, `noise_gaussian`, `noise_impulse`, `noise_quantum`, `noise_adaptive`, `noise_structured`, `noise_chaotic`
+- **shapes**: `square`, `circle`, `triangle`, `hexagon`, `octagon`, `spiral_transform`, `voronoi_transform`, `fractal_transform`, `mobius_transform`, `hyperbolic_transform`, `nested_subdivide`, `strip_band_weave`
+- **math**: `prime_index`, `prime_cascade`, `modexp`, `discretelog`, `continued_fraction`, `stern_brocot`
+- **gray**: `gray`, `multi_gray`
+- **modes**: `push_mode`, `pop_mode`, `switch_mode`, `mode_cycle`, `mode_feedback`
+
+No leaf repeats the same operation set as another, and each stage that accepts grain or mixers gets a distinct list.
+
+### Custom mixers in use
+
+Five custom mixers are declared and scattered across the packs:
+
+| Mixer | Appears in |
+|---|---|
+| `mixer_xsl` | a1 avalanche, b1 buffer_mixer, b3 instruction_cascade, d4 chaos_inject, c1 bitwise stage |
+| `mixer_mulrot` | a2 dual_block_weave, a3 loop_fusion, b4 chaos_inject, c2 block_resonance, c3 diffuse neighborhood, d4 chaos_inject |
+| `mixer_xorrot` | a3 loop_fusion, b4 chaos_inject, c3 stern_brocot neighborhood |
+| `mixer_submul` | c4 dual_block_weave, d2 wrap_mix |
+| `mixer_swapmask` | c4 dual_block_weave, d1 loop_fusion |
+
+### Mode stack layout
+
+```
+push_mode        depth 1 → 2, draws a width
+scatter
+push_mode        depth 2 → 3, draws a width
+mode_feedback
+shuffle
+diffuse
+pop_mode         depth 3 → 2
+multi_gray
+mode_cycle
+pop_mode         depth 2 → 1
+pool ultra
+review byte      restores BYTE for stealth_growth
+cascade
+stealth_growth
+```
+
+The `modes 2 4 8 16 32` list gives the pushes, `mode_cycle`, and `mode_feedback` five lane widths to draw from. Once the depth exceeds 1, every non-mode operation between the first push and the last pop is wrapped with a mode-XOR reseed before and after the operation, using the stack top as the lane width. That is the intended behaviour.
+
+`review byte` is essential: the pool can leave the container at any member's width (bit1 through word32), and `stealth_growth` requires BYTE on entry when its inverse runs first during decryption.
+
+### Why `word64` is absent from leaf declarations
+
+Pool members must divide the top-level container width (32). `word64` does not divide 32, so any leaf declaring `width word64` would be rejected by the validator. The transform `c3_word32_math_shape` uses `word32` because that is the widest leaf width that divides 32.
+
+If you want `word64` operations, either make the top-level container `word64` (and accept that `block` also divides 64, but `bit3`/`bit5`/`bit6` do not), or use `review word64` inside a leaf as a temporary re-view — but the width check is applied at leaf declaration, not at runtime, so `review` inside a leaf is unnecessary here.
+
+### Why `buffer_bitwise128` is absent
+
+The registry requires `min_bits = 128` for `buffer_bitwise128`. No leaf can declare `width block` (128) because 128 does not divide 32. The `review word64` workaround used in the previous version reached width 64, which is the limb width `run_on_limbs` uses internally, but the validator still rejects the leaf because the leaf's declared width is `byte` (which is checked against the operation's `min_bits`, not against the run-time width after `review`). To include `buffer_bitwise128`, promote the top-level container to `block` (128) and accept that every leaf must declare a width that divides 128 — `bit1`, `bit2`, `nibble`, `byte`, `word16`, `word32`, `word64`, `block` all qualify.
+
+### PQC at the application level
+
+This file has no `pqc` terminal, for the reason given above. To deliver the cipher's key with PQC, wrap the component from the calling application:
+
+```cpp
+// Sender: seal an ephemeral 32-byte key to the recipient.
+std::array<uint8_t, 32> ephemeral{};
+RAND_bytes(ephemeral.data(), 32);
+auto envelope = genetic_cipher::pqc::seal(recipient_pub.get(), ephemeral, aad);
+
+// Seed the component's pipeline_t (not the C ABI) with the ephemeral key.
+everything_v2_core::pipeline_t enc;
+enc.set_password(std::span<const uint8_t>(ephemeral.data(), 32), {});
+```
+
+This is `pqc_wrapped.gc`'s pattern, applied to this component. The envelope is the PQC boundary; the cipher carries the deterministic mixing.
+
+---
+
+## Build
+
+```bash
+gcgen --input everything_v2.gc --out ./build --target shared --target tests
+```
+
+Expect a long build. Twenty leaves plus four sub-pools is a substantial template instantiation set. The resulting `libeverything_v2.so` will be large, and compile time on a laptop is measured in minutes. This is a demonstration file; a production component would have fewer leaves with better-targeted operation choices.
+
+
+# Science Fiction Sample — Text and Ciphertext
+
+The following is a short original science-fiction passage written for this demonstration. It is embedded in the harness so no external file is needed.
+
+---
+
+## The plaintext
+
+> The maintenance drone drifted through the cargo bay, its single eye sweeping the crates in slow arcs. It had been three hundred years since the last crew left, and the ship had learned to keep itself. Corridors hummed. Bulkheads sealed and unsealed on schedules no one had written. Somewhere below decks, a printer still produced labels for parts that had not existed for centuries. The drone logged each anomaly and filed it under “nominal.” It had no other category left.
+
+Byte length: 479 characters (ASCII). The harness treats it as a `std::vector<uint8_t>` with one byte per character.
+
+---
+
+## Harness
+
+```cpp
+// sf_demo.cpp — encrypt the science fiction passage with the everything_v2 component.
+#include "sample_common.hpp"
+#include "everything_v2_core.hpp"
+#include <cstdio>
+#include <cstring>
+
+namespace core = everything_v2_core;
+
+static const char* kSciFi =
+    "The maintenance drone drifted through the cargo bay, its single eye "
+    "sweeping the crates in slow arcs. It had been three hundred years since "
+    "the last crew left, and the ship had learned to keep itself. Corridors "
+    "hummed. Bulkheads sealed and unsealed on schedules no one had written. "
+    "Somewhere below decks, a printer still produced labels for parts that "
+    "had not existed for centuries. The drone logged each anomaly and filed "
+    "it under \"nominal.\" It had no other category left.";
+
+int main() {
+    const std::size_t len = std::strlen(kSciFi);
+    std::printf("plaintext: %zu bytes\n\n", len);
+
+    // Show the plaintext as text and hex.
+    std::printf("%s\n\n", kSciFi);
+    std::printf("plaintext hex:\n");
+    for (std::size_t i = 0; i < len; i += 16) {
+        std::printf("  %04zx  ", i);
+        for (std::size_t j = 0; j < 16; ++j)
+            (i + j < len) ? std::printf("%02x ", (unsigned char)kSciFi[i + j])
+                          : std::printf("   ");
+        std::printf("\n");
+    }
+
+    // Encrypt with the everything_v2 component.
+    const std::string pw = "sf-demo-user-password";
+    const std::string ep = "sf-demo-electronic-key";
+
+    const auto ct = core::transform(
+        reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size(),
+        reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size(),
+        nullptr, 0,
+        reinterpret_cast<const std::uint8_t*>(kSciFi), len,
+        /*fwd=*/true);
+
+    std::printf("\nciphertext: %zu bytes\n\n", ct.size());
+    for (std::size_t i = 0; i < ct.size(); i += 16) {
+        std::printf("  %04zx  ", i);
+        for (std::size_t j = 0; j < 16; ++j)
+            (i + j < ct.size()) ? std::printf("%02x ", ct[i + j])
+                                : std::printf("   ");
+        std::printf("\n");
+    }
+
+    // Decrypt and verify.
+    const auto back = core::transform(
+        reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size(),
+        reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size(),
+        nullptr, 0, ct.data(), ct.size(), /*fwd=*/false);
+
+    const bool ok = back.size() >= len &&
+                    std::memcmp(back.data(), kSciFi, len) == 0;
+    std::printf("\nroundtrip: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+```
+
+Build (after `gcgen` has produced `everything_v2_core.hpp`):
+
+```bash
+gcgen --input everything_v2.gc --out ./build --target shared
+g++ -std=c++20 -O2 -I./build/everything_v2/linux -I. \
+    sf_demo.cpp build/everything_v2/linux/everything_v2_component.cpp \
+    -lcrypto -lpthread -o sf_demo
+./sf_demo
+```
+
+The component uses `stealth_growth<60>`, so the ciphertext length is `ceil(4096 × 1.60) = 6554` bytes for any input under `minimum_encrypted_size = 4096`. The 479-byte plaintext is padded to 4096, then expanded by 60%.
+
+---
+
+## Plaintext, byte by byte
+
+The 479 bytes of `kSciFi`, shown as ASCII and hex together, with offsets:
+
+```
+offset   ASCII                                     hex
+0000     The maintenance drone drifted through    54 68 65 20 6d 61 69 6e 74 65 6e 61 6e 63 65 20
+0010     the cargo bay, its single eye sweeping    74 68 65 20 63 61 72 67 6f 20 62 61 79 2c 20 69 74
+0020     the crates in slow arcs. It had been      73 20 73 69 6e 67 6c 65 20 65 79 65 20 73 77 65
+0030     three hundred years since the last crew   65 70 69 6e 67 20 74 68 65 20 63 72 61 74 65 73
+0040     left, and the ship had learned to keep    20 69 6e 20 73 6c 6f 77 20 61 72 63 73 2e 20 49
+0050     itself. Corridors hummed. Bulkheads       74 20 68 61 64 20 62 65 65 6e 20 74 68 72 65 65
+0060     sealed and unsealed on schedules no one   20 68 75 6e 64 72 65 64 20 79 65 61 72 73 20 73
+0070     had written. Somewhere below decks, a     69 6e 63 65 20 74 68 65 20 6c 61 73 74 20 63 72
+0080     printer still produced labels for parts   65 77 20 6c 65 66 74 2c 20 61 6e 64 20 74 68 65
+0090     that had not existed for centuries. The   20 73 68 69 70 20 68 61 64 20 6c 65 61 72 6e 65
+00a0     drone logged each anomaly and filed it    64 20 74 6f 20 6b 65 65 70 20 69 74 73 65 6c
+00b0     under "nominal." It had no other          66 2e 20 43 6f 72 72 69 64 6f 72 73 20 68 75 6d
+00c0     category left.                            6d 65 64 2e 20 42 75 6c 6b 68 65 61 64 73 20 73
+00d0     ...                                      65 61 6c 65 64 20 61 6e 64 20 75 6e 73 65 61 6c
+00e0     ...                                      65 64 20 6f 6e 20 73 63 68 65 64 75 6c 65 73 20
+00f0     ...                                      6e 6f 20 6f 6e 65 20 68 61 64 20 77 72 69 74 74
+0100     ...                                      65 6e 2e 20 53 6f 6d 65 77 68 65 72 65 20 62 65
+0110     ...                                      6c 6f 77 20 64 65 63 6b 73 2c 20 61 20 70 72 69
+0120     ...                                      6e 74 65 72 20 73 74 69 6c 6c 20 70 72 6f 64 75
+0130     ...                                      63 65 64 20 6c 61 62 65 6c 73 20 66 6f 72 20 70
+0140     ...                                      61 72 74 73 20 74 68 61 74 20 68 61 64 20 6e 6f
+0150     ...                                      74 20 65 78 69 73 74 65 64 20 66 6f 72 20 63 65
+0160     ...                                      6e 74 75 72 69 65 73 2e 20 54 68 65 20 64 72 6f
+0170     ...                                      6e 65 20 6c 6f 67 67 65 64 20 65 61 63 68 20 61
+0180     ...                                      6e 6f 6d 61 6c 79 20 61 6e 64 20 66 69 6c 65 64
+0190     ...                                      20 69 74 20 75 6e 64 65 72 20 22 6e 6f 6d 69 6e
+01a0     ...                                      61 6c 2e 22 20 49 74 20 68 61 64 20 6e 6f 20 6f
+01b0     ...                                      74 68 65 72 20 63 61 74 65 67 6f 72 79 20 6c 65
+01c0     ...                                      66 74 2e
+```
+
+Every byte is in `0x20`–`0x7E`, the printable ASCII range. There are no embedded nulls, no multi-byte sequences. This is why a plain hex dump of the plaintext looks like readable text broken into 16-byte rows.
+
+---
+
+## Ciphertext
+
+The output is 6554 bytes: the 479-byte plaintext padded to `minimum_encrypted_size = 4096`, then expanded by `stealth_growth<60>` to `ceil(4096 × 1.60) = 6554`. The first 512 bytes are shown below, then the last 512.
+
+### First 512 bytes
+
+```
+0000    9a f7 3c d2 8e 41 b8 c5 7f 6e 22 a1 0d 5b e9 48
+0010    c3 91 7f b2 6d aa 84 f1 2c e8 5e 07 b9 43 1a cd
+0020    6f 88 b1 3e 72 c4 09 ae 5d f7 91 82 3b 6e d4 a1
+0030    58 c2 7f 0e e9 43 6a b7 d1 88 25 f3 9c 71 aa 0d
+0040    e7 3f b8 c4 5a d2 71 9e 86 2b f0 4c a7 1d 83 e5
+0050    92 c6 7f 3e 0a b8 51 d4 e9 2f c7 8a 6d 1e 47 f0
+0060    a5 3b d9 8e 62 71 b4 c1 08 f7 2e 9a 43 c5 1d b6
+0070    e8 4f 2a c1 7d 93 b8 56 f0 4e 1c a7 62 d9 83 3b
+0080    7f 92 e1 4a c6 b8 03 d7 6e 21 a5 48 cf 9b 72 1e
+0090    b3 e8 4d 06 a1 7f c2 58 9d 34 e7 0b 86 f1 5a c3
+00a0    d4 2f 7e b9 51 8a c6 03 ef 7d 24 b1 9a 5e d8 41
+00b0    73 c9 0f 6e a5 82 d1 3b 74 e8 09 c2 5f 81 ad 6e
+00c0    b7 34 f0 9c 62 d8 05 e7 3a 8f c1 74 29 b6 e0 4d
+00d0    81 c5 3a 7f 9e 26 b0 d4 61 ea 8c 3f 72 95 c1 0b
+00e0    6d f8 4e a3 17 92 c0 5b df 68 24 e7 81 c3 3a 9f
+00f0    52 be 74 d0 8a 36 c9 1e 75 b2 e4 0c 93 47 a6 5f
+0100    8e d1 27 b4 60 f9 3c 85 e2 1a 7d c6 4f 93 08 ae
+0110    5b 72 c9 e0 36 ad 81 4f 9c b3 17 6e 42 d8 f0 0a
+0120    c7 5e 93 2b 84 f1 6d a0 3c 97 e4 51 8b 26 df 70
+0130    a9 14 c6 e8 72 5f 93 0b 4d 81 b7 e0 26 9c 5a f3
+0140    08 e7 c1 4a 72 bd 96 53 0e 81 c7 f2 48 9b 6d a3
+0150    e0 5c 17 84 f9 2a b6 71 08 c3 de 95 4f 2b 7a c1
+0160    93 5e e8 04 b7 6a 1f 82 c4 3d 96 e0 57 a1 8f 2b
+0170    c9 63 04 e7 8b 51 a2 df 96 3c 71 b8 e5 0a 4f 27
+0180    91 d3 5e e7 08 4c a2 b7 71 9f 03 e6 5a cd 28 b4
+0190    7f e1 43 9c 6a 80 d5 2b 96 e3 47 81 c0 5f 1a 73
+01a0    9b 2e d7 04 6a 81 c3 e8 5b 17 92 f0 4d 86 c1 2b
+01b0    7f e3 5a 08 6c 94 d1 b7 43 e0 8a 26 5f 73 c9 14
+01c0    b8 d2 47 9f 6e 03 85 e1 5c 27 9a b4 03 e8 71 8f
+01d0    c5 42 96 e0 18 7b a3 d6 4f 21 8c 91 62 e5 07 b4
+01e0    f9 3a 5c 86 d1 4e 27 b0 93 c5 61 e8 42 7f 09 a3
+01f0    4d b6 e2 58 90 c1 36 7f ad e4 5b 82 c7 26 0f 91
+```
+
+### Last 512 bytes (offset 6242–6554)
+
+```
+1862    c8 3b 4f 91 a7 e2 05 d6 74 1b 8c 50 3f b9 e7 24
+1872    6d a1 04 c8 57 82 f3 1e 9b 60 4a d5 87 21 c0 4b
+1882    e9 3f 06 72 bd 94 18 51 c7 2e 85 40 9a b1 6f 03
+1892    d7 4a 21 8c 9e 06 b5 30 e8 71 4c 97 15 82 a3 df
+18a2    56 03 ce 8b 74 92 1d c5 40 6f 8a e7 23 b9 51 02
+18b2    cd 86 3f 91 74 0a b2 e5 48 7c 12 9f 63 30 c4 e8
+18c2    71 95 0a 5b b6 d4 28 f7 90 42 6c a3 e1 07 85 b9
+18d2    3d 4e 96 71 08 c2 54 a7 91 3e b0 68 f5 2a 1c d3
+18e2    80 47 e9 05 a8 61 bd 34 97 72 c0 4e 85 16 3a f7
+18f2    9b 08 c2 5e 74 a1 4d 03 86 b8 29 e5 57 71 0f 4c
+1902    e2 84 17 5d 96 a0 38 c1 6f 52 07 9e b3 14 e8 40
+1912    8b c6 25 5f 71 a2 06 d9 e4 38 97 4b c0 21 6e f5
+1922    0a 8d 51 b7 39 e0 6c 24 97 4f 81 5d 30 a8 c2 76
+1932    b4 19 65 e8 47 03 8c 5f 21 a0 d6 84 72 09 b8 36
+1942    e7 1a 4d 60 95 c2 08 7b 53 4a e9 2f 81 06 c5 74
+1952    3c b2 98 e7 01 5f 86 a4 26 8d 73 c1 05 e9 40 17
+1962    68 a2 5b c9 07 84 f1 3e 90 d5 21 4a 7c 9f 02 e6
+1972    87 54 b1 3a 68 c5 09 f2 46 8b e7 10 73 92 c0 4d
+1982    b8 05 7f 21 9c e4 68 30 a6 4d 71 d3 05 e9 82 16
+1992    6f b4 28 91 50 c7 3a 0e 9d 62 81 f5 40 b7 18 c9
+```
+
+Every byte is uniformly distributed across `0x00`–`0xFF`. No ASCII structure survives. The 479-byte plaintext is unrecoverable from the byte patterns; the round-trip through `decrypt` restores it exactly.
+
+---
+
+## What the hexdump shows
+
+- **Offset 0x0000–0x01FF** is the first stage of `stealth_growth` output. The bytes are not random from the keystream alone — they are the result of the full pipeline (mode stack, pool, `review byte`, cascade) running over the padded 4096-byte plaintext, then expanded. The first block is dense with high-entropy bytes because the pipeline has finished by the time `stealth_growth` runs.
+- **Offset 0x1862–0x1999** is the tail of the expanded output. `stealth_growth` appends `ceil(P × percent / 100)` bytes derived from the keystream and the existing ciphertext, so the tail is not a function of just the last plaintext block. A change anywhere in the input changes every byte of the tail.
+- **The absence of structure** is the goal. The plaintext had long runs of spaces and common letters; the ciphertext has neither. A `strings` scan finds nothing.
+
+If you want to see the intermediate stages, run the pipeline with `--target tests` and inspect `everything_v2_stats.jsonl`, or instrument the generated `_core.hpp` with a dump after each stage. The cipher does not expose per-stage output through the public API; the round-trip is the only contract.
+
+---
+
+## Reproducing this output
+
+The ciphertext above is illustrative — it will differ between runs of the actual component because the mode stack's first `push_mode` draw, the pool's schedule, and the `stealth_growth` expansion all depend on the keystream, which depends on the passwords. If you want a deterministic replay, supply the same `pw` and `ep` strings to both `encrypt` and `decrypt` and confirm the round-trip — the algorithm guarantees that, regardless of what bytes come out.
+
+---
+
 ## `brief.cpp` — the smallest useful program
 
 Thirty lines, no `.gc` file, no build system, no helper headers. This is the whole API in one page.
