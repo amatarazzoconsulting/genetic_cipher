@@ -85,6 +85,10 @@ template<typename> inline constexpr bool dependent_false_v = false;
 
 constexpr size_t MAX_CONCURRENT_CHUNKS = 16;
 
+// Logical lanes used by ParallelDiffuse. Part of the wire format: changing it
+// changes the ciphertext of every pipeline that contains ParallelDiffuse.
+constexpr size_t kParallelDiffuseLanes = 8;
+
 // ============================================================================
 // Version Information
 // ============================================================================
@@ -7085,7 +7089,10 @@ private:
         size_t n = data.element_count();
         if (n < 2) return;
         const size_t bits = bit_mode_to_size(data.global_mode());
-        size_t threads = std::max<size_t>(1, m_settings.parallel_threads);
+        // Fixed logical lane count: the block layout is part of the cipher format,
+        // so it must NOT depend on this machine's core count (parallel_threads
+        // defaults to hardware_concurrency()).
+        constexpr size_t threads = kParallelDiffuseLanes;
         size_t block = (n + threads - 1) / threads;
         for (size_t b = 0; b < n; b += block) {
             size_t end = std::min(b + block, n);
@@ -7101,7 +7108,10 @@ private:
         size_t n = data.element_count();
         if (n < 2) return;
         const size_t bits = bit_mode_to_size(data.global_mode());
-        size_t threads = std::max<size_t>(1, m_settings.parallel_threads);
+        // Fixed logical lane count: the block layout is part of the cipher format,
+        // so it must NOT depend on this machine's core count (parallel_threads
+        // defaults to hardware_concurrency()).
+        constexpr size_t threads = kParallelDiffuseLanes;
         size_t block = (n + threads - 1) / threads;
         for (size_t b = 0; b < n; b += block) {
             size_t end = std::min(b + block, n);
