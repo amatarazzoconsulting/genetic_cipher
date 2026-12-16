@@ -1,6 +1,6 @@
-# gcgen User Manual (Updated)
+# gcgen User Manual
 
-A complete reference for building cryptographic components from plain-text pipeline descriptions, updated against the current `gcgen.cpp` source and the current `genetic_cipher.hpp` / `genetic_prng.hpp` headers.
+A complete reference for building cryptographic components from plain-text pipeline descriptions, verified against `gcgen.cpp`, `gcgen_templates.hpp`, and the current `genetic_cipher.hpp` / `genetic_prng.hpp` / `genetic_seed.hpp` headers. This edition preserves all material from the previous manual — including every worked example, the operation catalogue, and the design rationale — and corrects or extends it where the current source differs.
 
 ---
 
@@ -20,12 +20,15 @@ A complete reference for building cryptographic components from plain-text pipel
 12. [Pools, ciphers, and composition](#12-pools-ciphers-and-composition)
 13. [Settings reference](#13-settings-reference)
 14. [Runtime parameters](#14-runtime-parameters)
-15. [C ABI reference](#15-c-abi-reference)
+15. [C ABI reference (v2)](#15-c-abi-reference-v2)
 16. [Validation rules](#16-validation-rules)
 17. [PRNG selection](#17-prng-selection)
-18. [Complete worked examples](#18-complete-worked-examples)
-19. [Troubleshooting](#19-troubleshooting)
-20. [Changes from the previous manual](#20-changes-from-the-previous-manual)
+18. [Keying, framing, and the wide-seed path](#18-keying-framing-and-the-wide-seed-path)
+19. [Library sealing and the loader](#19-library-sealing-and-the-loader)
+20. [Generated artifacts and build driver](#20-generated-artifacts-and-build-driver)
+21. [Complete worked examples](#21-complete-worked-examples)
+22. [Troubleshooting](#22-troubleshooting)
+23. [Changes from the previous manual](#23-changes-from-the-previous-manual)
 
 ---
 
@@ -33,10 +36,11 @@ A complete reference for building cryptographic components from plain-text pipel
 
 `gcgen` is a compiler that turns a plain-text pipeline description into a compiled cryptographic component. You write a `.gc` file naming operations in order; gcgen emits C++ against `genetic_cipher.hpp`, invokes your compiler, and produces:
 
-- a shared library (`.so` / `.dll` / `.dylib`) with a stable C ABI,
-- a loader header with SHA-256 verification,
-- Python `ctypes` bindings,
-- a throughput test harness,
+- a shared library (`.so` / `.dll` / `.dylib`) with a stable C ABI (v2),
+- optionally, a **sealed** library (`.so.gcs`) plus a loader that unseals it in memory,
+- a loader header with pinned hashes and in-memory loading,
+- Python `ctypes` bindings that mirror the C ABI and the seal format,
+- a throughput/negative-test harness,
 - optional console, file/directory, and socket front-ends.
 
 ### Why use gcgen instead of writing C++ directly
@@ -74,21 +78,28 @@ template<typename T> struct is_chacha_terminal : std::false_type {};
 template<typename G> struct is_chacha_terminal<TransformChaCha20Poly1305<G>> : std::true_type {};
 ```
 
-Then use `is_pqc_terminal<Operations>::value` and `is_chacha_terminal<Operations>::value` in all four computations. gcgen scans the include path for `is_pqc_terminal` and exits with code `3` if it is absent (this check is enforced before any C++ is emitted).
+Then use `is_pqc_terminal<Operations>::value` and `is_chacha_terminal<Operations>::value` in all four computations. Traits rather than `TransformPQC<>` are used so a custom grain policy is still detected — matching what `GC_IS_OPERATION` already does in the dispatcher.
 
-Traits rather than `TransformPQC<>` are used so a custom grain policy is still detected — matching what `GC_IS_OPERATION` already does in the dispatcher.
+gcgen enforces this: it scans the include path for `is_pqc_terminal` and `seed_wide` and exits with code `3` if either is absent, before any C++ is emitted. It also checks that `genetic_prng.hpp`, `genetic_cipher_prng_adapter.hpp`, `genetic_cipher_prng_interface.hpp`, and `genetic_seed.hpp` are present, and that `genetic_cipher_prng_interface.hpp` contains `seed_wide`.
 
 ---
 
 ## 3. Installation and invocation
 
+### Build gcgen
+
+```
+g++ -std=c++20 -O2 -I<dir with genetic_seed.hpp, gc_libseal.hpp> gcgen.cpp -o gcgen
+```
+
 ### Command line
 
 ```
 gcgen --input FILE | --pipeline TEXT
-      [--out DIR] [--log FILE] [--verbose]
+      [--out DIR] [--include DIR]... [--log FILE] [--verbose]
       [--platform NAME] [--target NAME]...
       [--prng NAME]
+      [--encrypt-library] [--lib-key-env VAR] [--keep-plain]
       [--emit-only] [--run-tests]
 ```
 
@@ -97,13 +108,19 @@ gcgen --input FILE | --pipeline TEXT
 | `--input FILE` | `.gc` definition file |
 | `--pipeline TEXT` | Inline definition instead of a file |
 | `--out DIR` | Output root, default `./build` |
-| `--log FILE` | Append log; compiler output always lands here |
-| `--verbose` | Echo compiler output to console too |
-| `--platform NAME` | Output subdirectory label; defaults to host |
-| `--target NAME` | Override the `targets` section; repeatable |
+| `--include DIR` | Add an include path (headers + `gc_libseal.hpp`); repeatable |
+| `--log FILE` | Append log; compiler output lands here |
+| `--verbose` | Echo compiler output (and tool messages) to console |
+| `--platform NAME` | Output subdirectory label; defaults to `linux` or `macos` |
+| `--target NAME` | Override the `.gc` `targets` section; repeatable |
 | `--prng NAME` | Override the `.gc` `prng` setting; see §17 |
+| `--encrypt-library` | Seal the built library; key from `$GC_LIBRARY_KEY` |
+| `--lib-key-env VAR` | Environment variable holding the library key (default `GC_LIBRARY_KEY`) |
+| `--keep-plain` | Keep the unsealed library next to the sealed one |
 | `--emit-only` | Write sources, stop before compiling |
 | `--run-tests` | Build and run the harness |
+
+A `build / encrypt-library yes` line in the `.gc` file is equivalent to `--encrypt-library`.
 
 ### Exit codes
 
@@ -112,29 +129,31 @@ gcgen --input FILE | --pipeline TEXT
 | `0` | Success |
 | `1` | Parse or validation error |
 | `2` | Bad command-line argument |
-| `3` | Header check failed (missing `is_pqc_terminal`) |
+| `3` | Header/seal check failed (missing `is_pqc_terminal`, `seed_wide`, `gc_libseal.hpp`, or seal key) |
 | `4` | Component build failed |
 | `5` | Auxiliary target build failed |
+| `6` | Harness reported failures |
 
 ### Output layout
 
 ```
 build/<component>/<platform>/
-    <c>_core.hpp          aliases, settings, params, pool, stage runners
-    <c>_component.cpp     C ABI
-    <c>_loader.hpp        dlopen/LoadLibrary + SHA-256 check
-    <c>.py                ctypes bindings
-    <c>_tests.cpp         throughput harness
+    <c>_core.hpp          aliases, settings, params, pool, stage runners, framing, transform()
+    <c>_component.cpp     C ABI v2
+    <c>_loader.hpp        in-memory load + pinned hash check + seal open
+    <c>.py                ctypes bindings (mirrors the C ABI and the seal format)
+    <c>_tests.cpp         throughput + negative harness
     <c>_console.cpp       console interface
     <c>_files.cpp         file/directory processor
-    <c>_socket.cpp        communications library
-    lib<c>.so | <c>.dll | lib<c>.dylib
-    <c>_stats.jsonl
+    <c>_socket.hpp        socket library header
+    <c>_socket_demo.cpp   socket demo
+    lib<c>.so | <c>.dll | lib<c>.dylib    (or .so.gcs when sealed)
+    <c>_stats.jsonl       harness stats
 ```
 
 ### Generated core structure
 
-The emitted `<c>_core.hpp` follows this shape (names are from `gcgen.cpp`):
+The emitted `<c>_core.hpp` follows this shape (names from `gcgen.cpp` and `gcgen_templates.hpp`):
 
 - `namespace gc = genetic_cipher;` and `using selected_prng_t = <type>;`
 - the verbatim `declares / cpp` block
@@ -142,13 +161,14 @@ The emitted `<c>_core.hpp` follows this shape (names are from `gcgen.cpp`):
   - `base_settings()` and one `<member>_settings()` per cipher
   - one `using <member>_t = gc::GeneticCipherT<...>;` per cipher
   - `using pipeline_t = gc::GeneticCipherT<...>;` for the top-level pipeline
-  - `member_settings<I>()` template specializations
-  - `kWidthBits`, `kParamCount`, `kParamName[]`, `kParamRequired[]`
-  - `params_schema()` (JSON), `default_param(i)`, `canonical_params(...)`, `extend_ep(...)`
-  - `transform(...)` (the main entry point used by the C ABI)
-  - if pools exist: `gc_pool_key`, `gc_pool_t<...>`, and `using pool_<name>_t = ...;`
+  - `member<I>` template specializations (type, mode, settings)
+  - `kWidthBits`, `kUnitBytes`, `kContainerChunk`, `kHandshakeRounds`, `kHasAead`, `kAadIndex`, `kParamCount`
+  - `kParamName[]`, `kParamKind[]`, `kParamRequired[]`
+  - `params_schema()` (JSON), `default_param(i)`
+  - the core helpers from `kTplCoreHelpers`: `creds`, `set_param`, `canonical_params`, `api_seed`, `apply_keys`, `frame`/`unframe`, `transform`, `gc_pool_t`, `pool_run`
+  - if pools exist: `using pool_<name>_t = gc_pool_t<...>;`
 
-The emitted `<c>_component.cpp` is the C ABI, in `namespace core = <component>_core;`, exporting the symbols in §15.
+The emitted `<c>_component.cpp` is the C ABI in `namespace core = <component>_core;`, exporting the symbols in §15.
 
 ---
 
@@ -156,10 +176,11 @@ The emitted `<c>_component.cpp` is the C ABI, in `namespace core = <component>_c
 
 ### Lexical rules
 
-- A required `/* … */` header comment must come first. It is copied verbatim into every generated file.
+- A required `/* … */` header comment must come first (line 1). It is copied verbatim into every generated file.
 - Sections are indented with **spaces only**. A tab anywhere is rejected with a line number.
 - `#` starts a line comment.
-- `component` rejects `width` and `modes` with a relocation message — they belong in the pipeline, not the component header.
+- `component` rejects `width` and `modes` with a relocation message — they belong in the pipeline.
+- `abi` under `component` is warned and ignored (the ABI is fixed at 2 by the generator).
 
 ### Skeleton
 
@@ -168,9 +189,11 @@ The emitted `<c>_component.cpp` is the C ABI, in `namespace core = <component>_c
 
 component <name>
     version  <semver>
-    abi      <integer>
     prng     <CryptographicPRNG | GeneticPrng | LegacyGeneticPrng |
               EnhancedPrng | ChaChaPrng | UltimatePrng>
+    seed_bytes        <integer>    # optional, power of two or 0
+    kdf_rounds        <integer>    # optional, >= 1
+    # or: key_derivation_rounds <integer>
 
 settings
     <key> <value>
@@ -184,9 +207,10 @@ build
     opt      <0|1|2|3|s>
     include  <dir>          # repeatable
     libpath  <dir>          # repeatable
-    link     <lib>          # repeatable
+    link     <lib>          # repeatable (crypto auto-added)
     define   <MACRO>        # repeatable
     static-runtime <yes|no>
+    encrypt-library <yes|no>
 
 targets
     shared | python | tests | console | fileproc | socket
@@ -204,7 +228,6 @@ cipher <name>
         <op>
 
 pool <name>
-    seed   <hex|decimal>
     run    <min> <max>
     member <cipher-name>    # repeatable
 
@@ -214,12 +237,7 @@ pipeline
     <op>
         grain  <style> ...
         mixers <mixer> ...
-        styles <style> ...
-        prng   yes|no
         <param> <value>
-    pool <name>             # stage reference
-    cipher <name>           # stage reference
-    review <width>          # explicit width change
 ```
 
 ### Width keywords
@@ -238,13 +256,12 @@ pipeline
 | `word64` | 64 | |
 | `block` | 128 | Routed through `run_on_limbs` |
 
-You may also write any integer `1`–`128` directly (e.g. `width 13`). The emitter renders named widths as `gc::BitMode::NAME` and everything else as `gc::make_bit_mode(N)`.
+You may also write any integer `1`–`64` or `128` directly (e.g. `width 13`). Widths `65`–`127` are rejected. The emitter renders named widths as `gc::BitMode::NAME` and everything else as `gc::make_bit_mode(N)`.
 
 ### Newer syntax accepted by the current parser
 
-The parser in `gcgen.cpp` accepts several forms that the earlier manual did not document:
-
 - **`component` accepts `prng <name>`** — selects the keystream engine (see §17).
+- **`component` accepts `seed_bytes` and `kdf_rounds`** (or `key_derivation_rounds`) — see §18.
 - **Per-op parameters** — any `key value` pair under an op is stored in the op's `params` map; the emitter reads `rounds`, `passes`, `level`, and `percent`:
   ```
   diffuse
@@ -256,8 +273,8 @@ The parser in `gcgen.cpp` accepts several forms that the earlier manual did not 
   stealth_growth
       percent 35
   ```
-- **`multi_gray` accepts `styles`, `prng`, and `grain`** as sibling lines under the op.
-- **`pool` accepts `seed`, `run`, and `member`** at any order.
+- **`stealth_growth` accepts `percent`** as a sibling line.
+- **`pool` accepts `run` and `member`** in any order. A `seed` line is warned and ignored — the seed is now a runtime argument of `gc_pool_encrypt` / `gc_pool_decrypt`.
 - **`params` accepts `u64`, `u32`, `bool`, `text`, `bytes`** with `required` or `default <value>`.
 
 ### Reserved words
@@ -272,7 +289,7 @@ The `declares / cpp` block holds verbatim C++ that is injected **before** `names
 
 ## 5. Complete operation catalogue
 
-Operations are grouped by family, with the declaration form, width constraints, mechanism, and inverse behaviour. The table reflects the **registry in `gcgen.cpp`** exactly; anything not listed is rejected at parse time.
+Operations are grouped by family, with the declaration form, width constraints, mechanism, and inverse behaviour. The table reflects the **registry in `gcgen.cpp`** exactly; anything not listed is rejected at parse time. Registry floors (`min_bits`, `even_bits`, `grain`, `mixers`) are enforced by the validator.
 
 ### 5.1 Core positional and mixing operations
 
@@ -282,7 +299,7 @@ Operations are grouped by family, with the declaration form, width constraints, 
 | `shuffle` | `Shuffle<G>` | template | 1–64 | `shuffle_passes` full permutations via internal Fisher-Yates | Inverse Fisher-Yates |
 | `diffuse` | `Diffuse<G>` | template | 1–64 | `diffusion_rounds` forward/backward neighbour feedback with modular add and 1-bit rotate; grain embedded per element | Backward then forward neighbour feedback |
 | `mix` | `Mix<G>` | template | 1–64 | XOR with `generate_u64()` per element; grain embedded | XOR with the same keystream |
-| `mix_rotate_xor` | `MixRotateXor<G>` | template | 2–64 | Per element: draw rotation, draw width-limited XOR mask; rotate then XOR | Inverse rotate then XOR |
+| `mix_rotate_xor` | `MixRotateXor<G>` | template | **2–64** (`min_bits = 2`) | Per element: draw rotation, draw width-limited XOR mask; rotate then XOR | Inverse rotate then XOR |
 | `hash_chain_mixer` | `HashChainMixer<G>` | template | 1–64 | Sequential feedback; each output depends on the previous output. Draws `scatter_seed`, `key`, `chain`; builds a keyed S-box of size `2^bits` (bits < 8) or 256; per element: XOR chain feedback → multiply by odd constant → rotate → S-box low byte | Rebuilds the same tables and walks the chain from the ciphertext |
 | `permute` | `Permute<G>` | template | 1–64 | Block-local permutations, block = `max(2, n/16)` | Inverse block permutations |
 | `rotate` | `Rotate<G>` | template | 1–64 | Whole-vector rotation by a drawn shift; respects `enable_rotation` | Rotation by `n - shift` |
@@ -296,7 +313,7 @@ Operations are grouped by family, with the declaration form, width constraints, 
 | `chunk_cascade` | `ChunkCascade<G>` | template | 1–64 | 32-element block XOR chain | Unwinds last block first |
 | `cascade` | `Cascade<G>` | template | 1–64 | Running XOR forward | Backward running XOR |
 | `buffer_bitwise` | `BufferBitwiseTransform<G>` | template | 1–64 | Draws an operation index 1–12 per element: complement, rotl, rotr, XOR, add, odd-multiply, bit-reverse, Gray, left-xorshift, right-xorshift, adjacent-bit swap, split-field rotation | Applies the inverse of each drawn operation |
-| `buffer_bitwise128` | `BufferBitwiseTransform128<G>` | template | 128 (BLOCK) or 64 | Treats adjacent limbs as one 128-bit value; operations 1–10 use `modular128_t`. Registry `min_bits = 128`. Requires WORD64 with even element count inside `run_on_limbs` | Inverse per operation |
+| `buffer_bitwise128` | `BufferBitwiseTransform128<G>` | template | **128** (`min_bits = 128`) | Treats adjacent limbs as one 128-bit value; operations 1–10 use `modular128_t`. Requires WORD64 with even element count inside `run_on_limbs` | Inverse per operation |
 | `radix_dictionary` | `RadixDictionaryTransform<G>` | template | 1–64 | Stages elements into `RadixDictionaryBuffer`, picks a digit width from {1,2,4,8} filtered by divisibility, builds a per-position substitution dictionary | Inverse dictionary lookup |
 
 ### 5.2 Bitwise family
@@ -335,11 +352,11 @@ Byte-oriented operations act on the whole bytes of an element and leave any bits
 
 | gcgen name | C++ tag | Registry floor | Mechanism | Inverse |
 |---|---|---|---|---|
-| `byte_swap` | `ByteSwap<G>` | `min_bits = 16` | Swap byte order within each element | Itself |
-| `byte_reverse` | `ByteReverse<G>` | `min_bits = 8` | Reverse byte order | Itself |
-| `byte_rotate` | `ByteRotate<G>` | `min_bits = 16` | Drawn byte rotation | Inverse rotation, same draw |
-| `word_swap` | `WordSwap<G>` | `min_bits = 32`, `even_bits = true` | Swap word halves | Itself |
-| `word_mix` | `WordMix<G>` | `min_bits = 32`, `even_bits = true` | Feistel-style half mixing | Inverse Feistel |
+| `byte_swap` | `ByteSwap<G>` | **`min_bits = 16`** | Swap byte order within each element | Itself |
+| `byte_reverse` | `ByteReverse<G>` | **`min_bits = 8`** | Reverse byte order | Itself |
+| `byte_rotate` | `ByteRotate<G>` | **`min_bits = 16`** | Drawn byte rotation | Inverse rotation, same draw |
+| `word_swap` | `WordSwap<G>` | **`min_bits = 32`, `even_bits = true`** | Swap word halves | Itself |
+| `word_mix` | `WordMix<G>` | **`min_bits = 32`, `even_bits = true`** | Feistel-style half mixing | Inverse Feistel |
 
 ### 5.5 Transform family
 
@@ -348,8 +365,8 @@ Byte-oriented operations act on the whole bytes of an element and leave any bits
 | `xorshift` | `TransformXorShift<G>` | 1–64 | Masked 13/7/17 xorshift triple | Width-bounded reconstructions |
 | `chacha_legacy` | `TransformChaCha<G>` | 1–64 | Legacy reversible quarter-round mixer; **not RFC 8439 AEAD**. Processes groups of four elements | Inverse quarter-rounds |
 | `sbox` | `TransformSbox<G>` | 1–64 | AES S-box substitution on whole bytes. `TransformAES` is a source-compatibility alias; this is not AES | Inverse S-box |
-| `pqc` | `TransformPQC<G>` | ≤ 64 | ML-KEM-1024 envelope. **Terminal** — see §11 | Envelope open |
-| `chacha_aead` | `TransformChaCha20Poly1305<G>` | ≤ 64 | Authenticated envelope. **Terminal** — see §11 | Envelope open |
+| `pqc` | `TransformPQC<G>` | ≤ 64 | ML-KEM-1024 envelope. **Terminal — rejected in components** | Envelope open |
+| `chacha_aead` | `TransformChaCha20Poly1305<G>` | ≤ 64, byte-multiple | Authenticated envelope. **Terminal** | Envelope open |
 
 ### 5.6 Parallel family
 
@@ -361,7 +378,7 @@ Plain structs. Despite the name they run **sequentially** — partitioning makes
 | `parallel_shuffle` | `ParallelShuffle` | 512 elements | Fisher-Yates within each block | Inverse shuffle per block |
 | `parallel_diffuse` | `ParallelDiffuse` | `ceil(n / parallel_threads)` | Neighbour feedback with rotation `(i % 17) + 1` | Inverse feedback |
 
-> **`parallel_threads` is ciphertext-affecting.** It sets the block size in `apply_parallel_diffuse`, not a thread count. Changing it between encrypt and decrypt breaks the round-trip.
+> **`parallel_threads` is ciphertext-affecting in the header.** It sets the block size in `apply_parallel_diffuse`, not a thread count. However, in the current `gcgen.cpp` settings table `parallel_threads` is classified `ignored` on the component path and is warned and commented — see §13.3.
 
 ### 5.7 Noise family
 
@@ -619,8 +636,8 @@ All six are `ShapeTransform` subclasses listed bare. They consume their PRNG dra
 
 | gcgen name | C++ class | Registry floor | Mechanism |
 |---|---|---|---|
-| `modexp` | `ModExpTransform` | `min_bits = 4` | Exponentiation in the subgroup `{z ≡ 1 mod 4}`, low two bits preserved |
-| `discretelog` | `DiscreteLogTransform` | `min_bits = 4` | The inverse mapping of the above |
+| `modexp` | `ModExpTransform` | **`min_bits = 4`** | Exponentiation in the subgroup `{z ≡ 1 mod 4}`, low two bits preserved |
+| `discretelog` | `DiscreteLogTransform` | **`min_bits = 4`** | The inverse mapping of the above |
 | `prime_index` | `PrimeIndexPermute` | any | Affine `i → a·i + b (mod n)`, `gcd(a,n) = 1` |
 | `prime_cascade` | `PrimeFactorCascade` | any | Per-position odd-prime multiply plus a seed-derived addend |
 | `continued_fraction` | `ContinuedFractionTransform` | any | Adjacent-pair `(x,y) → (a·x+y, x)`, determinant −1 |
@@ -645,7 +662,7 @@ stealth_growth
     percent 35
 ```
 
-The emitter renders this as `gc::StealthGrowth<35>` in a `BYTE`-mode stage.
+The emitter renders this as `gc::StealthGrowth<35>` in a `BYTE`-mode stage. `stealth_growth` is rejected in pool member ciphers, requires a byte-multiple width, and must be last.
 
 ### 11.2 Terminal authenticated stages
 
@@ -654,7 +671,11 @@ The emitter renders this as `gc::StealthGrowth<35>` in a `BYTE`-mode stage.
 - mutually exclusive,
 - may appear only once,
 - must be the final operation,
-- scalar-only (≤ 64 bits).
+- scalar-only (≤ 64 bits),
+- byte-multiple width,
+- **not allowed in pool member ciphers**.
+
+`pqc` is rejected outright in components: it needs ML-KEM key objects that a component cannot carry. Use `chacha_aead`.
 
 ```cpp
 gc::GeneticCipher<gc::BitMode::BYTE,
@@ -668,7 +689,7 @@ ChaCha padding happens **before** the operations run; the original count is reco
 
 PQC requires an ML-KEM-1024 keypair via `set_pqc_keypair` / `set_pqc_public_key` / `set_pqc_private_key`.
 
-> **Both cannot coexist with `stealth_growth`.** The validator rejects that combination.
+> **Neither terminal stage can coexist with `stealth_growth`.** The validator rejects that combination.
 
 ---
 
@@ -693,21 +714,22 @@ A `cipher` is a complete `GeneticCipherT` instantiation. It may override any set
 
 ```
 pool dusk
-    seed 0xA5A5A5A5A5A5A5A5
     run  2 6
     member drift
     member weave
 ```
 
-A `pool` holds two or more cipher members. At runtime, a PRNG seeded with `seed` picks a member and a run length in `[min, max]`, applies that member for that many rounds, records the schedule, and repeats. Decryption replays the recorded schedule in reverse.
+A `pool` holds one or more cipher members. At runtime, the **caller** supplies `rounds` and `seed` to `gc_pool_encrypt` / `gc_pool_decrypt`. The schedule is derived from `(seed, rounds, lo, hi, N)` by SHAKE256 and is data-independent, so decryption regenerates it identically.
 
-The pool's schedule is **deterministic** from `(seed, rounds, lo, hi, N)` — data-independent — so decryption regenerates it identically.
+Each round has its own key context — `(pool seed, round index, member index)` is folded into the API seed — so repeating a member never repeats a keystream. The schedule generator draws a member position and a run length in `[lo, hi]`, repeating until `rounds` steps are filled. Forward applies the schedule in order; decrypt walks it backwards.
+
+A `seed` line in the pool block is warned and ignored: the seed is now a runtime argument.
 
 ### 12.3 Referencing a pool or cipher
 
-Inside `pipeline`, a `pool <name>` or `cipher <name>` line **splits the pipeline into stages**. Each contiguous run of operations becomes its own `GeneticCipherT`; each reference becomes a runtime stage. The core runs them in order forward, reverse order inverse.
+Inside `pipeline`, a `pool <name>` or `cipher <name>` line would split the pipeline into stages. **However, the current `gcgen.cpp` does not implement stage splitting**: the parser accepts the line as an operation node, but `pool` and `cipher` are not in the registry, so validation rejects them. Until stage splitting lands, compose via pools and the `gc_pool_*` ABI (§15), not via in-pipeline references.
 
-> **The shipped parser accepts `pool`/`cipher` references syntactically, but they are emitted as bare-name operations.** The registry does not contain them, so validation would reject them. Composition lives in the emitted core, not the header — but the current `gcgen.cpp` does not yet split at `pool`/`cipher` references. Until that changes, use `--emit-only` and verify the emitted `pipeline_t` before relying on it.
+> **Practical rule.** Declare `cipher` and `pool` blocks, and drive pools through `gc_pool_encrypt` / `gc_pool_decrypt`. Do not put `pool <name>` or `cipher <name>` lines inside a `pipeline` block with the current generator.
 
 ### 12.4 Width compatibility
 
@@ -722,15 +744,15 @@ pool 'dusk' member 'drift': width 3 cannot re-view 8
 
 ### 12.5 Nested ciphers do not work as template operations
 
-In the shipped header a `GeneticCipher<...>` in the operation pack matches nothing in `apply_operation_impl` and falls through silently. **Composition lives in the emitted core, not the header** — that is what stages are for. The pool machinery (`Pool<...>`, `gc_pool_t`) is emitted by gcgen as a self-contained template, not by the header.
+In the shipped header a `GeneticCipher<...>` in the operation pack matches nothing in `apply_operation_impl` and falls through silently. **Composition lives in the emitted core** — that is what `gc_pool_t` is for. The pool machinery (`gc_pool_t`) is emitted by gcgen as a self-contained template, not by the header.
 
 ---
 
 ## 13. Settings reference
 
-Most `EncryptionSettings` fields are declared and never read. gcgen **warns and emits them as comments** rather than pretending they work.
+Most `EncryptionSettings` fields are declared and never read. gcgen **warns and emits them as comments** rather than pretending they work. The settings table in `gcgen.cpp` classifies each key as `live`, `container`, or `ignored`.
 
-### 13.1 Pipeline-affecting — must match on decrypt
+### 13.1 Live — read by the header on the component path
 
 | Setting | Consumed by | Effect |
 |---|---|---|
@@ -740,31 +762,32 @@ Most `EncryptionSettings` fields are declared and never read. gcgen **warns and 
 | `noise_level` | `Noise*` tags | Base flip probability |
 | `enable_rotation` | `Rotate<G>` | Whether rotation runs |
 | `enable_flip` | `Flip<G>` | Whether reversal runs |
-| `parallel_threads` | `ParallelDiffuse` | **Block size**, not thread count |
 | `minimum_encrypted_size` | Terminal AEAD | Padding target |
-| `shape_coverage` | `ShapeTransform` subclasses | Grid coverage fraction |
-| `shape_subdivision` | `ShapeTransform` subclasses | Subdivision fraction |
-| `shape_min_size` | `ShapeTransform` subclasses | Minimum block size |
-| `shape_max_size` | `ShapeTransform` subclasses | Maximum block size |
-| `shape_recursive` | `ShapeTransform` subclasses | Recursion toggle |
-| `shape_depth` | `ShapeTransform` subclasses | Recursion depth |
+| `shape_coverage` | `ShapeTransform` subclasses | Grid coverage fraction (`shape_distribution.coverage_percentage`) |
+| `shape_subdivision` | `ShapeTransform` subclasses | Subdivision fraction (`shape_distribution.subdivision_percentage`) |
+| `shape_min_size` | `ShapeTransform` subclasses | Minimum block size (`shape_distribution.min_subdivision_size`) |
+| `shape_max_size` | `ShapeTransform` subclasses | Maximum block size (`shape_distribution.max_subdivision_size`) |
+| `shape_recursive` | `ShapeTransform` subclasses | Recursion toggle (`shape_distribution.recursive_subdivisions`) |
+| `shape_depth` | `ShapeTransform` subclasses | Recursion depth (`shape_distribution.recursion_depth`) |
+| `key_derivation_rounds` | wide-seed keying | KDF iterations (≥ 1) |
+| `seed_bytes` | wide-seed keying | Seed width; 0 = auto, else power of two 16–1048576 |
 
-### 13.2 I/O only
+### 13.2 Container — used by the generated code to build the container
 
 | Setting | Effect |
 |---|---|
-| `chunk_size` | File I/O chunk size |
-| `file_access_mode` | Sequential / interleaved / random / priority |
+| `container_chunk_size` | Container chunk size; becomes `kContainerChunk`; defaults to 4096 |
 
-### 13.3 Inert
+### 13.3 Ignored — accepted but not read; warned and commented
 
 | Setting | Why inert |
 |---|---|
+| `chunk_size` | Archive/file-path only |
+| `file_access_mode` | Archive/file-path only |
+| `parallel_threads` | Not read by the header on the component path |
 | `window_size` | Never read |
 | `stream_buffer_size` | Never read |
 | `read_buffer_size` | Never read |
-| `container_chunk_size` | Constructor does `(void)chunk_size` |
-| `key_derivation_rounds` | Never read |
 | `preserve_timestamps` | Never read |
 | `enable_avalanche_boost` | Never read |
 | `delete_input_after_encryption` | Never read |
@@ -773,7 +796,7 @@ Most `EncryptionSettings` fields are declared and never read. gcgen **warns and 
 | `enable_adaptive_noise` | Never read |
 | `enable_white_noise` … `enable_quantum_noise` | The noise **tags** select behaviour, not these flags |
 
-> **Two traps.** `parallel_threads` looks like a performance knob but sets the block size in `apply_parallel_diffuse`, so it changes ciphertext. `container_chunk_size` is inert because `container_t`'s constructor does `(void)chunk_size`.
+> **Two traps.** `parallel_threads` looks like a performance knob but sets the block size in `apply_parallel_diffuse` in the header — yet the current `gcgen.cpp` table classifies it `ignored` on the component path. Either way, do not rely on it. `container_chunk_size` is `container`, not inert: it becomes `kContainerChunk`.
 
 > **There is no separate "diffuse modifier"** beyond `rounds` and the grain list — the header exposes nothing else for that operation.
 
@@ -787,13 +810,13 @@ Most `EncryptionSettings` fields are declared and never read. gcgen **warns and 
 | `noise_*` | `level` | `settings().noise_level` |
 | `stealth_growth` | `percent` | `StealthGrowth<percent>` |
 
-Any other `key value` pair under an op is accepted by the parser but ignored by the emitter.
+If two stages set the same global setting to different values, gcgen warns and the last wins. Any other `key value` pair under an op is accepted by the parser but ignored by the emitter.
 
 ---
 
 ## 14. Runtime parameters
 
-The header has no nonce input. A runtime value enters by being **folded into the electronic password** via `extend_ep`, which feeds `seed()`'s key-material mix. This is key diversification, not an AEAD nonce — it changes the whole keystream. The decryptor must supply the identical parameter block.
+The header has no nonce input. A runtime value enters by being folded into the API seed via `api_seed()` — see §18. This is key diversification, not an AEAD nonce — it changes the whole keystream. The decryptor must supply the identical parameter block.
 
 ### 14.1 Declaration
 
@@ -803,6 +826,7 @@ params
     rounds u64 default 12
     label  text default ""
     nonce  u64 default 0
+    aad    bytes default ""
 ```
 
 ### 14.2 Kinds
@@ -819,55 +843,67 @@ params
 
 A TLV blob, little-endian: `[u32 index][u32 len][bytes]`. Missing entries take their default; unknown indices are rejected; missing required entries throw. `canonical_params` re-emits entries in declaration order, so the same logical inputs always produce the same blob.
 
-### 14.4 Socket target
+### 14.4 AAD parameter
 
-The `socket` target requires a `u64` param named `nonce` at index 1. The validator enforces this.
+If the pipeline contains `chacha_aead`, a parameter named `aad` of kind `bytes` or `text` is special: its value is passed to `set_chacha20_poly1305_aad` inside `apply_keys`. The emitter records `kAadIndex` for this. Declare it at any index; the generator finds it by name.
+
+### 14.5 Socket target note
+
+The `socket` target is emitted as a library header plus a demo executable. Credentials and parameters are supplied through the generated socket API; see §20.3.
 
 ---
 
-## 15. C ABI reference
+## 15. C ABI reference (v2)
 
 All symbols are `extern "C"`. Windows uses `__declspec(dllexport)`; elsewhere `visibility("default")`.
 
+### 15.1 Object model
+
+Unlike the previous manual's flat `gc_encrypt(pw, ep, in, …)` signatures, the current ABI is **object-based**:
+
 | Symbol | Signature | Notes |
 |---|---|---|
-| `gc_abi_version` | `uint32_t(void)` | |
+| `gc_abi_version` | `uint32_t(void)` | Always 2 |
 | `gc_component_name` | `const char*(void)` | |
 | `gc_component_version` | `const char*(void)` | |
-| `gc_prng_name` | `const char*(void)` | **New** — reports the selected PRNG |
+| `gc_prng_name` | `const char*(void)` | Reports the selected PRNG |
 | `gc_width_bits` | `uint64_t(void)` | Element width |
 | `gc_stage_count` | `uint64_t(void)` | `pipeline_t::operation_count` |
 | `gc_params_schema` | `const char*(void)` | JSON schema |
 | `gc_last_error` | `const char*(void)` | Thread-local |
-| `gc_encrypt` | `int(pw,pwlen, ep,eplen, in,inlen, out,cap,outlen)` | |
-| `gc_decrypt` | same | |
-| `gc_encrypt_ex` | same plus `params,plen` after passwords | |
-| `gc_decrypt_ex` | same | |
+| `gc_cipher_create` | `void*(void)` | Allocate a cipher object |
+| `gc_cipher_destroy` | `void(void*)` | Zero credentials, free |
+| `gc_set_password` | `int(void*, const uint8_t*, size_t)` | |
+| `gc_set_electronic_password` | `int(void*, const uint8_t*, size_t)` | |
+| `gc_set_seed` | `int(void*, const uint8_t*, size_t)` | |
+| `gc_set_param` | `int(void*, const char*, const uint8_t*, size_t)` | By name |
+| `gc_encrypt` | `int(void*, in, inlen, out, cap, *outlen)` | |
+| `gc_decrypt` | `int(void*, in, inlen, out, cap, *outlen)` | |
 | `gc_pool_count` | `uint64_t(void)` | |
 | `gc_pool_name` | `const char*(uint64_t)` | |
 | `gc_pool_members` | `uint64_t(uint64_t)` | |
-| `gc_pool_encrypt` | `int(pool,rounds,seed, pw,pwlen, ep,eplen, in,inlen, out,cap,outlen)` | |
+| `gc_pool_encrypt` | `int(void*, pool, rounds, seed, in, inlen, out, cap, *outlen)` | |
 | `gc_pool_decrypt` | same | |
-| `gc_pool_encrypt_ex` | **New** — same plus `params,plen` | |
-| `gc_pool_decrypt_ex` | **New** — same plus `params,plen` | |
 
-### 15.1 Two-call protocol
+> **Correction to the previous manual.** The flat `gc_encrypt(pw, pwlen, ep, eplen, in, …)` form and the `_ex` variants (`gc_encrypt_ex`, `gc_decrypt_ex`, `gc_pool_encrypt_ex`, `gc_pool_decrypt_ex`) do **not** exist in the current `gcgen.cpp`. Parameters are set through `gc_set_param`, and credentials through the three setters.
 
-Pass `out = NULL` to learn the size; `*outlen` always receives the exact count.
+### 15.2 Two-call protocol
 
-### 15.2 Return codes
+Pass `out = NULL` to learn the size; `*outlen` always receives the exact count. `gc_encrypt`/`gc_decrypt` return `GC_TOO_SMALL` (1) on the sizing call.
+
+### 15.3 Return codes
 
 | Code | Meaning |
 |---|---|
-| `0` | OK |
-| `1` | Buffer too small |
-| `-1` | Empty input |
-| `-2` | Transform threw |
-| `-3` | Bad argument |
+| `0` (`GC_OK`) | OK |
+| `1` (`GC_TOO_SMALL`) | Buffer too small |
+| `-1` (`GC_EMPTY`) | Empty input |
+| `-2` (`GC_FAIL`) | Transform threw |
+| `-3` (`GC_ARG`) | Bad argument |
 
-### 15.3 Pool exposure
+### 15.4 Pool exposure
 
-A pool referenced by the pipeline is **also** exposed through `gc_pool_encrypt` / `gc_pool_decrypt`. Pool `rounds` and `seed` must match between encrypt and decrypt.
+Pools are exposed through `gc_pool_encrypt` / `gc_pool_decrypt`. The caller supplies `rounds` and `seed`; both must match between encrypt and decrypt. `gc_pool_members(i)` reports how many member ciphers the pool has.
 
 ---
 
@@ -878,8 +914,10 @@ Every rule maps to a real header constraint. gcgen enforces these at parse time 
 | Rule | Rationale |
 |---|---|
 | Unknown operation names rejected | Silent no-op hazard |
-| `pqc` / `chacha_aead`: last, at most one, width ≤ 64, not alongside `stealth_growth` | Terminal stages must be final and scalar-only |
-| `stealth_growth`: last thing in the whole pipeline | Its inverse requires BYTE mode on entry |
+| Width must be 1–64 or 128; 65–127 rejected | Library rejects 65–127 |
+| `pqc` rejected in components | Needs ML-KEM key objects |
+| `chacha_aead`: last, at most one, width ≤ 64, byte-multiple, not in pool members | Terminal stage contract |
+| `stealth_growth`: last, byte-multiple, not in pool members, not with a terminal stage | Its inverse requires BYTE mode on entry |
 | `word_swap` / `word_mix`: width ≥ 32 and even | Registry `min_bits = 32`, `even_bits = true` |
 | `byte_swap` / `byte_rotate`: width ≥ 16 | Registry `min_bits = 16` |
 | `byte_reverse`: width ≥ 8 | Registry `min_bits = 8` |
@@ -889,17 +927,19 @@ Every rule maps to a real header constraint. gcgen enforces these at parse time 
 | `grain` only on grain-accepting ops; `mixers` only on packs | Dispatch contract |
 | Pool member widths must divide the pool container width | `reinterpret_width` requires divisibility |
 | Pool `run` range: `1 ≤ lo ≤ hi` | Deterministic schedule |
-| `socket` target requires a `u64` param named `nonce` at index 1 | Socket front-end contract |
 | `shape_min_size ≥ 2`; `shape_max_size ≥ shape_min_size` | Shape distribution validation |
+| `key_derivation_rounds ≥ 1`; `container_chunk_size ≥ 1` | Settings validation |
+| `seed_bytes` is 0 or a power of two in 16–1048576 | Wide-seed path |
 | Duplicate param names rejected | Wire-format uniqueness |
+| `component` rejects `width` / `modes` | Relocation message |
 
-Unknown `targets` entries produce a **warning**, not an error — they are skipped.
+Unknown `targets` entries produce a **warning**, not an error — they are skipped. Unknown `abi` under `component` is warned and ignored.
 
 ---
 
 ## 17. PRNG selection
 
-The current `gcgen.cpp` supports selecting the keystream engine at the component level via `component <name> / prng <type>`. The emitter maps:
+The current `gcgen.cpp` supports selecting the keystream engine via `component <name> / prng <type>` or `--prng`. The emitter maps:
 
 | `prng` value | Emitted type |
 |---|---|
@@ -910,15 +950,152 @@ The current `gcgen.cpp` supports selecting the keystream engine at the component
 | `ChaChaPrng` | `genetic_cipher::SelectablePrng<genetic_prng::ChaChaPrng>` |
 | `UltimatePrng` | `genetic_cipher::SelectablePrng<genetic_prng::UltimatePrng>` |
 
-The selected type is baked into the generated header via `#define GENETIC_CIPHER_PRNG_TYPE <type>` before including `genetic_cipher.hpp`, and re-exported through `gc_prng_name()`.
+The selected type is baked into the generated header via `#define GENETIC_CIPHER_PRNG_TYPE <type>` before including `genetic_cipher.hpp`, and re-exported through `gc_prng_name()`. The component summary printed at build time marks non-default PRNGs as "experimental; not a CSPRNG".
 
 > **Compatibility warning.** Changing `prng` changes the keystream and therefore every ciphertext. Components built with different `prng` values are not interoperable.
 
 ---
 
-## 18. Complete worked examples
+## 18. Keying, framing, and the wide-seed path
 
-### 18.1 Minimal byte pipeline
+This section is **new** relative to the previous manual. It describes the v2 keying and framing that the current `gcgen_templates.hpp` emits.
+
+### 18.1 Credentials
+
+The generated core stores three byte strings:
+
+```cpp
+struct creds { bytes pw, ep, seed; std::map<std::string, bytes> params; };
+```
+
+They are set through the C ABI (`gc_set_password`, `gc_set_electronic_password`, `gc_set_seed`, `gc_set_param`).
+
+### 18.2 API seed construction
+
+`api_seed(k, extra)` builds the wide seed handed to `set_seed`:
+
+```
+"GCS2"                       (4-byte magic)
+u32 len(canonical_params) || canonical_params
+u32 len(k.seed)           || k.seed
+u32 len(extra)            || extra
+```
+
+`canonical_params` is a TLV of all declared parameters in declaration order, with defaults filled in and required entries enforced. `extra` is a per-call context: for pool rounds it carries `("POOL", seed, round, member index)`.
+
+Each field is length-prefixed, so field boundaries are unambiguous.
+
+### 18.3 Applying keys
+
+`apply_keys<Aead>(cipher, creds, extra)`:
+
+1. `set_password(k.pw)`
+2. `set_electronic_password(k.ep)`
+3. `set_seed(api_seed(k, extra))`
+4. If `Aead`: derive a 32-byte ChaCha20-Poly1305 key with SHAKE256 over a framed transcript of `("gcgen/aead-key/v1", pw, ep, seed)`, install it, and zero the temporary. If an `aad` parameter was declared, install its value as AAD.
+
+### 18.4 Length framing
+
+Every component call frames its input:
+
+```
+u64 LE length || payload || zero pad to kUnitBytes
+```
+
+`kUnitBytes` is the LCM (starting at 16) of `w / gcd(w, 8)` over every width in play (pipeline and pool members). This makes the bit count a whole number of elements for every width, so the byte form of the ciphertext round-trips exactly.
+
+`unframe` rejects inputs shorter than 8 bytes, zero-length payloads, lengths that exceed the buffer, and buffers whose size is not `round_up(8 + len)`.
+
+### 18.5 `transform()`
+
+The generated `transform(creds, in, fwd, kdf_override)`:
+
+1. Rejects empty input.
+2. Creates a `container_t(kContainerChunk, <mode>)`.
+3. On encrypt, frames the input; on decrypt, appends the raw input.
+4. Instantiates `pipeline_t`, applies `pipeline_settings()`, optionally overrides `key_derivation_rounds`.
+5. Calls `apply_keys<kHasAead>`.
+6. Calls `encrypt_container` or `decrypt_container`.
+7. Returns the container bytes (encrypt) or `unframe(container bytes)` (decrypt).
+
+---
+
+## 19. Library sealing and the loader
+
+This section is **new** relative to the previous manual.
+
+### 19.1 Sealing
+
+`--encrypt-library` (or `build / encrypt-library yes`) seals the built library:
+
+1. Build `lib<name>.so` as usual.
+2. Read the plain bytes; compute `plain_hash = SHAKE256-256(plain)`.
+3. `gc_libseal::seal(plain, key)` produces a `.gcs` blob; `file_hash = SHAKE256-256(blob)`.
+4. Write `lib<name>.so.gcs`; remove the plain library unless `--keep-plain`.
+5. Emit the loader and Python bindings with both pinned hashes.
+
+The key comes from `$GC_LIBRARY_KEY` (or the variable named by `--lib-key-env`). If it is missing, gcgen exits with code `3`.
+
+### 19.2 Loader pinning and in-memory load
+
+The generated `<name>_loader.hpp` pins two hashes:
+
+- `kPinnedFileHash` — the file on disk (sealed or plain),
+- `kPinnedPlainHash` — the library after unsealing.
+
+Both are checked **on the bytes that are then loaded from memory**, so there is no check-then-load race.
+
+On Linux the loader uses `memfd_create` to load from an anonymous in-memory file; elsewhere it falls back to a private `0600` temp file that is removed as soon as it is mapped or on close.
+
+The loader verifies `gc_abi_version() == 2` and resolves every symbol it needs, throwing `gc_loader: missing exports` if any is absent.
+
+### 19.3 Python unseal mirror
+
+`<name>.py` reimplements the seal format in pure Python with `hashlib.shake_256`: it derives the seal key with the same framing as `gc_libseal.hpp` (20000 derivation rounds), verifies the MAC, and XORs the ciphertext with the SHAKE256 keystream. It then pins both hashes and loads the image from `memfd_create` where available, else a temp file.
+
+> **Security note.** Pinning is tamper **detection**, not a signature. An attacker who can rewrite the library can rewrite a hash stored beside it; the seal MAC authenticates against anyone without the library key.
+
+---
+
+## 20. Generated artifacts and build driver
+
+### 20.1 Targets
+
+`targets` selects which artifacts are emitted. `shared` is always built; the others are optional.
+
+| Target | Artifact | Notes |
+|---|---|---|
+| `shared` | `lib<name>.so` (or `.dylib`/`.dll`) | Always built |
+| `python` | `<name>.py` | ctypes bindings |
+| `tests` | `<name>_tests.cpp` → `<name>_tests` | Throughput + negative harness; `--run-tests` runs it |
+| `console` | `<name>_console.cpp` → `<name>_console` | Console interface; credentials from env |
+| `fileproc` | `<name>_files.cpp` → `<name>_files` | File/directory processor; pipeline compiled in |
+| `socket` | `<name>_socket.hpp`, `<name>_socket_demo.cpp` → `<name>_socket_demo` | Socket library + demo |
+
+### 20.2 Build driver behaviour
+
+- Reads `build / cxx`, `std`, `opt`, `include`, `libpath`, `link`, `define`, `static-runtime`, `encrypt-library` from the `.gc` file.
+- Adds any `--include` directories to the include path.
+- **Auto-links `-lcrypto`** if not already in `link` (required by `genetic_cipher.hpp`).
+- Copies `genetic_seed.hpp` and `gc_libseal.hpp` from the include path into the output directory.
+- Verifies the header set: `genetic_cipher.hpp` must contain `is_pqc_terminal` and `seed_wide`; `genetic_prng.hpp`, `genetic_cipher_prng_adapter.hpp`, `genetic_cipher_prng_interface.hpp`, and `genetic_seed.hpp` must exist; `genetic_cipher_prng_interface.hpp` must contain `seed_wide`. Exits `3` if not.
+- Compiles the component, seals if requested, writes the final loader and Python bindings with real hashes, then builds each requested auxiliary target.
+- Compiler output goes to the log (and to console with `--verbose`).
+
+### 20.3 Console, file-processor, socket, and test conventions
+
+- **Console:** credentials come from `GC_PASSWORD`, `GC_ELECTRONIC`, `GC_SEED` (and `GC_LIBRARY_KEY` for a sealed component), never argv. Commands: `info`, `encrypt <in> <out>`, `decrypt <in> <out>`, `pool list`, `pool encrypt|decrypt <name> <rounds> <seed> <in> <out>`. Options `--lib PATH` and `--param name=value` (repeatable). A value that is all digits is passed as a `u64`; anything else as text/bytes.
+- **File processor:** commands `encrypt`, `decrypt`, `list`, `bundle`, `unbundle`; options `--out`, `--suffix`, `--recursive`, `--param name=value`. Globs support `*`, `?`, and `**`. Credentials from the same environment variables. `bundle` produces one encrypted archive; `unbundle` restores it.
+- **Socket:** emits `<name>_socket.hpp` (the communications library in namespace `<name>_socket`) and `<name>_socket_demo.cpp` (a demo executable). The socket front-end is built with the same libs and `-pthread`.
+- **Tests:** sizes 1, 15, 16, 17, 1000, 4096, 4097, 16384, 65536, 1048576; round-trips each; checks wrong password, wrong seed, empty input, unknown param; round-trips each pool with a fixed seed and checks that a different seed gives different ciphertext. Required params are filled by a generated `set_required` helper.
+
+---
+
+## 21. Complete worked examples
+
+All examples from the previous manual are preserved below, with corrections applied where the current generator differs. Where an example used syntax the current parser rejects, the correction is called out and a working variant is given.
+
+### 21.1 Minimal byte pipeline
 
 ```
 /* 01 plain.gc — baseline byte pipeline. */
@@ -941,7 +1118,7 @@ pipeline
     mix
 ```
 
-### 18.2 Narrow lanes with grain
+### 21.2 Narrow lanes with grain
 
 ```
 /* 02 drift.gc — 2-bit lanes, Standard grain throughout. */
@@ -971,7 +1148,7 @@ pipeline
         grain standard
 ```
 
-### 18.3 Custom mixer inside three packs
+### 21.3 Custom mixer inside three packs
 
 ```
 /* 03 nightside.gc — user mixer inside three packs. */
@@ -1029,7 +1206,7 @@ pipeline
     hash_chain_mixer
 ```
 
-### 18.4 Custom lanes and full mode stack
+### 21.4 Custom lanes and full mode stack
 
 ```
 /* 04 meridian.gc — custom lanes, all five mode operations. */
@@ -1062,10 +1239,12 @@ pipeline
     cascade
 ```
 
-### 18.5 Pools referenced by the pipeline
+### 21.5 Pools declared and driven through the pool ABI
+
+The previous manual's 18.5 put `pool dusk` and `cipher weave` inside the `pipeline` block. The current parser treats those as operation nodes and the registry rejects them. The corrected form declares the ciphers and pool, uses a plain pipeline, and drives the pool through `gc_pool_encrypt` / `gc_pool_decrypt`.
 
 ```
-/* 05 evening.gc — the pipeline references what it declares. */
+/* 05 evening.gc — ciphers and a pool, driven through the pool ABI. */
 
 component evening
     version 1.0.0
@@ -1105,7 +1284,6 @@ cipher weave
         hash_chain_mixer
 
 pool dusk
-    seed 0xA5A5A5A5A5A5A5A5
     run  2 6
     member drift
     member weave
@@ -1116,14 +1294,25 @@ pipeline
     scatter
     diffuse
     pop_mode
-    pool dusk
-    cipher weave
     cascade
 ```
 
-> **Note.** The `pool`/`cipher` stage references in the last pipeline rely on the stage-splitting behaviour described in §12.3. If your `gcgen` build predates stage splitting, use `--emit-only` and inspect the emitted `pipeline_t` before relying on it.
+Drive the pool at runtime:
 
-### 18.6 Heavy nested, 128-bit, shapes, math, grain, mode stack
+```c
+void* h = gc_cipher_create();
+gc_set_password(h, pw, pwlen);
+gc_set_electronic_password(h, ep, eplen);
+/* gc_set_param(h, "seed", ...); gc_set_param(h, "rounds", ...); */
+gc_pool_encrypt(h, 0 /* dusk */, 16 /* rounds */, 0xA5A5A5A5A5A5A5A5ULL,
+                in, inlen, out, cap, &outlen);
+```
+
+> **Note.** With the current `gcgen.cpp`, `pool` and `cipher` are not valid operations in a `pipeline` block. Do not put `pool dusk` or `cipher weave` lines inside `pipeline`; validation will reject them.
+
+### 21.6 Heavy nested, 128-bit, shapes, math, grain, mode stack
+
+The previous manual's 18.6 used `review byte` and `pool limbs` inside the pipeline. `review` is not in the registry, and `pool`/`cipher` references are rejected. The corrected form keeps the ciphers and pool as declarations, drops `review` (use `stealth_growth` only on a byte-mode pipeline, or place it at the end of a byte-width pipeline), and keeps `parallel_threads` out of the live settings or accepts the warning.
 
 ```
 /* 06 heavy.gc — 128-bit limbs, full mode stack, shape and math members,
@@ -1132,14 +1321,12 @@ pipeline
 
 component heavy
     version 1.0.0
-    abi     1
 
 settings
     diffusion_rounds 24
     scatter_passes   4
     shuffle_passes   3
     noise_level      0.015
-    parallel_threads 4
     enable_rotation  yes
     enable_flip      yes
     shape_coverage    90.0
@@ -1219,7 +1406,6 @@ cipher maths
         stern_brocot
 
 pool limbs
-    seed 0xD1B54A32D192ED03
     run  2 5
     member limb_a
     member limb_b
@@ -1252,21 +1438,17 @@ pipeline
     mode_feedback
     cascade
     pop_mode
-    review byte
-    stealth_growth
-        percent 40
 ```
 
-### 18.7 Newer-syntax sample: per-op params, custom PRNG, `_ex` ABI
+> **Corrections.** `review byte` is not an operation in the registry. `stealth_growth` requires a byte-mode stage; placing it after a `block` pipeline needs a mode change that the current generator does not provide as a `review` operation. Keep `stealth_growth` in a byte-width pipeline (see 21.7 for a byte-width example with growth). `parallel_threads` is `ignored` on the component path and will be warned; it is omitted here. `pool limbs` is a declaration only and is not referenced inside `pipeline`.
 
-This sample exercises the newest syntax accepted by the current parser: op-level parameters, `prng` selection, `multi_gray` with `styles`/`prng`/`grain`, and `percent` on `stealth_growth`.
+### 21.7 Newer-syntax sample: per-op params, custom PRNG, byte-width growth
 
 ```
-/* 07 tuned.gc — op-level parameters, PRNG selection, and _ex ABI. */
+/* 07 tuned.gc — op-level parameters, PRNG selection, byte-width growth. */
 
 component tuned
     version 1.0.0
-    abi     2
     prng    GeneticPrng
 
 settings
@@ -1339,13 +1521,12 @@ cipher word_member
             rounds 20
 
 pool mixed
-    seed 0xFEEDFACECAFEBEEF
     run  1 3
     member shaped_member
     member word_member
 
 pipeline
-    width word32
+    width byte
     modes 2 4 8 16
     push_mode
     scatter
@@ -1365,7 +1546,6 @@ pipeline
     noise_adaptive
         level 0.015
     pop_mode
-    review byte
     stealth_growth
         percent 40
 ```
@@ -1413,7 +1593,7 @@ using grain_p0_3 = gc::GrainStore<gc::GrayCodeStyle::Rotated>;
 using pipeline_t = gc::GeneticCipherT<
     gc::BitModeList<gc::bitmode::size<2>,  gc::bitmode::size<4>,
                     gc::bitmode::size<8>,  gc::bitmode::size<16>>,
-    gc::BitMode::WORD32,
+    gc::BitMode::BYTE,
     gc::PushMode,
     gc::Scatter<grain_p0_0>,
     gc::Diffuse<grain_p0_2>,
@@ -1427,18 +1607,128 @@ using pipeline_t = gc::GeneticCipherT<
     gc::PopMode,
     gc::StealthGrowth<40>>;
 
-// gc_pool_t<shaped_member_t, word_member_t> via pool_mixed_t
+using pool_mixed_t = gc_pool_t<0, 1>;   // indices into the cipher list
 
 } // namespace tuned_core
 ```
 
+> **Corrections.** `abi 2` is warned as fixed. `pool mixed` is declared but not referenced inside `pipeline`; drive it through `gc_pool_encrypt` / `gc_pool_decrypt`. `gc_pool_t` takes **indices** into the cipher list, not types.
+
+### 21.8 Sealed library with wide seed and a pool
+
+```
+/* 08 sealed.gc — wide-seed keying, sealed library, one pool. */
+
+component sealed
+    version 1.0.0
+    seed_bytes 1024
+    kdf_rounds 20000
+
+settings
+    diffusion_rounds 16
+    container_chunk_size 8192
+
+params
+    seed   u64  required
+    nonce  u64  default 0
+    label  text default "sealed"
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+
+targets
+    shared
+    python
+    tests
+
+cipher drift
+    settings
+        shuffle_passes 4
+    pipeline
+        width nibble
+        shuffle
+        mix
+
+cipher weave
+    pipeline
+        width byte
+        permute
+        cascade
+
+pool dusk
+    run  2 6
+    member drift
+    member weave
+
+pipeline
+    width byte
+    scatter
+        grain standard
+    diffuse
+        rounds 16
+        grain split
+    cascade
+```
+
+Build with:
+
+```
+GC_LIBRARY_KEY=... gcgen --input sealed.gc --encrypt-library --run-tests
+```
+
+### 21.9 AEAD with AAD parameter
+
+```
+/* 09 aead.gc — ChaCha20-Poly1305 terminal with a declared AAD. */
+
+component aead
+    version 1.0.0
+
+params
+    seed u64  required
+    nonce u64 default 0
+    aad  bytes default ""
+
+build
+    cxx     g++
+    include /opt/gc/include
+    link    crypto
+
+targets
+    shared
+    python
+    tests
+
+pipeline
+    width byte
+    scatter
+    diffuse
+    chacha_aead
+```
+
+`apply_keys` installs the `aad` parameter value as the AEAD AAD. The same `aad` must be supplied on decrypt.
+
 ---
 
-## 19. Troubleshooting
+## 22. Troubleshooting
 
 ### Compile fails with "template argument is not a type"
 
-You have not applied the header fix from §2. gcgen exits with code `3` if `is_pqc_terminal` is absent from the include path.
+You have not applied the header fix from §2. gcgen exits with code `3` if `is_pqc_terminal` or `seed_wide` is absent.
+
+### "no usable genetic_cipher header set on the include path"
+
+The include directories lack `genetic_cipher.hpp` with `is_pqc_terminal` and `seed_wide`, or one of the companion headers is missing. Check the `include` lines in `build` and any `--include` arguments.
+
+### "gc_libseal.hpp not found"
+
+Put `gc_libseal.hpp` on an include path, beside `gcgen`, or in the working directory.
+
+### "--encrypt-library needs the key in $GC_LIBRARY_KEY"
+
+Set the environment variable, or pass `--lib-key-env VAR` naming a different variable.
 
 ### Round-trip passes but ciphertext is identical to plaintext
 
@@ -1446,23 +1736,24 @@ An operation is not being reached. The most common causes:
 
 1. **Unregistered tag** — hand-written C++ only. gcgen's allow-list prevents this.
 2. **Width below the operation's minimum** — e.g. `voronoi_transform` on fewer than 32 elements returns identity.
-3. **`BLOCK` + `stealth_growth` without a `review`** — the restore throws inside a destructor that swallows it, leaving the container in the wrong mode. `to_bytes()` may still match. Insert `review byte` before `stealth_growth`.
-4. **Setting without its consumer** — `shape_coverage` with no shape plugin; `noise_level` with no `noise_*` tag; `parallel_threads` with no `parallel_diffuse`.
+3. **`BLOCK` + `stealth_growth` without a mode change** — `stealth_growth` requires a byte-mode stage on entry. In the current generator there is no `review` operation; keep `stealth_growth` in a byte-width pipeline.
+4. **Setting without its consumer** — `shape_coverage` with no shape plugin; `noise_level` with no `noise_*` tag.
+5. **Ignored setting** — gcgen warned that the setting is not read on the component path. Check the build log.
 
 ### Decryption fails but encryption succeeds
 
-- **Settings mismatch** — any pipeline-affecting setting from §13.1 must match. Most commonly `parallel_threads` (which changes ciphertext despite its name), `scatter_passes`, or `diffusion_rounds`.
-- **PRNG mismatch** — the `prng` line must be identical between encrypt and decrypt; different PRNGs produce different keystreams.
-- **Pool schedule mismatch** — pool `rounds` and `seed` must match between encrypt and decrypt.
-- **Mode mismatch after `stealth_growth`** — see above; add `review byte`.
-- **AEAD AAD mismatch** — `chacha_aead` must be given the same AAD on both sides.
+- **Settings mismatch** — any live setting from §13.1 must match.
+- **PRNG mismatch** — the `prng` line must be identical between encrypt and decrypt.
+- **Pool schedule mismatch** — pool `rounds` and `seed` must match.
+- **AEAD AAD mismatch** — the `aad` parameter must match.
+- **Parameter mismatch** — any declared parameter that is folded into `api_seed` must match.
+- **Seed mismatch** — `seed_bytes` / `kdf_rounds` are part of keying; changing them changes the keystream.
 
 ### "reinterpret_width" throws
 
 The two widths must divide each other and every node must split into whole elements. Check:
 
 - Pool member width divides the pool container width (e.g. `nibble` inside `byte` is fine; `bit3` inside `byte` is not).
-- `review` width divides the current width and the byte count splits into whole elements.
 - No `BLOCK` element has been left with a byte count that is not a multiple of 16.
 
 ### `stealth_growth` throws on a large container
@@ -1472,48 +1763,83 @@ The shipped `blend_into_container` (used by `StealthStorage`) resizes to exactly
 ### Ciphertext differs between two runs with the same plaintext
 
 - **`nonce` param absent** — without params, identical credentials and plaintext produce identical ciphertext by design. Add a `nonce` param to diversify the keystream.
-- **`enable_rotation` / `enable_flip` changed** — these are pipeline-affecting.
-- **Different `parallel_threads`** — block size changes, so the schedule changes.
+- **`enable_rotation` / `enable_flip` changed** — these are live.
 - **Different `prng`** — different keystream.
+- **Different `seed_bytes` / `kdf_rounds`** — different keying.
 
 ### The library hash check fails
 
-The loader's SHA-256 check detects tampering; it cannot prevent it. An attacker who can rewrite the library can rewrite the expected hash in the loader. This is a corruption detector, not a signature.
+The loader's pinned hash check detects tampering; it cannot prevent it. An attacker who can rewrite the library can rewrite the expected hash in the loader. This is a corruption detector, not a signature.
 
-### `gc_encrypt_ex` returns `-2` with "params: unknown index"
+### `unframe` throws "invalid frame"
 
-The caller sent a TLV entry whose index is ≥ `kParamCount`. Rebuild the blob from `gc_params_schema` (or use `encode_params` from the emitted `.py`).
+The input is too short, has a zero length, has a length exceeding the buffer, or its size is not `round_up(8 + len)`. This usually means wrong key, wrong parameters, or corrupted data.
 
-### `gc_encrypt_ex` returns `-2` with "params: missing required"
+### `gc_set_param` returns `-2` with "params: unknown parameter"
 
-A declared `required` param was not supplied. Provide a default or make it optional.
+The name is not in the declared `params` list. Check `gc_params_schema()`.
+
+### `gc_set_param` returns `-2` with "params: 'name' has the wrong size"
+
+`u64` needs 8 bytes, `u32` 4, `bool` 1. `text` and `bytes` are variable.
+
+### `gc_encrypt` returns `-2` with "params: missing required '…'"
+
+A declared `required` param was not supplied.
+
+### A `pool` or `cipher` line in `pipeline` is rejected
+
+The current `gcgen.cpp` does not implement stage splitting. Declare pools and ciphers as separate blocks and drive pools through `gc_pool_encrypt` / `gc_pool_decrypt`.
 
 ---
 
-## 20. Changes from the previous manual
+## 23. Changes from the previous manual
 
-The updated manual differs from the earlier version in the following ways, all driven by the current `gcgen.cpp`:
+All driven by the current `gcgen.cpp` and `gcgen_templates.hpp`:
 
-| Area | Previous | Updated |
-|---|---|---|
-| PRNG selection | Not documented | §17 — six PRNG options via `component / prng` and `--prng` |
-| `--prng` CLI flag | Not documented | §3 — override at invocation |
-| `gc_prng_name` | Not listed | §15 — new export |
-| `gc_pool_encrypt_ex` / `gc_pool_decrypt_ex` | Not listed | §15 — new `_ex` pool exports |
-| Per-op parameters | Not documented | §13.4 — `rounds`, `passes`, `level`, `percent` |
-| `byte_swap` / `byte_rotate` width floor | 16 bits (from source) | §16 — registry `min_bits = 16` |
-| `byte_reverse` width floor | 8 bits | §16 — registry `min_bits = 8` |
-| `mix_rotate_xor` width floor | 2 bits | §16 — registry `min_bits = 2` |
-| `buffer_bitwise128` width requirement | "width 128" | §5.1 — registry `min_bits = 128` (accepts BLOCK or WORD64+even-count under `run_on_limbs`) |
-| `modexp` / `discretelog` width floor | 4 | §16 — registry `min_bits = 4` |
-| Composition | "pool/cipher lines split the pipeline" | §12.3 — stage splitting is emitted by gcgen, but the current parser may not yet implement it; verify with `--emit-only` |
-| `multi_gray` parameters | `styles`, `prng`, `grain` | §5.9 — same, plus new example 18.7 |
-| Worked examples | 17.1–17.6 | §18.1–§18.7 — added 18.7 demonstrating newer syntax |
-| Settings tables | Same | §13 — unchanged, but cross-referenced to per-op parameters |
-| Validation rules | Same | §16 — expanded with registry `min_bits` values |
+| Area | Previous manual | Current source | Action in this manual |
+|---|---|---|---|
+| CLI `--include` | Not documented | Implemented | §3 |
+| CLI `--encrypt-library`, `--lib-key-env`, `--keep-plain` | Not documented | Implemented | §3, §19 |
+| Exit code 3 | "missing `is_pqc_terminal`" | Also missing `seed_wide`, companion headers, `gc_libseal.hpp`, or seal key | §3 |
+| `component / abi` | Listed as a key | Warned and ignored (ABI fixed at 2) | §4 |
+| `component / seed_bytes`, `kdf_rounds` | Not documented | Implemented | §4, §18 |
+| `pool / seed` | Listed as a key | Warned and ignored (runtime argument) | §4, §12.2 |
+| `pool` / `cipher` stage references in `pipeline` | Documented as stage splitting | **Not implemented**; rejected by validation | §12.3, §21.5, §21.6 |
+| `review <width>` | Documented as an operation | **Not in the registry** | §21.6 |
+| C ABI | Flat `gc_encrypt(pw, ep, …)` plus `_ex` variants | **Object-based**: `gc_cipher_create` + setters + `gc_encrypt`/`gc_decrypt`; no `_ex` | §15 |
+| `gc_prng_name` | Listed | Implemented | §15 |
+| `gc_pool_encrypt_ex` / `_decrypt_ex` | Listed | **Not present** | §15 |
+| `gc_encrypt_ex` / `_decrypt_ex` | Listed | **Not present** | §15 |
+| `parallel_threads` | "Pipeline-affecting" | `ignored` on the component path | §13.3 |
+| `key_derivation_rounds` | "Never read" | `live` (wide-seed path) and read as `kHandshakeRounds` | §13.1, §13.3 |
+| `container_chunk_size` | "Inert" | `container` — becomes `kContainerChunk` | §13.2 |
+| `chunk_size`, `file_access_mode` | "I/O only" | `ignored` | §13.3 |
+| `minimum_encrypted_size` | Live | Live | §13.1 |
+| Framing | Not documented | 8-byte LE length + zero pad to `kUnitBytes` | §18.4 |
+| Wide seed | Not documented | `api_seed` TLV with `"GCS2"` magic | §18.2 |
+| AEAD key derivation | Not documented | SHAKE256 over framed transcript; `aad` param | §14.4, §18.3 |
+| Sealing | Not documented | `.gcs` blob, MAC + keystream, loader pins two hashes | §19 |
+| Loader in-memory load | "dlopen/LoadLibrary + SHA-256" | `memfd_create` on Linux, temp-file fallback; SHAKE256 hashes | §19.2 |
+| Python unseal | Not documented | Pure-Python mirror with 20000 derivation rounds | §19.3 |
+| Build driver | Not documented | Auto `-lcrypto`, header checks, copies `genetic_seed.hpp`/`gc_libseal.hpp` | §20.2 |
+| Console credentials | "from env" | Documented env vars | §20.3 |
+| File processor | Mentioned | Commands and glob rules documented | §20.3 |
+| Harness | Mentioned | Sizes, negative tests, pool round-trip documented | §20.3 |
+| `pqc` | "Terminal" | **Rejected in components** | §11.2 |
+| `stealth_growth` | "Not with terminal" | Also not in pool members; byte-multiple | §11.1 |
+| Validation `width 65–127` | Not explicit | Rejected | §16 |
+| `aad` special param | Not documented | Installed as AEAD AAD | §14.4 |
+| Worked examples | 18.1–18.7 | Some used `review`, `pool`/`cipher` in pipeline, `abi` | §21 preserves all, corrects and extends to 21.9 |
 
 The one rule to remember still stands:
 
 > **Every operation must be a bijection for a given keystream, and its randomness must depend only on the keystream — never on the data.** Break either half and the inverse silently stops being an inverse.
 
 This is the contract the entire library rests on. gcgen's validation, the allow-list registry, and the silent-no-op warning all exist to protect it.
+
+---
+
+### Notes on what I could not verify
+
+`gcgen_templates.hpp` was truncated at the `kTplFiles` template, so the file-processor and socket-demo internals are described from `gcgen.cpp`'s usage and the visible template prefixes, not from a full read. If you paste the remainder of that file, I can tighten §20.3 and add a socket-protocol section. Everything else in this manual is based on the complete `gcgen.cpp` and the visible templates.
