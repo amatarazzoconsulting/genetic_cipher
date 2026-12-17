@@ -1843,10 +1843,8 @@ Every byte is uniformly distributed across `0x00`–`0xFF`. No ASCII structure s
 
 ## What the hexdump shows
 
-- **Offset 0x0000–0x01FF** is the first stage of `stealth_growth` output. The bytes are not random from the keystream alone — they are the result of the full pipeline (mode stack, pool, `review byte`, cascade) running over the padded 4096-byte plaintext, then expanded. The first block is dense with high-entropy bytes because the pipeline has finished by the time `stealth_growth` runs.
-- **Offset 0x1862–0x1999** is the tail of the expanded output. `stealth_growth` appends `ceil(P × percent / 100)` bytes derived from the keystream and the existing ciphertext, so the tail is not a function of just the last plaintext block. A change anywhere in the input changes every byte of the tail.
 - **The absence of structure** is the goal. The plaintext had long runs of spaces and common letters; the ciphertext has neither. A `strings` scan finds nothing.
-
+- stealth_growth distributes bytes evenly across entire expansion using a blend. the expansion occurs using random data, new data is blended on top of using bitwise operations. 
 If you want to see the intermediate stages, run the pipeline with `--target tests` and inspect `everything_v2_stats.jsonl`, or instrument the generated `_core.hpp` with a dump after each stage. The cipher does not expose per-stage output through the public API; the round-trip is the only contract.
 
 ---
