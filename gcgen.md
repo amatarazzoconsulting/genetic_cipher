@@ -228,8 +228,15 @@ cipher <name>
         <op>
 
 pool <name>
+    selection <random|round_robin|shuffle_cycle|weighted_random|sequence>
+    rotation <forward|reverse|ping_pong|random_permutation>
+    traversal <select_one_leaf|all_leaves|depth_first|breadth_first>
+    phase <at_leaf>
+    scope <per_message|per_round>
     run    <min> <max>
-    member <cipher-name>    # repeatable
+    sequence <zero-based-index> ...
+    weights <positive-weight> ...
+    member <cipher-name> [weight <positive-integer>]  # repeatable
 
 pipeline
     width <width>
@@ -274,7 +281,7 @@ You may also write any integer `1`–`64` or `128` directly (e.g. `width 13`). W
       percent 35
   ```
 - **`stealth_growth` accepts `percent`** as a sibling line.
-- **`pool` accepts `run` and `member`** in any order. A `seed` line is warned and ignored — the seed is now a runtime argument of `gc_pool_encrypt` / `gc_pool_decrypt`.
+- **`pool` accepts execution-policy directives** in addition to the legacy `run` and `member` lines. See §12.2 for the complete syntax, values, examples, and limitations. A `seed` line is warned and ignored — the seed is now a runtime argument of `gc_pool_encrypt` / `gc_pool_decrypt`.
 - **`params` accepts `u64`, `u32`, `bool`, `text`, `bytes`** with `required` or `default <value>`.
 
 ### Reserved words
@@ -710,20 +717,114 @@ cipher drift
 
 A `cipher` is a complete `GeneticCipherT` instantiation. It may override any setting; its pipeline is independent of the top-level pipeline. The emitter produces `using drift_t = gc::GeneticCipherT<...>;` and `drift_settings()`.
 
-### 12.2 Declaring a pool
+### 12.2 Declaring a pool and choosing its execution policy
 
-```
+A pool is a list of named cipher leaves. The original form remains supported and retains its legacy behavior:
+
+```gc
 pool dusk
-    run  2 6
+    run 2 6
     member drift
     member weave
 ```
 
-A `pool` holds one or more cipher members. At runtime, the **caller** supplies `rounds` and `seed` to `gc_pool_encrypt` / `gc_pool_decrypt`. The schedule is derived from `(seed, rounds, lo, hi, N)` by SHAKE256 and is data-independent, so decryption regenerates it identically.
+The caller supplies `rounds` and `seed` to `gc_pool_encrypt` / `gc_pool_decrypt`. The generated scheduler derives a deterministic schedule from the pool seed, round count, run bounds, policy values, sequence, and weights. The schedule does not depend on plaintext or ciphertext. Encryption executes the schedule forward; decryption regenerates the same schedule and executes its steps in reverse. Each scheduled application receives a distinct round/member key context.
 
-Each round has its own key context — `(pool seed, round index, member index)` is folded into the API seed — so repeating a member never repeats a keystream. The schedule generator draws a member position and a run length in `[lo, hi]`, repeating until `rounds` steps are filled. Forward applies the schedule in order; decrypt walks it backwards.
+#### Pool directives
 
-A `seed` line in the pool block is warned and ignored: the seed is now a runtime argument.
+| Directive | Accepted values / form | Behavior |
+|---|---|---|
+| `selection` | `random`, `round_robin`, `shuffle_cycle`, `weighted_random`, `sequence` | Selects a member for each scheduled run. Default: `random`. |
+| `rotation` | `forward`, `reverse`, `ping_pong`, `random_permutation` | Controls the member order used by round-robin, cycle, and all-leaf scheduling. Default: `forward`. |
+| `traversal` | `select_one_leaf`, `all_leaves`, `depth_first`, `breadth_first` | `select_one_leaf` uses the selection policy. The other values visit the flat member list in its scheduled order. Default: `select_one_leaf`. |
+| `phase` | `at_leaf` | The only phase supported by the current flat pool generator. Default: `at_leaf`. |
+| `scope` | `per_message`, `per_round` | `per_message` uses the configured run range; `per_round` schedules one member application per round. Default: `per_message`. |
+| `run` | `run <min> <max>` | Inclusive range for consecutive applications of the selected member. Both values must be positive and `max >= min`. |
+| `sequence` | `sequence <index> [index ...]` | Explicit zero-based member indexes; required with `selection sequence`. |
+| `weights` | `weights <positive-int> [positive-int ...]` | One positive weight per member; required with `selection weighted_random`. |
+| `member` | `member <cipher> [weight <positive-int>]` | Adds a cipher leaf. Optional inline weights must be supplied consistently for every member if using this form. |
+
+Member indexes are zero-based and follow declaration order. The number of weights must equal the number of members. Sequence indexes must be within the member list. The compiler validates these conditions before code generation.
+
+#### Selection examples
+
+Random selection is the default. A round-robin pool visits each member in order, wrapping when it reaches the end:
+
+```gc
+pool rotating
+    selection round_robin
+    rotation forward
+    traversal select_one_leaf
+    scope per_message
+    run 1 2
+    member drift
+    member weave
+    member fold
+```
+
+A weighted pool chooses members proportionally to their positive integer weights:
+
+```gc
+pool weighted
+    selection weighted_random
+    traversal select_one_leaf
+    scope per_message
+    run 1 3
+    member cipher_a weight 1
+    member cipher_b weight 5
+    member cipher_c weight 10
+```
+
+The equivalent separate weight-list form is:
+
+```gc
+pool weighted
+    selection weighted_random
+    weights 1 5 10
+    member cipher_a
+    member cipher_b
+    member cipher_c
+```
+
+An explicit sequence repeatedly follows the listed member indexes:
+
+```gc
+pool ordered
+    selection sequence
+    sequence 2 0 1 1
+    run 1 1
+    member cipher_a
+    member cipher_b
+    member cipher_c
+```
+
+To visit all configured members rather than select one, use an all-leaf traversal. `rotation` determines the visit order:
+
+```gc
+pool reverse_all
+    traversal all_leaves
+    rotation reverse
+    run 1 1
+    member cipher_a
+    member cipher_b
+    member cipher_c
+```
+
+`ping_pong` builds a forward-then-reverse order (without repeating the endpoints); `random_permutation` shuffles the member order deterministically from the supplied seed. `shuffle_cycle` selects from a shuffled cycle. The generated schedule is reproducible when the same pool, seed, rounds, and configuration are used.
+
+#### Compatibility and current limitations
+
+- Existing pool blocks containing only `run` and `member` remain valid. The defaults are `selection random`, `rotation forward`, `traversal select_one_leaf`, `phase at_leaf`, and `scope per_message`.
+- The `.gc` pool representation currently accepts **cipher leaves only**. `member <pool-name>` is not supported; nested pool graphs are not generated.
+- `depth_first` and `breadth_first` are accepted traversal names, but with a flat list of cipher leaves they currently behave as ordered all-leaf traversal. They do not imply recursive tree traversal.
+- `phase on_descent`, `on_return`, and `descent_and_return` are recognized as names but rejected during validation because the generated `.gc` pool has no nested pool nodes. Use `phase at_leaf`.
+- `scope per_chunk` and `continuous` are recognized as names but rejected during validation because the generated C ABI does not persist schedule state across calls. Use `per_message` or `per_round`.
+- All-leaf traversal uses `rotation` to order members. The compiler rejects combining an all-leaf traversal with a non-default `selection` policy.
+- `selection sequence` requires a `sequence` directive. `weights` are valid only with `selection weighted_random`; the weight count must match the member count and every weight must be positive.
+
+These checks are deliberate: unsupported nested traversal and persistent scheduling are rejected rather than silently approximated.
+
+A `seed` line inside a pool block is warned and ignored. The seed is a runtime argument to `gc_pool_encrypt` / `gc_pool_decrypt`, not a compile-time pool property.
 
 ### 12.3 Referencing a pool or cipher
 
