@@ -27,6 +27,9 @@ cl /std:c++20 /O2 main.cpp ws2_32.lib libcrypto.lib
 
 ## 3. Core Concepts
 
+- [Pool execution policies](pool_execution_policies.md) — `.gc` pool syntax, selection, rotation, traversal, scheduling scope, and C++ policy differences.
+
+
 ### 3.1 The Container (`container_t`)
 Data is stored in a `container_t`, a high-performance linked list of `node_t` blocks. 
 - **Packed Bitstream**: Storage is strictly MSB-first packed bits. 
