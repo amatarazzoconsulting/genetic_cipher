@@ -1,5 +1,7 @@
 # `genetic_cipher` — README
 
+> **`.gc` language reference:** see [`gcgen.md`](gcgen.md) for the complete grammar, including pool selection, rotation, traversal, run length, sequence, weights, and the current nested-pool limitations.
+
 A post-quantum envelope and deterministic-mixing cipher toolkit. Three layers:
 
 1. **`pqc_crypto.hpp`** — ML-KEM-1024 key encapsulation, ML-DSA-87 signatures, HKDF-SHA384, AES-256-GCM, ChaCha20-Poly1305. OpenSSL 3.5+ EVP integration. **The only layer that provides authenticated confidentiality.**
