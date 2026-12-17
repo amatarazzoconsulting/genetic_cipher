@@ -4280,9 +4280,44 @@ template<typename M, BitMode B, typename... O>
 struct is_genetic_cipher<GeneticCipherT<M, B, O...>> : std::true_type {};
 
 template<typename... Ciphers> struct Pool;                    // forward
+template<typename Policy, typename... Ciphers> struct PoolWith;
+
+enum class PoolSelection : uint8_t {
+    RandomOne, RoundRobin, ShuffleCycle, WeightedRandom, Sequence
+};
+enum class PoolTraversal : uint8_t {
+    SelectOneLeaf, VisitAllLeaves, DepthFirst, BreadthFirst
+};
+enum class PoolRotation : uint8_t {
+    Forward, Reverse, PingPong, RandomPermutation
+};
+enum class PoolPhase : uint8_t {
+    OnDescent, AtLeaf, OnReturn, DescentAndReturn
+};
+enum class PoolScheduleScope : uint8_t {
+    PerMessage, PerChunk, PerRound, Continuous
+};
+
+template<PoolSelection Selection = PoolSelection::RandomOne,
+         PoolTraversal Traversal = PoolTraversal::SelectOneLeaf,
+         PoolRotation Rotation = PoolRotation::Forward,
+         PoolPhase Phase = PoolPhase::AtLeaf>
+struct PoolExecutionPolicy {
+    static constexpr PoolSelection selection = Selection;
+    static constexpr PoolTraversal traversal = Traversal;
+    static constexpr PoolRotation rotation = Rotation;
+    static constexpr PoolPhase phase = Phase;
+    static constexpr size_t sequence_size = 0;
+    static constexpr size_t weight_count = 0;
+    inline static constexpr std::array<size_t, 0> sequence{};
+    inline static constexpr std::array<uint32_t, 0> weights{};
+};
+
+struct default_pool_execution_policy : PoolExecutionPolicy<> {};
 
 template<typename T> struct is_pool : std::false_type {};
 template<typename... C> struct is_pool<Pool<C...>> : std::true_type {};
+template<typename Policy, typename... C> struct is_pool<PoolWith<Policy, C...>> : std::true_type {};
 
 template<typename T> struct is_pool_member
     : std::bool_constant<is_genetic_cipher<T>::value || is_pool<T>::value> {};
@@ -4295,6 +4330,18 @@ struct Pool {
                   "Pool members must be GeneticCipher instantiations or nested Pools");
     static constexpr size_t count = sizeof...(Ciphers);
     using members = std::tuple<Ciphers...>;
+    using policy = default_pool_execution_policy;
+};
+
+// Policy-controlled counterpart; Pool<> remains source-compatible.
+template<typename Policy, typename... Ciphers>
+struct PoolWith {
+    static_assert(sizeof...(Ciphers) > 0, "PoolWith needs at least one member");
+    static_assert((is_pool_member<Ciphers>::value && ...),
+                  "PoolWith members must be GeneticCipher instantiations or nested Pools");
+    static constexpr size_t count = sizeof...(Ciphers);
+    using members = std::tuple<Ciphers...>;
+    using policy = Policy;
 };
 
 // ---- partition the Operations pack into stages -----------------------------
@@ -4977,6 +5024,251 @@ private:
             dispatch_pool<P, I + 1>(data, selected, inverse, salt);
         } else {
             throw std::logic_error("Pool: member index out of range");
+        }
+    }
+
+
+
+    template<typename P, size_t I = 0>
+    void dispatch_pool_member(container_t& data, size_t selected,
+                              bool inverse, uint64_t salt, bool force_all = false) {
+        if constexpr (I < std::tuple_size_v<typename P::members>) {
+            if (I == selected) {
+                using M = std::tuple_element_t<I, typename P::members>;
+                const uint64_t member_salt =
+                    salt ^ (0xD6E8FEB86659FD93ULL * (I + 1));
+                if constexpr (is_pool<M>::value) {
+                    if (force_all)
+                        dispatch_pool_all<M>(data, inverse, member_salt);
+                    else
+                        dispatch_pool_policy<M>(data, inverse, member_salt);
+                } else {
+                    run_nested_cipher<M>(data, inverse, member_salt);
+                }
+                return;
+            }
+            dispatch_pool_member<P, I + 1>(data, selected, inverse, salt);
+        } else {
+            throw std::logic_error("Pool: member index out of range");
+        }
+    }
+
+    template<typename P, size_t I>
+    static constexpr bool pool_member_is_nested =
+        is_pool<std::tuple_element_t<I, typename P::members>>::value;
+
+
+
+    template<typename P>
+    void dispatch_pool_all(container_t& data, bool inverse, uint64_t salt) {
+        constexpr size_t count = P::count;
+        using Policy = typename P::policy;
+        std::vector<size_t> order(count);
+        std::iota(order.begin(), order.end(), size_t(0));
+        std::mt19937_64 rng(salt ^ 0xA0761D6478BD642FULL);
+        if constexpr (Policy::rotation == PoolRotation::Reverse) {
+            std::reverse(order.begin(), order.end());
+        } else if constexpr (Policy::rotation == PoolRotation::PingPong) {
+            if (count > 2)
+                for (size_t i = count - 1; i-- > 1;) order.push_back(i);
+        } else if constexpr (Policy::rotation == PoolRotation::RandomPermutation) {
+            for (size_t i = count; i > 1; --i) {
+                const size_t j = static_cast<size_t>(rng() % i);
+                std::swap(order[i - 1], order[j]);
+            }
+        }
+        std::vector<size_t> nested, leaves, events;
+        for (size_t idx : order) {
+            bool is_nested = false;
+            [&]<size_t... Is>(std::index_sequence<Is...>) {
+                ((idx == Is ? is_nested = pool_member_is_nested<P, Is> : false), ...);
+            }(std::make_index_sequence<count>{});
+            (is_nested ? nested : leaves).push_back(idx);
+        }
+        if constexpr (Policy::phase == PoolPhase::OnDescent) {
+            events = nested; events.insert(events.end(), leaves.begin(), leaves.end());
+        } else if constexpr (Policy::phase == PoolPhase::OnReturn) {
+            events = leaves; events.insert(events.end(), nested.begin(), nested.end());
+        } else if constexpr (Policy::phase == PoolPhase::DescentAndReturn) {
+            events = nested; events.insert(events.end(), leaves.begin(), leaves.end());
+            events.insert(events.end(), nested.begin(), nested.end());
+        } else {
+            events = order;
+        }
+        if (inverse) std::reverse(events.begin(), events.end());
+        for (size_t idx : events)
+            dispatch_pool_member<P>(data, idx, inverse, salt, true);
+    }
+
+    struct breadth_node {
+        std::function<void(std::vector<breadth_node>&,
+                           std::vector<std::function<void()>>&)> expand;
+    };
+
+    template<typename P>
+    void collect_breadth_level(container_t& data, bool inverse, uint64_t salt,
+                               std::vector<breadth_node>& next,
+                               std::vector<std::function<void()>>& leaves) {
+        constexpr size_t count = P::count;
+        using Policy = typename P::policy;
+        std::vector<size_t> order(count);
+        std::iota(order.begin(), order.end(), size_t(0));
+        if constexpr (Policy::rotation == PoolRotation::Reverse) {
+            std::reverse(order.begin(), order.end());
+        } else if constexpr (Policy::rotation == PoolRotation::PingPong) {
+            if (count > 2)
+                for (size_t i = count - 1; i-- > 1;) order.push_back(i);
+        } else if constexpr (Policy::rotation == PoolRotation::RandomPermutation) {
+            std::mt19937_64 rng(salt ^ 0xE7037ED1A0B428DBULL);
+            for (size_t i = count; i > 1; --i) {
+                const size_t j = static_cast<size_t>(rng() % i);
+                std::swap(order[i - 1], order[j]);
+            }
+        }
+
+        auto add_member = [&]<size_t I>() {
+            using M = std::tuple_element_t<I, typename P::members>;
+            const uint64_t member_salt =
+                salt ^ (0xD6E8FEB86659FD93ULL * (I + 1));
+            if constexpr (is_pool<M>::value) {
+                next.push_back(breadth_node{
+                    [this, &data, inverse, member_salt](
+                        std::vector<breadth_node>& next_level,
+                        std::vector<std::function<void()>>& leaf_level) {
+                        collect_breadth_level<M>(data, inverse, member_salt,
+                                                 next_level, leaf_level);
+                    }});
+            } else {
+                leaves.emplace_back([this, &data, inverse, member_salt] {
+                    run_nested_cipher<M>(data, inverse, member_salt);
+                });
+            }
+        };
+        for (size_t idx : order) {
+            [&]<size_t... Is>(std::index_sequence<Is...>) {
+                ((idx == Is ? (add_member.template operator()<Is>(), 0) : 0), ...);
+            }(std::make_index_sequence<count>{});
+        }
+    }
+
+    template<typename P>
+    void dispatch_breadth_first(container_t& data, bool inverse, uint64_t salt) {
+        using Policy = typename P::policy;
+        std::vector<std::function<void()>> schedule;
+        breadth_node root{
+            [this, &data, inverse, salt](
+                std::vector<breadth_node>& next,
+                std::vector<std::function<void()>>& leaves) {
+                collect_breadth_level<P>(data, inverse, salt, next, leaves);
+            }};
+        std::function<void(std::vector<breadth_node>)> build =
+            [&](std::vector<breadth_node> frontier) {
+                if (frontier.empty()) return;
+                std::vector<breadth_node> next;
+                std::vector<std::function<void()>> leaves;
+                for (auto& node : frontier) node.expand(next, leaves);
+                auto descend = [&] { build(next); };
+                auto emit_leaves = [&] {
+                    schedule.insert(schedule.end(), leaves.begin(), leaves.end());
+                };
+                if constexpr (Policy::phase == PoolPhase::OnDescent) {
+                    descend(); emit_leaves();
+                } else if constexpr (Policy::phase == PoolPhase::DescentAndReturn) {
+                    descend(); emit_leaves(); descend();
+                } else {
+                    emit_leaves(); descend();
+                }
+            };
+        std::vector<breadth_node> frontier;
+        frontier.push_back(std::move(root));
+        build(std::move(frontier));
+        if (inverse) std::reverse(schedule.begin(), schedule.end());
+        for (auto& event : schedule) event();
+    }
+
+    template<typename P>
+    void dispatch_pool_policy(container_t& data, bool inverse, uint64_t salt) {
+        using Policy = typename P::policy;
+        constexpr size_t count = P::count;
+        // Policy schedules are derived from the operation salt, not the shared
+        // pipeline PRNG. This makes repeated nested traversals replayable in
+        // exact reverse order without consuming random values at execution time.
+        std::mt19937_64 schedule_rng(salt ^ 0xA0761D6478BD642FULL);
+        if constexpr (Policy::traversal == PoolTraversal::BreadthFirst) {
+            dispatch_breadth_first<P>(data, inverse, salt);
+        } else if constexpr (Policy::traversal == PoolTraversal::SelectOneLeaf) {
+            static_assert(Policy::selection != PoolSelection::RoundRobin,
+                "RoundRobin is stateful; use genetic_pool_t::selection(RoundRobin)");
+            static_assert(Policy::selection != PoolSelection::ShuffleCycle,
+                "ShuffleCycle requires VisitAllLeaves/DepthFirst traversal");
+            size_t selected = 0;
+            if constexpr (Policy::selection == PoolSelection::RandomOne ||
+                          Policy::selection == PoolSelection::RoundRobin) {
+                selected = static_cast<size_t>(static_cast<uint64_t>(schedule_rng() % count));
+            } else if constexpr (Policy::selection == PoolSelection::Sequence) {
+                static_assert(Policy::sequence_size > 0,
+                    "Sequence pool policy requires sequence_size and sequence");
+                const size_t n = static_cast<size_t>(schedule_rng() %
+                                                     Policy::sequence_size);
+                selected = Policy::sequence[n] % count;
+            } else if constexpr (Policy::selection == PoolSelection::WeightedRandom) {
+                static_assert(Policy::weight_count == count,
+                    "WeightedRandom pool policy requires one weight per member");
+                uint64_t total = 0;
+                for (size_t i = 0; i < count; ++i) total += Policy::weights[i];
+                if (!total) throw std::logic_error("Pool: all member weights are zero");
+                uint64_t draw = schedule_rng() % total;
+                for (size_t i = 0; i < count; ++i) {
+                    if (draw < Policy::weights[i]) { selected = i; break; }
+                    draw -= Policy::weights[i];
+                }
+            } else { // ShuffleCycle chooses a deterministic member for this invocation.
+                selected = static_cast<size_t>(static_cast<uint64_t>(schedule_rng() % count));
+            }
+            dispatch_pool_member<P>(data, selected, inverse, salt);
+        } else {
+            std::vector<size_t> order(count);
+            std::iota(order.begin(), order.end(), size_t(0));
+            if constexpr (Policy::rotation == PoolRotation::Reverse) {
+                std::reverse(order.begin(), order.end());
+            } else if constexpr (Policy::rotation == PoolRotation::PingPong) {
+                if (count > 2) {
+                    for (size_t i = count - 1; i-- > 1;) order.push_back(i);
+                }
+            } else if constexpr (Policy::rotation == PoolRotation::RandomPermutation) {
+                for (size_t i = count; i > 1; --i) {
+                    const size_t j = static_cast<size_t>(static_cast<uint64_t>(schedule_rng() % i));
+                    std::swap(order[i - 1], order[j]);
+                }
+            }
+            // Build an explicit event order. Nested pools are the descent
+            // events; direct cipher members are leaf events. Decryption reverses
+            // the complete event list, including the optional return pass.
+            std::vector<size_t> nested_events, leaf_events, events;
+            for (size_t idx : order) {
+                bool nested = false;
+                [&]<size_t... Is>(std::index_sequence<Is...>) {
+                    ((idx == Is ? nested = pool_member_is_nested<P, Is> : false), ...);
+                }(std::make_index_sequence<count>{});
+                (nested ? nested_events : leaf_events).push_back(idx);
+            }
+            if constexpr (Policy::phase == PoolPhase::OnDescent) {
+                events = nested_events;
+                events.insert(events.end(), leaf_events.begin(), leaf_events.end());
+            } else if constexpr (Policy::phase == PoolPhase::OnReturn) {
+                events = leaf_events;
+                events.insert(events.end(), nested_events.begin(), nested_events.end());
+            } else if constexpr (Policy::phase == PoolPhase::DescentAndReturn) {
+                events = nested_events;
+                events.insert(events.end(), leaf_events.begin(), leaf_events.end());
+                events.insert(events.end(), nested_events.begin(), nested_events.end());
+            } else {
+                events = order;
+            }
+            if (inverse) std::reverse(events.begin(), events.end());
+            for (size_t idx : events)
+                dispatch_pool_member<P>(data, idx, inverse,
+                    salt ^ (0xD6E8FEB86659FD93ULL * (idx + 1)), true);
         }
     }
 
@@ -7575,11 +7867,15 @@ private:
                 ++stride;
                 if (stride >= slots) stride = 1;
             }
+            // Blend every destination slot. The source payload is repeated
+            // cyclically, while the coprime stride visits every output position
+            // exactly once. The inverse uses the same slot index and mapping.
             size_t position = start;
-            for (size_t i = 0; i < payload.size(); ++i) {
+            for (size_t i = 0; i < slots; ++i) {
+                const size_t source_index = i % payload.size();
                 const unsigned shift = static_cast<unsigned>((i % 7) + 1);
                 const uint8_t keyed = static_cast<uint8_t>(
-                    payload[i] ^ key[i % key.size()]);
+                    payload[source_index] ^ key[source_index % key.size()]);
                 const uint8_t encoded = static_cast<uint8_t>(
                     std::rotl(keyed, static_cast<int>(shift)));
                 output[position] ^= encoded;
@@ -7622,14 +7918,27 @@ private:
                 if (stride >= slots) stride = 1;
             }
 
-            std::vector<uint8_t> payload(payload_size);
+            std::vector<uint8_t> payload(payload_size, 0);
+            std::vector<uint8_t> recovered(payload_size, 0);
             size_t position = start;
-            for (size_t i = 0; i < payload.size(); ++i) {
+            for (size_t i = 0; i < slots; ++i) {
+                const size_t source_index = i % payload_size;
                 const uint8_t blended = data.get_byte(position);
-                const uint8_t encoded = static_cast<uint8_t>(blended ^ noise[position]);
+                const uint8_t encoded = static_cast<uint8_t>(
+                    blended ^ noise[position]);
                 const unsigned shift = static_cast<unsigned>((i % 7) + 1);
-                payload[i] = static_cast<uint8_t>(
-                    std::rotr(encoded, static_cast<int>(shift)) ^ key[i % key.size()]);
+                const uint8_t candidate = static_cast<uint8_t>(
+                    std::rotr(encoded, static_cast<int>(shift)) ^
+                    key[source_index % key.size()]);
+
+                if (!recovered[source_index]) {
+                    payload[source_index] = candidate;
+                    recovered[source_index] = 1;
+                } else if (payload[source_index] != candidate) {
+                    throw std::runtime_error(
+                        "StealthGrowth: inconsistent repeated payload blend");
+                }
+
                 position = (position >= slots - stride)
                     ? position - (slots - stride)
                     : position + stride;
@@ -7842,9 +8151,14 @@ private:
         // and round-trip tests still passed.
         else if constexpr (is_pool<T>::value) {
             const uint64_t salt = m_prng.generate_u64();
-            const size_t k = static_cast<size_t>(
-                m_prng.generate_range_u64(0, T::count - 1));
-            dispatch_pool<T>(data, k, /*inverse=*/false, salt);
+            if constexpr (std::is_same_v<typename T::policy,
+                                         default_pool_execution_policy>) {
+                const size_t k = static_cast<size_t>(
+                    m_prng.generate_range_u64(0, T::count - 1));
+                dispatch_pool<T>(data, k, /*inverse=*/false, salt);
+            } else {
+                dispatch_pool_policy<T>(data, /*inverse=*/false, salt);
+            }
         }
         else if constexpr (is_genetic_cipher<T>::value) {
             const uint64_t salt = m_prng.generate_u64();
@@ -7947,9 +8261,14 @@ private:
         // without any recorded schedule.
         else if constexpr (is_pool<T>::value) {
             const uint64_t salt = m_prng.generate_u64();
-            const size_t k = static_cast<size_t>(
-                m_prng.generate_range_u64(0, T::count - 1));
-            dispatch_pool<T>(data, k, /*inverse=*/true, salt);
+            if constexpr (std::is_same_v<typename T::policy,
+                                         default_pool_execution_policy>) {
+                const size_t k = static_cast<size_t>(
+                    m_prng.generate_range_u64(0, T::count - 1));
+                dispatch_pool<T>(data, k, /*inverse=*/true, salt);
+            } else {
+                dispatch_pool_policy<T>(data, /*inverse=*/true, salt);
+            }
         }
         else if constexpr (is_genetic_cipher<T>::value) {
             const uint64_t salt = m_prng.generate_u64();
@@ -8676,6 +8995,14 @@ class genetic_pool_t {
     uint64_t           m_seed;
     size_t m_min_run = 1, m_max_run = 4;
     size_t m_active = 0, m_remaining = 0;
+    PoolSelection m_selection = PoolSelection::RandomOne;
+    PoolRotation m_rotation = PoolRotation::Forward;
+    PoolScheduleScope m_scope = PoolScheduleScope::PerMessage;
+    std::vector<size_t> m_sequence;
+    std::vector<uint32_t> m_weights;
+    std::vector<size_t> m_cycle;
+    size_t m_cycle_pos = 0;
+    size_t m_round_robin = 0;
 
     // The selection schedule depends on the pool's own PRNG across rounds, so it
     // must be recorded and replayed in reverse. (The in-pipeline Pool<> tag needs
@@ -8704,8 +9031,55 @@ class genetic_pool_t {
     }
 
     void select_next() {
-        m_active    = size_t(m_rng() % N);
-        m_remaining = m_min_run + size_t(m_rng() % (m_max_run - m_min_run + 1));
+        switch (m_selection) {
+        case PoolSelection::RandomOne:
+            m_active = static_cast<size_t>(m_rng() % N);
+            break;
+        case PoolSelection::RoundRobin:
+            m_active = m_round_robin++ % N;
+            break;
+        case PoolSelection::ShuffleCycle:
+            if (m_cycle_pos >= m_cycle.size()) {
+                m_cycle.resize(N);
+                std::iota(m_cycle.begin(), m_cycle.end(), size_t(0));
+                if (m_rotation == PoolRotation::Reverse) {
+                    std::reverse(m_cycle.begin(), m_cycle.end());
+                } else {
+                    std::shuffle(m_cycle.begin(), m_cycle.end(), m_rng);
+                    if (m_rotation == PoolRotation::PingPong && m_cycle.size() > 2) {
+                        for (size_t i = m_cycle.size() - 1; i-- > 1;)
+                            m_cycle.push_back(m_cycle[i]);
+                    }
+                }
+                m_cycle_pos = 0;
+            }
+            m_active = m_cycle[m_cycle_pos++];
+            break;
+        case PoolSelection::WeightedRandom: {
+            if (m_weights.size() != N)
+                throw std::logic_error("genetic_pool_t: WeightedRandom requires N weights");
+            uint64_t total = 0;
+            for (uint32_t w : m_weights) total += w;
+            if (!total) throw std::logic_error("genetic_pool_t: all weights are zero");
+            uint64_t draw = m_rng() % total;
+            m_active = 0;
+            for (size_t i = 0; i < N; ++i) {
+                if (draw < m_weights[i]) { m_active = i; break; }
+                draw -= m_weights[i];
+            }
+            break;
+        }
+        case PoolSelection::Sequence:
+            if (m_sequence.empty())
+                throw std::logic_error("genetic_pool_t: Sequence requires a non-empty sequence");
+            m_active = m_sequence[m_cycle_pos++ % m_sequence.size()] % N;
+            break;
+        }
+        if (m_scope == PoolScheduleScope::PerRound)
+            m_remaining = 1;
+        else
+            m_remaining = m_min_run +
+                static_cast<size_t>(m_rng() % (m_max_run - m_min_run + 1));
     }
 
     template<size_t I>
@@ -8741,6 +9115,35 @@ public:
         m_max_run = hi < m_min_run ? m_min_run : hi;
         return *this;
     }
+    genetic_pool_t& selection(PoolSelection mode) {
+        m_selection = mode;
+        m_cycle.clear(); m_cycle_pos = 0; m_round_robin = 0;
+        return *this;
+    }
+    genetic_pool_t& rotation(PoolRotation mode) {
+        m_rotation = mode;
+        m_cycle.clear(); m_cycle_pos = 0;
+        return *this;
+    }
+    genetic_pool_t& schedule_scope(PoolScheduleScope scope) {
+        m_scope = scope;
+        return *this;
+    }
+    genetic_pool_t& sequence(std::vector<size_t> members) {
+        for (size_t i : members)
+            if (i >= N) throw std::out_of_range("genetic_pool_t: sequence member out of range");
+        m_sequence = std::move(members);
+        m_selection = PoolSelection::Sequence;
+        m_cycle_pos = 0;
+        return *this;
+    }
+    genetic_pool_t& weights(std::vector<uint32_t> values) {
+        if (values.size() != N)
+            throw std::invalid_argument("genetic_pool_t: weights must match pool size");
+        m_weights = std::move(values);
+        m_selection = PoolSelection::WeightedRandom;
+        return *this;
+    }
     genetic_pool_t& passwords(const std::string& pw, const std::string& ep) {
         seed_all(pw, ep, std::make_index_sequence<N>{});
         return *this;
@@ -8752,11 +9155,21 @@ public:
         m_data.copy_from(src);
         m_rng.seed(m_seed);
         m_active = 0; m_remaining = 0;
+        m_cycle.clear(); m_cycle_pos = 0; m_round_robin = 0;
     }
     container_t extract() const { return m_data.clone(); }
 
     void encrypt(size_t rounds) {
-        m_history.clear();
+        if (m_scope == PoolScheduleScope::PerMessage) {
+            m_history.clear();
+            m_rng.seed(m_seed);
+            m_active = 0; m_remaining = 0;
+            m_cycle.clear(); m_cycle_pos = 0; m_round_robin = 0;
+        } else if (m_scope == PoolScheduleScope::PerChunk) {
+            // Preserve the accumulated history and selection stream, but start
+            // this chunk with a fresh run selection.
+            m_remaining = 0;
+        }
         size_t done = 0;
         while (done < rounds) {
             if (!m_remaining) select_next();
