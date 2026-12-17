@@ -1,0 +1,42 @@
+/* pool_policies.gc — deterministic pool selection and traversal examples */
+component pool_policy_demo
+    version 1.0.0
+    prng CryptographicPRNG
+
+targets
+    shared
+
+cipher fast
+    pipeline
+        width byte
+        shuffle
+        mix
+
+cipher deep
+    pipeline
+        width word16
+        arith_add
+        arith_mul
+
+cipher alternate
+    pipeline
+        width byte
+        scatter
+        diffuse
+
+# The pool is a separate generated API (gc_pool_encrypt/decrypt), not a stage
+# embedded in pipeline_t. Member indexes are zero-based in declaration order.
+pool primary
+    selection weighted_random
+    rotation random_permutation
+    traversal select_one_leaf
+    scope per_message
+    run 1 4
+    member fast weight 1
+    member deep weight 5
+    member alternate weight 2
+
+pipeline
+    width byte
+    shuffle
+    diffuse
