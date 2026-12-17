@@ -128,16 +128,56 @@ struct gc_pool_t {
     static constexpr size_t kIdx[N] = {Idx...};
     struct step { size_t pos; uint64_t round; };
 
-    static std::vector<step> schedule(uint64_t seed, size_t rounds, size_t lo, size_t hi) {
+    static std::vector<step> schedule(uint64_t seed, size_t rounds, size_t lo, size_t hi,
+                                      int selection, int rotation, int traversal, int scope,
+                                      const std::vector<size_t>& sequence,
+                                      const std::vector<uint32_t>& weights) {
+        if (!rounds || !lo || hi < lo) throw std::runtime_error("invalid pool run range/round count");
+        if (selection == 3 && weights.size() != N) throw std::runtime_error("weighted_random requires one weight per member");
+        if (selection == 4 && sequence.empty()) throw std::runtime_error("sequence selection requires a non-empty sequence");
         genetic_seed::Shake256 h;
-        h.absorb_field(std::string_view("gcgen/pool-schedule/v1"));
-        h.absorb_u64(seed); h.absorb_u64(N); h.absorb_u64(lo); h.absorb_u64(hi);
-        auto draw = [&h](uint64_t n) { uint8_t b[8]; h.squeeze(b, 8); return get64(b) % n; };
-        std::vector<step> out; uint64_t r = 0;
+        h.absorb_field(std::string_view("gcgen/pool-schedule/v2"));
+        h.absorb_u64(seed); h.absorb_u64(rounds); h.absorb_u64(N);
+        h.absorb_u64(lo); h.absorb_u64(hi); h.absorb_u64(uint64_t(selection));
+        h.absorb_u64(uint64_t(rotation)); h.absorb_u64(uint64_t(traversal)); h.absorb_u64(uint64_t(scope));
+        for (size_t v : sequence) h.absorb_u64(v);
+        for (uint32_t v : weights) h.absorb_u64(v);
+        auto draw = [&h](uint64_t n) { uint8_t b[8]; h.squeeze(b, 8); return n ? get64(b) % n : 0; };
+
+        std::vector<size_t> order(N);
+        std::iota(order.begin(), order.end(), size_t(0));
+        if (rotation == 1) std::reverse(order.begin(), order.end());
+        else if (rotation == 2 && N > 2) {
+            for (size_t i = N - 1; i-- > 1;) order.push_back(i);
+        } else if (rotation == 3 || selection == 2) {
+            for (size_t i = order.size(); i > 1; --i) std::swap(order[i - 1], order[size_t(draw(i))]);
+        }
+
+        std::vector<step> out; out.reserve(rounds);
+        size_t cursor = 0, rr = 0; uint64_t round_id = 0;
         while (out.size() < rounds) {
-            const size_t pos = size_t(draw(N));
-            const size_t run = lo + size_t(draw(hi - lo + 1));
-            for (size_t j = 0; j < run && out.size() < rounds; ++j) out.push_back({pos, r++});
+            size_t pos = 0;
+            if (traversal != 0) {
+                pos = order[cursor++ % order.size()];
+            } else {
+                switch (selection) {
+                case 0: pos = size_t(draw(N)); break;                         // random
+                case 1: pos = order[rr++ % order.size()]; break;              // round robin in rotated order
+                case 2: pos = order[cursor++ % order.size()]; break;          // shuffle cycle
+                case 3: {
+                    uint64_t total = 0; for (uint32_t w : weights) total += w;
+                    if (!total) throw std::runtime_error("weighted_random weights sum to zero");
+                    uint64_t pick = draw(total); pos = 0;
+                    for (; pos < N; ++pos) { if (pick < weights[pos]) break; pick -= weights[pos]; }
+                    if (pos == N) pos = N - 1;
+                    break;
+                }
+                case 4: pos = sequence[cursor++ % sequence.size()]; break;
+                default: throw std::runtime_error("unknown pool selection policy");
+                }
+            }
+            const size_t run = scope == 1 ? 1 : lo + size_t(draw(hi - lo + 1));
+            for (size_t j = 0; j < run && out.size() < rounds; ++j) out.push_back({pos, round_id++});
         }
         return out;
     }
@@ -159,11 +199,13 @@ struct gc_pool_t {
                          const creds& k, uint64_t seed, uint64_t round, bool fwd) {
         using Fn = void (*)(gc::container_t&, const creds&, uint64_t, uint64_t, bool);
         static constexpr Fn table[] = {&run<Ps>...};
+        if (pos >= N) throw std::runtime_error("pool schedule member index out of range");
         table[pos](d, k, seed, round, fwd);
     }
     static void apply(gc::container_t& d, const creds& k, uint64_t seed, size_t rounds,
-                      size_t lo, size_t hi, bool fwd) {
-        const auto s = schedule(seed, rounds, lo, hi);
+                      size_t lo, size_t hi, int selection, int rotation, int traversal, int scope,
+                      const std::vector<size_t>& sequence, const std::vector<uint32_t>& weights, bool fwd) {
+        const auto s = schedule(seed, rounds, lo, hi, selection, rotation, traversal, scope, sequence, weights);
         if (fwd) { for (const auto& st : s) dispatch(std::make_index_sequence<N>{}, st.pos, d, k, seed, st.round, true); }
         else { for (size_t i = s.size(); i-- > 0;) dispatch(std::make_index_sequence<N>{}, s[i].pos, d, k, seed, s[i].round, false); }
     }
@@ -171,13 +213,15 @@ struct gc_pool_t {
 
 template<class Pool>
 inline bytes pool_run(const creds& k, uint64_t seed, size_t rounds, size_t lo, size_t hi,
+                      int selection, int rotation, int traversal, int scope,
+                      const std::vector<size_t>& sequence, const std::vector<uint32_t>& weights,
                       const bytes& in, bool fwd) {
     if (in.empty()) throw std::runtime_error("empty input");
     if (rounds == 0) throw std::runtime_error("pool rounds must be >= 1");
     gc::container_t c(kContainerChunk, @MODE@);
     if (fwd) { const bytes f = frame(in); c.append_bytes(f.data(), f.size()); }
     else c.append_bytes(in.data(), in.size());
-    Pool::apply(c, k, seed, rounds, lo, hi, fwd);
+    Pool::apply(c, k, seed, rounds, lo, hi, selection, rotation, traversal, scope, sequence, weights, fwd);
     bytes out = c.to_bytes();
     return fwd ? out : unframe(out);
 }
