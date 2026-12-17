@@ -186,7 +186,16 @@ struct node { std::string name; std::vector<std::string> grain, mixers;
               std::map<std::string, std::string> params; size_t line = 0; };
 struct pipeline_def { std::string width = "byte"; std::vector<std::string> modes; std::vector<node> ops; };
 struct cipher_def { std::string name; pipeline_def pipe; std::map<std::string, std::string> settings; size_t line = 0; };
-struct pool_def { std::string name; size_t lo = 1, hi = 4; std::vector<std::string> members; size_t line = 0; };
+struct pool_def {
+    std::string name;
+    size_t lo = 1, hi = 4;
+    std::string selection = "random", rotation = "forward";
+    std::string traversal = "select_one_leaf", phase = "at_leaf", scope = "per_message";
+    std::vector<size_t> sequence;
+    std::vector<uint32_t> weights;
+    std::vector<std::string> members;
+    size_t line = 0;
+};
 struct param_def { std::string name, kind, def; bool required = false; };
 struct spec {
     std::string comment, name = "component", version = "1.0.0", prng = "CryptographicPRNG";
@@ -287,7 +296,7 @@ static spec parse(const std::string& text) {
                 stack.push_back({0, "cipher", kNoOp});
             } else if (head == "pool") {
                 if (w.size() < 2) throw err("pool needs a name");
-                sp.pools.push_back({w[1], 1, 4, {}, lineno});
+                pool_def pd; pd.name = w[1]; pd.line = lineno; sp.pools.push_back(std::move(pd));
                 stack.push_back({0, "pool", kNoOp});
             } else if (head == "build" || head == "targets" || head == "declares" || head == "settings" || head == "params") {
                 stack.push_back({0, head, kNoOp});
@@ -340,9 +349,31 @@ static spec parse(const std::string& text) {
             else if (head == "run") {
                 if (w.size() < 3) throw err("run needs min and max");
                 p.lo = to_size(w[1], lineno, "run min"); p.hi = to_size(w[2], lineno, "run max");
+            } else if (head == "selection" || head == "rotation" || head == "traversal" || head == "phase" || head == "scope") {
+                if (w.size() != 2) throw err(head + " needs exactly one value");
+                if (head == "selection") p.selection = w[1];
+                else if (head == "rotation") p.rotation = w[1];
+                else if (head == "traversal") p.traversal = w[1];
+                else if (head == "phase") p.phase = w[1];
+                else p.scope = w[1];
+            } else if (head == "sequence") {
+                if (w.size() < 2) throw err("sequence needs one or more member indexes (zero-based)");
+                for (size_t i = 1; i < w.size(); ++i) p.sequence.push_back(to_size(w[i], lineno, "sequence index"));
+            } else if (head == "weights") {
+                if (w.size() < 2) throw err("weights needs one positive weight per member");
+                for (size_t i = 1; i < w.size(); ++i) {
+                    const size_t v = to_size(w[i], lineno, "member weight");
+                    if (v > UINT32_MAX) throw err("member weight exceeds uint32 range");
+                    p.weights.push_back(uint32_t(v));
+                }
             } else if (head == "member") {
                 if (w.size() < 2) throw err("member needs a cipher name");
                 p.members.push_back(w[1]);
+                if (w.size() == 4 && w[2] == "weight") {
+                    const size_t v = to_size(w[3], lineno, "member weight");
+                    if (v > UINT32_MAX) throw err("member weight exceeds uint32 range");
+                    p.weights.push_back(uint32_t(v));
+                } else if (w.size() != 2) throw err("member syntax: member <cipher> [weight <positive-integer>]");
             } else throw err("unknown pool key '" + head + "'");
         } else if (section == "pipeline" || section == "cpipeline") {
             pipeline_def& pipe = (section == "cpipeline") ? sp.ciphers.back().pipe : sp.pipeline;
@@ -469,6 +500,29 @@ static void validate(const spec& sp) {
         if (!pnames.insert(p.name).second) throw parse_error("duplicate pool '" + p.name + "'");
         if (p.members.empty()) throw parse_error("line " + std::to_string(p.line) + ": pool '" + p.name + "' has no members");
         if (p.lo < 1 || p.hi < p.lo) throw parse_error("pool '" + p.name + "': bad run range");
+        const std::set<std::string> selections = {"random", "round_robin", "shuffle_cycle", "weighted_random", "sequence"};
+        const std::set<std::string> rotations = {"forward", "reverse", "ping_pong", "random_permutation"};
+        const std::set<std::string> traversals = {"select_one_leaf", "all_leaves", "depth_first", "breadth_first"};
+        const std::set<std::string> phases = {"at_leaf", "on_descent", "on_return", "descent_and_return"};
+        const std::set<std::string> scopes = {"per_message", "per_round", "per_chunk", "continuous"};
+        if (!selections.count(p.selection)) throw parse_error("pool '" + p.name + "': unknown selection '" + p.selection + "'");
+        if (!rotations.count(p.rotation)) throw parse_error("pool '" + p.name + "': unknown rotation '" + p.rotation + "'");
+        if (!traversals.count(p.traversal)) throw parse_error("pool '" + p.name + "': unknown traversal '" + p.traversal + "'");
+        if (!phases.count(p.phase)) throw parse_error("pool '" + p.name + "': unknown phase '" + p.phase + "'");
+        if (!scopes.count(p.scope)) throw parse_error("pool '" + p.name + "': unknown scope '" + p.scope + "'");
+        if (p.scope == "per_chunk" || p.scope == "continuous")
+            throw parse_error("pool '" + p.name + "': scope '" + p.scope + "' requires stateful cross-call schedule storage; generated C ABI currently supports per_message and per_round");
+        if (p.phase != "at_leaf")
+            throw parse_error("pool '" + p.name + "': phase '" + p.phase + "' requires nested pool members; this gcgen version accepts cipher leaves only");
+        if (p.traversal != "select_one_leaf" && p.selection != "random")
+            throw parse_error("pool '" + p.name + "': all-leaf traversal uses rotation; selection must be random (default)");
+        if (p.selection == "sequence" && p.sequence.empty()) throw parse_error("pool '" + p.name + "': selection sequence requires 'sequence <zero-based indexes...>'");
+        if (p.selection != "sequence" && !p.sequence.empty()) throw parse_error("pool '" + p.name + "': sequence directive requires selection sequence");
+        if (p.selection == "weighted_random" && p.weights.empty()) throw parse_error("pool '" + p.name + "': weighted_random requires weights");
+        if (!p.weights.empty() && p.weights.size() != p.members.size()) throw parse_error("pool '" + p.name + "': weights count must equal member count");
+        if (p.selection != "weighted_random" && !p.weights.empty()) throw parse_error("pool '" + p.name + "': weights require selection weighted_random");
+        for (uint32_t w : p.weights) if (!w) throw parse_error("pool '" + p.name + "': weights must be positive");
+        for (size_t index : p.sequence) if (index >= p.members.size()) throw parse_error("pool '" + p.name + "': sequence index " + std::to_string(index) + " is outside member list");
         for (const auto& m : p.members) {
             const cipher_def* found = nullptr;
             for (const auto& c : sp.ciphers) if (c.name == m) found = &c;
@@ -680,8 +734,15 @@ static std::string emit_component(const spec& sp) {
         const auto& p = sp.pools[i];
         names += "    case " + std::to_string(i) + ": return \"" + p.name + "\";\n";
         sizes += "    case " + std::to_string(i) + ": return " + std::to_string(p.members.size()) + ";\n";
+        auto csv = [](const auto& values) { std::string out = "{"; for (size_t j = 0; j < values.size(); ++j) { if (j) out += ","; out += std::to_string(values[j]); } return out + "}"; };
+        const std::map<std::string, int> sel = {{"random",0},{"round_robin",1},{"shuffle_cycle",2},{"weighted_random",3},{"sequence",4}};
+        const std::map<std::string, int> rot = {{"forward",0},{"reverse",1},{"ping_pong",2},{"random_permutation",3}};
+        const std::map<std::string, int> trav = {{"select_one_leaf",0},{"all_leaves",1},{"depth_first",2},{"breadth_first",3}};
+        const int scope = p.scope == "per_round" ? 1 : 0;
         cases += "        case " + std::to_string(i) + ": r = core::pool_run<core::pool_" + p.name + "_t>(k, seed, size_t(rounds), " +
-                 std::to_string(p.lo) + ", " + std::to_string(p.hi) + ", src, fwd); break;\n";
+                 std::to_string(p.lo) + ", " + std::to_string(p.hi) + ", " + std::to_string(sel.at(p.selection)) + ", " +
+                 std::to_string(rot.at(p.rotation)) + ", " + std::to_string(trav.at(p.traversal)) + ", " + std::to_string(scope) + ", " +
+                 csv(p.sequence) + ", " + csv(p.weights) + ", src, fwd); break;\n";
     }
     return sp.comment + "\n// Generated by gcgen: C ABI (v2). Do not edit.\n" +
            fill(kTplComponent, {{"@NAME@", sp.name}, {"@VERSION@", sp.version}, {"@PRNG@", sp.prng},
