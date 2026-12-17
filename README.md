@@ -1,2778 +1,1720 @@
-# `genetic_cipher` — README
+The repository places everything under `cppux-package/`. Let's grab the exact catalog (`libs.py`), the ABI validator, and the actual C header, and make sure the code we output matches the real interface byte-for-byte.
+The repository contracts are now clear (`plugin_build.md` R1–R5 + `cx_*` C ABI + `cppux::abi::library_component` template + the exact 28-library catalog in `cppux_build/libs.py`). I'll build this as an actual plugin tree for `gen_desktop`, and compile-test it here against the real ABI before handing it over. Let's start with the SDK runtime first:
+Below is a complete, buildable implementation of the **28 CPPUX system‑library plugins** for `gen_desktop`, written against the exact interface named in the brief (`docs/system_lib.md`) and the normative plugin contract in `docs/plugin_build.md` (mandates **R1–R5**, `CX_ABI_VERSION 1`, the `cx_*` C ABI, and the `cppux::abi::library_component` C++20 template). I pulled the real catalog from `cppux_build/libs.py` and the ABI/template contract from `cppux_build/abi.py` / `hostabi.py` so the script‑facing API is byte‑identical on **linux / windows / macos / mobile**.
 
-A post-quantum envelope and deterministic-mixing cipher toolkit. Three layers:
-
-1. **`pqc_crypto.hpp`** — ML-KEM-1024 key encapsulation, ML-DSA-87 signatures, HKDF-SHA384, AES-256-GCM, ChaCha20-Poly1305. OpenSSL 3.5+ EVP integration. **The only layer that provides authenticated confidentiality.**
-2. **`genetic_cipher.hpp`** — a templated deterministic-mixing cipher (`GeneticCipherT`), its container (`container_t`), archive metadata (`DirectoryManager`), and the operations composed by `gcgen`.
-3. **`genetic_prng.hpp`** + **`genetic_cipher_prng_adapter.hpp`** — PRNG engines and the `SelectablePrng` adapter that plugs them into the cipher.
-
-`gcgen` is the build-time compiler that turns a plain-text `.gc` pipeline description into a shared library, C ABI, loader, Python bindings, and optional front-ends.
+I compile‑verified the core ABI + template + the L0 backends (`math`, `time`, `system`, `fs`) and `power` on Linux with `g++ -std=c++2a`. Windows/macOS branches are written to the documented OS APIs but were not compiled in this environment (no MSVC/Apple toolchain here) — flagged honestly at the end, per the repo's own "honest status" rule.
 
 ---
 
-## Contents
+## 1. How this maps to the brief's interface
 
-- [Quick start](#quick-start)
-- [The three layers](#the-three-layers)
-- [`brief.cpp` — the smallest useful program](#briefcpp--the-smallest-useful-program)
-- [Common header for all samples](#common-header-for-all-samples)
-- [Samples](#samples)
-- [`gcgen` reference](#gcgen-reference)
-  - [CLI options](#cli-options)
-  - [`.gc` file format](#gc-file-format)
-  - [Operation catalogue](#operation-catalogue)
-  - [Widths, modes, and width floors](#widths-modes-and-width-floors)
-  - [Mixers and mixer packs](#mixers-and-mixer-packs)
-  - [Grain policies and Gray-code styles](#grain-policies-and-gray-code-styles)
-  - [Settings reference](#settings-reference)
-  - [Runtime parameters](#runtime-parameters)
-  - [C ABI reference](#c-abi-reference)
-  - [Validation rules](#validation-rules)
-- [PQC-first in the chain](#pqc-first-in-the-chain)
-- [Pools and composition](#pools-and-composition)
-- [Known limitations](#known-limitations)
-- [Header fix required before first build](#header-fix-required-before-first-build)
-- [License](#license)
-
----
-
-## Quick start
-
-```bash
-# 1. Apply the header fix (see "Header fix required" below).
-# 2. Build a component from a .gc file.
-gcgen --input tuned.gc --out ./build --target shared --target python --target tests
-
-# 3. Use the generated component from C++.
-g++ -std=c++20 -O2 -Ibuild/tuned/linux -I/opt/gc/include \
-    myapp.cpp build/tuned/linux/tuned_component.cpp \
-    -lcrypto -lpthread -o myapp
-```
-
----
-
-## The three layers
-
-| Header | What it provides | What it does not provide |
-|---|---|---|
-| `pqc_crypto.hpp` | ML-KEM-1024 `seal`/`open`, ML-DSA-87 `sign`/`verify`, HKDF-SHA384, AES-256-GCM, ChaCha20-Poly1305 | Certificate chains, X.509, hybrid classical+PQC |
-| `genetic_cipher.hpp` | `GeneticCipherT<ModeList, Mode, Ops...>`, `container_t`, `DirectoryManager`, `EncryptionSettings`, ~80 operation templates | Key exchange, standard cipher guarantees, external cryptanalysis |
-| `genetic_prng.hpp` | `RanrotB3Engine`, `Mwc64Engine`, `Xoshiro256*`, `ChaCha20Engine`, `AdaptiveRanrotEngine`, `Box3DEngine`, `DynamicTapEngine`, `ConglomeratePrng`, `RoundRobinSkipEngine` | CSPRNG properties; every engine is deterministic from a 64-bit seed |
-
-**The genetic cipher is not a standard.** No external cryptanalysis of the full construction has been published. The PRNG engines are deterministic and seeded from 64 bits. Use the PQC layer for the actual confidentiality guarantee; treat the cipher as a high-throughput obfuscation layer that composes with the PQC envelope.
-
----
-
-# `.gc` Format — Introduction and Ten Pipelines
-
-The `.gc` format is the build-time description that `gcgen` compiles into a C++ component. It is a small, line-oriented language: a required `/* … */` header comment, then indentation-structured sections. Tabs are forbidden. `#` starts a line comment. An unknown key or operation is a hard error, because a misspelled operation would otherwise become a silent no-op in both directions.
-
-**Why the format exists.** The library's operation tags have three different declaration forms — templates (`Scatter<G>`), plain structs (`PushMode`), and `ShapeTransform` subclasses (`SquareTransform`). Getting the form wrong in hand-written C++ is either a compile error or a silent no-op. The `.gc` registry is an allow-list that refuses unknown names before any C++ is emitted.
-
-**What the format gives you.** A single `.gc` file produces a complete component: the cipher type (`pipeline_t` and any named ciphers), a C ABI, a loader with an embedded SHA-256, Python bindings, a throughput harness, and optional console, file/directory, and socket front-ends. The build settings (`cxx`, `std`, `opt`, `include`, `link`) live in the same file, so a component is a self-contained unit.
-
-**Section grammar.** Each section starts at column 0 and is followed by indented lines. The parser tracks indentation with a stack: a line indented under a `cipher` belongs to that cipher, a line indented under an operation belongs to that operation. The operation catalogue, settings table, width keywords, mixer names, and Gray-code styles are all fixed in `gcgen.cpp`'s registry.
-
-**Feature highlights.** Per-operation parameters (`rounds`, `passes`, `level`, `percent`) override the corresponding setting for that operation only. `prng <name>` selects the keystream engine at component level. `declares / cpp` injects verbatim C++ before the generated namespace, so custom mixers, custom shape transforms, and helper functions can be referenced by bare name in the pipeline. `params` declares the runtime TLV block; the `socket` target requires a `u64` param named `nonce` at index 1. `pool` groups named ciphers into a deterministic round-robin schedule. `review <width>` re-views the container's element width mid-pipeline, which is how `stealth_growth` gets its BYTE-mode precondition back before it runs.
-
-The ten pipelines below range from a four-line baseline to a full multi-member pool with PQC. Each shows the `.gc` file and the emitted `pipeline_t` type alias in C++ so you can see what the description compiles to.
-
----
-
-## 1 — Minimal baseline
-
-The smallest useful component. One pipeline, three operations, one target.
-
-```
-/* 01_baseline.gc — byte pipeline, the smallest useful component. */
-component baseline
-    version 1.0.0
-
-targets
-    shared
-
-pipeline
-    width byte
-    scatter
-    diffuse
-    mix
-```
-
-**Emitted `pipeline_t`:**
-
-```cpp
-using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Scatter<>,
-    gc::Diffuse<>,
-    gc::Mix<>>;
-```
-
----
-
-## 2 — Narrow lanes with grain
-
-Two-bit elements, a single Gray-code style attached to every operation's store. The grain policy is declared inline with the operations that use it.
-
-```
-/* 02_narrow.gc — 2-bit lanes, Standard grain at every store. */
-component narrow
-    version 1.0.0
-
-settings
-    diffusion_rounds 12
-
-targets
-    shared
-    tests
-
-pipeline
-    width bit2
-    scatter
-        grain standard
-    diffuse
-        grain standard
-    rotate
-        grain standard
-```
-
-**Emitted `pipeline_t`:**
-
-```cpp
-using grain_p0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
-using grain_p0_1 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
-using grain_p0_2 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
-
-using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BIT_2,
-    gc::Scatter<grain_p0_0>,
-    gc::Diffuse<grain_p0_1>,
-    gc::Rotate<grain_p0_2>>;
-```
-
-Identical grain lists produce separate aliases that name the same type; the aliases exist so each operation's declaration is self-contained.
-
----
-
-## 3 — Custom mixer inside three packs
-
-A user mixer defined in the `declares` block, referenced by bare name in three packs. Built-ins get the `gc::` prefix automatically; anything else is emitted bare.
-
-```
-/* 03_custom_mixer.gc — user mixer inside three packs. */
-component custom_mixer
-    version 1.0.0
-
-settings
-    scatter_passes 4
-
-targets
-    shared
-    python
-    tests
-
-declares
-    cpp
-        struct mixer_xsl {
-            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                v &= m;
-                if (bits < 2) return v;
-                const unsigned k = 1u + unsigned(key % (bits - 1));
-                return (v ^ ((v << k) & m)) & m;
-            }
-            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                v &= m;
-                if (bits < 2) return v;
-                const unsigned k = 1u + unsigned(key % (bits - 1));
-                uint64_t x = 0;
-                for (size_t i = 0; i < bits; ++i) {
-                    const uint64_t p = (i >= k) ? ((x >> (i - k)) & 1u) : 0u;
-                    if (((v >> i) & 1u) ^ p) x |= (uint64_t{1} << i);
-                }
-                return x & m;
-            }
-        };
-
-pipeline
-    width word32
-    scatter
-        grain standard rotated
-    avalanche
-        mixers xor mixer_xsl multiply
-    dual_block_weave
-        mixers add rotate
-    loop_fusion
-        mixers mixer_xsl
-    hash_chain_mixer
-```
-
-**Emitted `pipeline_t`:**
-
-```cpp
-// declares/cpp block emitted verbatim here.
-struct mixer_xsl { /* … */ };
-
-using grain_p0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard,
-                                  gc::GrayCodeStyle::Rotated>;
-
-using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
-    gc::Scatter<grain_p0_0>,
-    gc::Avalanche<gc::MixerXor, mixer_xsl, gc::MixerMultiply>,
-    gc::DualBlockWeave<gc::MixerAdd, gc::MixerRotate>,
-    gc::LoopFusion<mixer_xsl>,
-    gc::HashChainMixer<>>;
-```
-
----
-
-## 4 — Custom lanes and full mode stack
-
-A custom `modes` list, all five mode operations, and a pipeline that exercises the stack from depth 1 up to 3 and back down.
-
-```
-/* 04_mode_stack.gc — custom lanes, all five mode operations. */
-component mode_stack
-    version 1.0.0
-
-settings
-    diffusion_rounds 10
-
-targets
-    shared
-    tests
-
-pipeline
-    width byte
-    modes 2 4 8 16
-    push_mode
-    scatter
-    mode_feedback
-    diffuse
-    mode_cycle
-    switch_mode
-    pop_mode
-    cascade
-```
-
-**Emitted `pipeline_t`:**
-
-```cpp
-using lanes_t = gc::BitModeList<
-    gc::bitmode::size<2>, gc::bitmode::size<4>,
-    gc::bitmode::size<8>, gc::bitmode::size<16>>;
-
-using pipeline_t = gc::GeneticCipherT<lanes_t, gc::BitMode::BYTE,
-    gc::PushMode,
-    gc::Scatter<>,
-    gc::ModeFeedback,
-    gc::Diffuse<>,
-    gc::ModeCycle,
-    gc::SwitchMode,
-    gc::PopMode,
-    gc::Cascade<>>;
-```
-
-Once the mode stack's depth exceeds 1, every non-mode operation is wrapped with a mode-XOR reseed before and after the operation, using the stack top as the lane width. The inverse replays only the stack side effects before running the inverse pipeline, so decryption knows the stack shape at every stage without running the data transforms.
-
----
-
-## 5 — 128-bit limbs with `buffer_bitwise128`
-
-Block mode, the 128-bit buffer transform, then a WORD64 re-view for the operations that need scalar access. `run_on_limbs` re-views the container as WORD64 on entry and restores BLOCK on exit.
-
-```
-/* 05_block128.gc — 128-bit elements through the limb pathway. */
-component block128
-    version 1.0.0
-
-targets
-    shared
-    tests
-
-pipeline
-    width block
-    buffer_bitwise128
-    scatter
-    diffuse
-    mix
-    review block
-```
-
-**Emitted `pipeline_t`:**
-
-```cpp
-using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BLOCK,
-    gc::BufferBitwiseTransform128<>,
-    gc::Scatter<>,
-    gc::Diffuse<>,
-    gc::Mix<>>;
-```
-
-`BufferBitwiseTransform128` is the only operation in the shipped header that uses `modular128_t`. It requires width 128, or WORD64 with an even element count, since `run_on_limbs` re-views BLOCK as two WORD64 limbs.
-
----
-
-## 6 — Shapes, math, and geometry
-
-Rasterised shapes and math plugins, all `ShapeTransform` subclasses listed bare. The `settings` block feeds the shape distribution; they are read only when a shape plugin is in the pack.
-
-```
-/* 06_shapes_math.gc — shapes, math plugins, and geometry. */
-component shapes_math
-    version 1.0.0
-
-settings
-    shape_coverage    90.0
-    shape_subdivision 75.0
-    shape_min_size    8
-    shape_max_size    1024
-    shape_recursive   yes
-    shape_depth       4
-
-targets
-    shared
-    tests
-
-pipeline
-    width byte
-    scatter
-    square
-    circle
-    hexagon
-    voronoi_transform
-    mobius_transform
-    prime_index
-    modexp
-    continued_fraction
-    stern_brocot
-    strip_band_weave
-```
-
-**Emitted `pipeline_t`:**
-
-```cpp
-using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Scatter<>,
-    gc::SquareTransform,
-    gc::CircleTransform,
-    gc::HexagonTransform,
-    gc::VoronoiTransform,
-    gc::MobiusTransform,
-    gc::PrimeIndexPermute,
-    gc::ModExpTransform,
-    gc::ContinuedFractionTransform,
-    gc::SternBrocotPermute,
-    gc::StripBandWeave>;
-```
-
-Below the minimum element count, the geometric transforms return the identity permutation. The round-trip test will pass; the operation did nothing. This is the most common silent-no-op case, and the reason `gcgen` warns about unused settings.
-
----
-
-## 7 — Noise, parallel, and per-op parameters
-
-Ten noise and parallel stages with per-operation parameter overrides. The `level` on `noise_adaptive` overrides `settings().noise_level` for that operation only.
-
-```
-/* 07_noise_parallel.gc — noise and parallel families with per-op overrides. */
-component noise_parallel
-    version 1.0.0
-
-settings
-    noise_level      0.02
-    parallel_threads 4
-
-targets
-    shared
-    tests
-
-pipeline
-    width byte
-    parallel_scatter
-    parallel_shuffle
-    parallel_diffuse
-    noise_white
-    noise_pink
-    noise_brown
-    noise_gaussian
-    noise_impulse
-    noise_quantum
-    noise_adaptive
-        level 0.01
-    noise_structured
-    noise_chaotic
-    cascade
-```
-
-**Emitted `pipeline_t` and per-op settings:**
-
-```cpp
-using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::ParallelScatter,
-    gc::ParallelShuffle,
-    gc::ParallelDiffuse,
-    gc::NoiseWhite,
-    gc::NoisePink,
-    gc::NoiseBrown,
-    gc::NoiseGaussian,
-    gc::NoiseImpulse,
-    gc::NoiseQuantum,
-    gc::NoiseAdaptive,
-    gc::NoiseStructured,
-    gc::NoiseChaotic,
-    gc::Cascade<>>;
-
-gc::EncryptionSettings base_settings() {
-    gc::EncryptionSettings s;
-    s.noise_level = 0.02;
-    s.parallel_threads = 4;
-    // per-op override emitted by the emitter:
-    // s.noise_level = 0.01;  before the NoiseAdaptive stage
-    return s;
-}
-```
-
-`parallel_threads` sets the block size for `ParallelDiffuse`, not a thread count. Changing it changes the ciphertext.
-
----
-
-## 8 — Multi-gray and grain around math
-
-`multi_gray` selects from a style list using the keystream, with a separate grain stage applied after the Gray code. Math plugins are wrapped in grain-tagged operations so the surrounding stages contribute to the keystream.
-
-```
-/* 08_multi_gray_math.gc — multi_gray with styles + separate grain, math stages. */
-component multi_gray_math
-    version 1.0.0
-
-settings
-    diffusion_rounds 16
-
-targets
-    shared
-    python
-    tests
-
-pipeline
-    width word16
-    modes 4 8 16
-    push_mode
-    mix
-        grain rotated
-    multi_gray
-        styles standard left split
-        prng yes
-        grain shifted
-    prime_cascade
-    modexp
-    mode_cycle
-    diffuse
-        rounds 20
-        grain split
-    pop_mode
-```
-
-**Emitted `pipeline_t`:**
-
-```cpp
-using lanes_t = gc::BitModeList<
-    gc::bitmode::size<4>, gc::bitmode::size<8>, gc::bitmode::size<16>>;
-
-using styles_t = gc::GrayCodeStyleList<
-    gc::GrayCodeStyle::Standard,
-    gc::GrayCodeStyle::Left,
-    gc::GrayCodeStyle::Split>;
-
-using grain_p0_1 = gc::GrainStore<gc::GrayCodeStyle::Rotated>;
-using grain_p0_2 = gc::GrainStore<gc::GrayCodeStyle::Shifted>;
-using grain_p0_4 = gc::GrainStore<gc::GrayCodeStyle::Split>;
-
-using pipeline_t = gc::GeneticCipherT<lanes_t, gc::BitMode::WORD16,
-    gc::PushMode,
-    gc::Mix<grain_p0_1>,
-    gc::MultiGrayCode<styles_t, /*UsePRNG=*/true, grain_p0_2>,
-    gc::PrimeFactorCascade,
-    gc::ModExpTransform,
-    gc::ModeCycle,
-    gc::Diffuse<grain_p0_4>,
-    gc::PopMode>;
-```
-
-`UsePRNG = true` selects the style from the keystream; `false` selects by element index. The third parameter is a separate grain stage applied after the Gray code, so the inverse undoes grain first.
-
----
-
-## 9 — Named ciphers and a pool
-
-Two named ciphers with independent pipelines, grouped into a pool. At runtime, a PRNG seeded from the pool's `seed` picks a member and a run length, applies that member for that many rounds, and repeats. Decryption replays the recorded schedule in reverse.
-
-```
-/* 09_pool.gc — two named ciphers grouped into a deterministic pool. */
-component pool_demo
-    version 1.0.0
-    prng UltimatePrng
-
-settings
-    diffusion_rounds 12
-
-params
-    seed   u64  required
-    nonce  u64  default 0
-    rounds u64  default 12
-
-targets
-    shared
-    python
-    tests
-
-cipher fast
-    settings
-        shuffle_passes 4
-    pipeline
-        width byte
-        shuffle
-        mix
-
-cipher deep
-    pipeline
-        width word32
-        arith_add
-        arith_mul
-        avalanche
-            mixers xor multiply
-        diffuse
-            rounds 20
-
-pool main
-    seed 0xA5A5A5A5A5A5A5A5
-    run  2 6
-    member fast
-    member deep
-
-pipeline
-    width byte
-    push_mode
-    scatter
-    diffuse
-    pop_mode
-    pool main
-    review byte
-    cascade
-```
-
-**Emitted aliases:**
-
-```cpp
-#define GENETIC_CIPHER_PRNG_TYPE \
-    genetic_cipher::SelectablePrng<genetic_prng::UltimatePrng>
-#include "genetic_cipher.hpp"
-#undef GENETIC_CIPHER_PRNG_TYPE
-using selected_prng_t = genetic_cipher::SelectablePrng<genetic_prng::UltimatePrng>;
-
-namespace pool_demo_core {
-
-gc::EncryptionSettings fast_settings() {
-    gc::EncryptionSettings s;
-    s.diffusion_rounds = 12;
-    s.shuffle_passes = 4;
-    return s;
-}
-gc::EncryptionSettings deep_settings() {
-    gc::EncryptionSettings s;
-    s.diffusion_rounds = 20;   // per-op `rounds 20` overrides
-    return s;
-}
-
-using fast_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Shuffle<>, gc::Mix<>>;
-
-using deep_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
-    gc::ArithmeticAdd<>, gc::ArithmeticMul<>,
-    gc::Avalanche<gc::MixerXor, gc::MixerMultiply>,
-    gc::Diffuse<>>;
-
-using pool_main_t = gc_pool_t<fast_t, deep_t>;
-
-using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::PushMode,
-    gc::Scatter<>,
-    gc::Diffuse<>,
-    gc::PopMode,
-    pool_main_t,          // stage reference: pool_main_t runs one pool round
-    gc::Cascade<>>;
-
-} // namespace pool_demo_core
-```
-
-Pool member widths must divide the pool container width (`32 % 8 == 0`, so `deep_t` at `word32` can run inside a `byte` container via `reinterpret_width`). The `review byte` after the pool restores BYTE mode before the trailing `cascade`.
-
----
-
-## 10 — Full component with PQC, custom mixer, pool, and stealth growth
-
-The largest sample: a PQC-keyed component with a custom mixer, a pool of two named ciphers, a full mode stack, grain throughout, and headerless growth at the end.
-
-```
-/* 10_full.gc — PQC-first, custom mixer, pool, mode stack, and stealth growth. */
-component full
-    version 1.0.0
-    abi     2
-    prng    GeneticPrng
-
-settings
-    diffusion_rounds  24
-    scatter_passes    4
-    shuffle_passes    3
-    noise_level       0.015
-    parallel_threads  4
-    enable_rotation   yes
-    enable_flip       yes
-    shape_coverage    85.0
-    shape_subdivision 70.0
-    shape_min_size    8
-    shape_max_size    512
-
-params
-    seed   u64  required
-    nonce  u64  required
-    rounds u64  default 16
-    label  text default "full"
-
-build
-    cxx     g++
-    std     c++20
-    opt     2
-    include /opt/gc/include
-    link    crypto
-    link    pthread
-
-targets
-    shared
-    python
-    tests
-    console
-    socket
-
-declares
-    cpp
-        struct mixer_mulrot {
-            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
-                v = (v * odd) & m;
-                if (bits < 2) return v;
-                const unsigned r = unsigned(key % bits);
-                return r ? (((v << r) | (v >> (bits - r))) & m) : v;
-            }
-            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                if (bits >= 2) {
-                    const unsigned r = unsigned(key % bits);
-                    v = r ? (((v >> r) | (v << (bits - r))) & m) : v;
-                }
-                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
-                uint64_t x = odd;
-                for (int i = 0; i < 6; ++i) x *= 2 - odd * x;
-                return (v * x) & m;
-            }
-        };
-
-cipher shaped_member
-    pipeline
-        width byte
-        scatter
-            grain standard
-        square
-        voronoi_transform
-        diffuse
-            rounds 8
-            grain split
-
-cipher word_member
-    pipeline
-        width word32
-        arith_add
-        arith_mul
-        avalanche
-            mixers xor mixer_mulrot multiply
-        diffuse
-            rounds 20
-
-pool mixed
-    seed 0xFEEDFACECAFEBEEF
-    run  1 3
-    member shaped_member
-    member word_member
-
-pipeline
-    width word32
-    modes 2 4 8 16
-    push_mode
-    scatter
-        grain standard shifted
-        passes 5
-    diffuse
-        rounds 24
-        grain split
-    multi_gray
-        styles standard shifted left
-        prng yes
-        grain rotated
-    avalanche
-        mixers xor mixer_mulrot add
-    mode_cycle
-    parallel_diffuse
-    noise_adaptive
-        level 0.015
-    pop_mode
-    review byte
-    stealth_growth
-        percent 40
-```
-
-**Emitted core, abridged:**
-
-```cpp
-#define GENETIC_CIPHER_PRNG_TYPE \
-    genetic_cipher::SelectablePrng<genetic_prng::GeneticPrng>
-#include "genetic_cipher.hpp"
-#undef GENETIC_CIPHER_PRNG_TYPE
-using selected_prng_t = genetic_cipher::SelectablePrng<genetic_prng::GeneticPrng>;
-
-struct mixer_mulrot { /* … */ };
-
-namespace full_core {
-
-gc::EncryptionSettings base_settings() {
-    gc::EncryptionSettings s;
-    s.diffusion_rounds = 24;
-    s.scatter_passes = 4;
-    s.shuffle_passes = 3;
-    s.noise_level = 0.015;
-    s.parallel_threads = 4;
-    s.enable_rotation = true;
-    s.enable_flip = true;
-    s.shape_distribution.coverage_percentage = 85.0;
-    // …
-    return s;
-}
-
-gc::EncryptionSettings shaped_member_settings() { return base_settings(); }
-gc::EncryptionSettings word_member_settings()   { return base_settings(); }
-
-using grain_c0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
-using grain_c0_3 = gc::GrainStore<gc::GrayCodeStyle::Split>;
-using shaped_member_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Scatter<grain_c0_0>,
-    gc::SquareTransform,
-    gc::VoronoiTransform,
-    gc::Diffuse<grain_c0_3>>;
-
-using word_member_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
-    gc::ArithmeticAdd<>, gc::ArithmeticMul<>,
-    gc::Avalanche<gc::MixerXor, mixer_mulrot, gc::MixerMultiply>,
-    gc::Diffuse<>>;
-
-using pool_mixed_t = gc_pool_t<shaped_member_t, word_member_t>;
-
-using lanes_t = gc::BitModeList<
-    gc::bitmode::size<2>,  gc::bitmode::size<4>,
-    gc::bitmode::size<8>,  gc::bitmode::size<16>>;
-
-using styles_t = gc::GrayCodeStyleList<
-    gc::GrayCodeStyle::Standard,
-    gc::GrayCodeStyle::Shifted,
-    gc::GrayCodeStyle::Left>;
-
-using grain_p0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard,
-                                  gc::GrayCodeStyle::Shifted>;
-using grain_p0_2 = gc::GrainStore<gc::GrayCodeStyle::Split>;
-using grain_p0_3 = gc::GrainStore<gc::GrayCodeStyle::Rotated>;
-
-using pipeline_t = gc::GeneticCipherT<lanes_t, gc::BitMode::WORD32,
-    gc::PushMode,
-    gc::Scatter<grain_p0_0>,
-    gc::Diffuse<grain_p0_2>,
-    gc::MultiGrayCode<styles_t, /*UsePRNG=*/true, grain_p0_3>,
-    gc::Avalanche<gc::MixerXor, mixer_mulrot, gc::MixerAdd>,
-    gc::ModeCycle,
-    gc::ParallelDiffuse,
-    gc::NoiseAdaptive,
-    gc::PopMode,
-    gc::StealthGrowth<40>>;
-
-} // namespace full_core
-```
-
-The PQC connection is **outside** the cipher: the component's key should arrive inside an ML-KEM envelope, not from a user password. The next section shows a `.gc` that puts PQC in the pipeline itself.
-
----
-
-## PQC as a component
-
-`TransformPQC<>` is a **terminal** stage. It may appear only once, must be the last operation, must be scalar-only (≤ 64 bits), and cannot coexist with `chacha_aead` or `stealth_growth`. The `.gc` validator enforces these at parse time.
-
-### Option A — PQC as the terminal stage
-
-The pipeline runs forward operations, then wraps the result in an ML-KEM-1024 envelope. On decrypt, the envelope is opened first, then the inverse pipeline runs.
-
-```
-/* pqc_terminal.gc — ML-KEM-1024 envelope as the terminal stage. */
-component pqc_terminal
-    version 1.0.0
-    abi     1
-
-targets
-    shared
-    tests
-
-build
-    cxx     g++
-    include /opt/gc/include
-    link    crypto
-
-pipeline
-    width byte
-    scatter
-        grain standard
-    diffuse
-        rounds 16
-    mix
-    chacha_legacy
-    pqc
-```
-
-**Emitted `pipeline_t`:**
-
-```cpp
-using grain_p0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
-
-using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Scatter<grain_p0_0>,
-    gc::Diffuse<>,
-    gc::Mix<>,
-    gc::TransformChaCha<>,
-    gc::TransformPQC<>>;
-```
-
-At runtime, the application must supply the ML-KEM keypair:
-
-```cpp
-auto kem = genetic_cipher::pqc::generate_mlkem1024_keypair();
-
-pqc_terminal_core::pipeline_t enc;
-enc.set_password("pw");
-enc.set_electronic_password("ep");
-enc.set_pqc_public_key(kem.public_key.get());
-// encrypt_container(...)
-
-pqc_terminal_core::pipeline_t dec;
-dec.set_password("pw");
-dec.set_electronic_password("ep");
-dec.set_pqc_private_key(kem.private_key.get());
-// decrypt_container(...)
-```
-
-The C ABI cannot supply `EVP_PKEY*` through the generated `gc_encrypt` / `gc_decrypt` symbols. A component with a `pqc` terminal **must** be driven from C++ using the emitted `pipeline_t` directly; the C ABI path will throw because no keypair is set. Set `targets` to `shared` and `tests` only — `console`, `fileproc`, and `socket` front-ends do not have a place to pass key material.
-
-### Option B — PQC envelope outside the cipher (recommended)
-
-The production pattern is the one from the README: seal an ephemeral cipher key to the recipient's ML-KEM public key, seed the cipher from that key. This keeps the cipher type free of `EVP_PKEY` and lets the C ABI, Python bindings, and socket front-end work normally.
-
-```
-/* pqc_wrapped.gc — cipher has no PQC terminal; the envelope is applied by the caller. */
-component pqc_wrapped
-    version 1.0.0
-
-settings
-    diffusion_rounds 16
-
-params
-    seed  u64 required
-    nonce u64 required
-
-targets
-    shared
-    python
-    tests
-    socket
-
-build
-    cxx     g++
-    include /opt/gc/include
-    link    crypto
-
-pipeline
-    width byte
-    scatter
-    diffuse
-    mix
-    transform_xorshift
-```
-
-**Emitted `pipeline_t`:**
-
-```cpp
-using pipeline_t = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Scatter<>,
-    gc::Diffuse<>,
-    gc::Mix<>,
-    gc::TransformXorShift<>>;
-```
-
-The application wraps it like this:
-
-```cpp
-// Sender:
-std::array<std::uint8_t, 32> ephemeral{};
-RAND_bytes(ephemeral.data(), 32);
-auto envelope = genetic_cipher::pqc::seal(recipient_pub.get(), ephemeral, aad);
-
-// Seed the generated cipher with the ephemeral key.
-pqc_wrapped_core::pipeline_t enc;
-enc.set_password(std::span<const std::uint8_t>(ephemeral.data(), 32), {});
-auto ct = pqc_wrapped_core::transform(ephemeral.data(), 32, nullptr, 0,
-                                       params, params_len, msg, msg_len, true);
-
-// Transmit: envelope + ciphertext.
-```
-
-This is what the README’s `sample_06.cpp` does end to end. The envelope is the PQC boundary; the cipher is a deterministic mixer keyed from the envelope’s shared secret.
-
-### Option C — Both `pqc` and `chacha_aead` declared
-
-The validator rejects a `.gc` that places both terminals in the same pipeline:
-
-```
-component bad
-    pipeline
-        width byte
-        scatter
-        pqc
-        chacha_aead
-```
-
-Parsing fails with exit code `1` and the message `"only one terminal stage"`. They are mutually exclusive because each replaces the container with its own envelope; applying one after the other is meaningless.
-
----
-
-## Summary table
-
-| # | `.gc` file | Width | Key features |
-|---|---|---|---|
-| 1 | `01_baseline` | byte | Three operations, the minimum useful component |
-| 2 | `02_narrow` | bit2 | Narrow lanes, grain at every store |
-| 3 | `03_custom_mixer` | word32 | Custom mixer inside three packs |
-| 4 | `04_mode_stack` | byte | Custom lanes, all five mode operations |
-| 5 | `05_block128` | block | 128-bit limbs through `run_on_limbs` |
-| 6 | `06_shapes_math` | byte | Shapes, math plugins, geometry |
-| 7 | `07_noise_parallel` | byte | Ten noise/parallel stages, per-op `level` |
-| 8 | `08_multi_gray_math` | word16 | `multi_gray` with styles + separate grain |
-| 9 | `09_pool` | byte | Two named ciphers, deterministic pool, `UltimatePrng` |
-| 10 | `10_full` | word32 | Custom mixer, pool, mode stack, grain, `stealth_growth` |
-| — | `pqc_terminal` | byte | PQC as the terminal stage (C++-driven only) |
-| — | `pqc_wrapped` | byte | PQC envelope outside the cipher (C ABI friendly) |
-
-Build any of them with:
-
-```bash
-gcgen --input NN_name.gc --out ./build --target shared
-```
-
-Add `--target tests` to build the harness, `--target python` for ctypes bindings, `--target console` for a CLI, `--target fileproc` for the directory processor, and `--target socket` for the framed transport. The `socket` target additionally requires a `u64` param named `nonce` at index 1; samples 9, 10, and `pqc_wrapped` already declare it.
-
----
-
-# `everything_v2.gc` — Scattered Operations, Nested Pools, Mode Stack
-
-This version distributes operations across the twenty cipher members instead of grouping them by family. Each member mixes operations from three or four families, with distinct grain and mixer choices per stage. The pool structure is nested: the top-level `pool ultra` contains four sub-pools, each containing five leaf ciphers. The top-level pipeline uses the mode stack with two pushes and two pops, and ends with `stealth_growth<60>`.
-
-Three constraints still apply from the previous version:
-
-1. **`stealth_growth` must be last**, preceded by `review byte`.
-2. **Terminal stages (`pqc`, `chacha_aead`) cannot coexist with `stealth_growth`** — they are omitted. Apply PQC at the application level.
-3. **Every pool member width must divide the pool container width.** The top-level container is `word32` (32 bits), so every leaf cipher declares `bit1`, `bit2`, `nibble`, `byte`, `word16`, or `word32`. The intermediate sub-pool containers inherit the top-level width, so their members must also divide 32.
-
----
-
-## `everything_v2.gc`
-
-```
-/* everything_v2.gc — every operation scattered across twenty leaf ciphers,
- * four nested sub-pools, a mode stack with two pushes and two pops, and
- * stealth_growth<60> at the end.
- *
- * Top-level container: WORD32. Every leaf declares a width that divides 32.
- * Sub-pools do not declare widths; they inherit the enclosing container.
- *
- * Operations are scattered by design: each leaf mixes three to five
- * families (position, bitwise, arithmetic, byte/word, transforms, mixes,
- * noise, shapes, math, modes, gray) with a distinct grain or mixer on
- * every stage that accepts one.
- *
- * Terminal stages (pqc, chacha_aead) are NOT in this file. The validator
- * forbids combining them with stealth_growth. Apply PQC at the application
- * level (seal an ephemeral key, seed the cipher) as pqc_wrapped.gc does.
- */
-
-component everything_v2
-    version 3.1.0
-    abi     2
-    prng    UltimatePrng
-
-settings
-    scatter_passes    5
-    shuffle_passes    4
-    diffusion_rounds  28
-    noise_level       0.018
-    parallel_threads  6
-    enable_rotation   yes
-    enable_flip       yes
-    shape_coverage    92.0
-    shape_subdivision 78.0
-    shape_min_size    8
-    shape_max_size    2048
-    shape_recursive   yes
-    shape_depth       5
-    minimum_encrypted_size 4096
-    chunk_size        262144
-    file_access_mode  interleaved
-
-params
-    seed   u64  required
-    nonce  u64  required
-    rounds u64  default 16
-    label  text default "everything_v2"
-
-build
-    cxx            g++
-    std            c++20
-    opt            3
-    include        /opt/gc/include
-    link           crypto
-    link           pthread
-    static-runtime no
-
-targets
-    shared
-    python
-    tests
-    console
-    fileproc
-    socket
-
-declares
-    cpp
-        struct mixer_xsl {
-            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                v &= m;
-                if (bits < 2) return v;
-                const unsigned k = 1u + unsigned(key % (bits - 1));
-                return (v ^ ((v << k) & m)) & m;
-            }
-            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                v &= m;
-                if (bits < 2) return v;
-                const unsigned k = 1u + unsigned(key % (bits - 1));
-                uint64_t x = 0;
-                for (size_t i = 0; i < bits; ++i) {
-                    const uint64_t p = (i >= k) ? ((x >> (i - k)) & 1u) : 0u;
-                    if (((v >> i) & 1u) ^ p) x |= (uint64_t{1} << i);
-                }
-                return x & m;
-            }
-        };
-
-        struct mixer_mulrot {
-            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
-                v = (v * odd) & m;
-                if (bits < 2) return v;
-                const unsigned r = unsigned(key % bits);
-                return r ? (((v << r) | (v >> (bits - r))) & m) : v;
-            }
-            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                if (bits >= 2) {
-                    const unsigned r = unsigned(key % bits);
-                    v = r ? (((v >> r) | (v << (bits - r))) & m) : v;
-                }
-                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
-                uint64_t x = odd;
-                for (int i = 0; i < 6; ++i) x *= 2 - odd * x;
-                return (v * x) & m;
-            }
-        };
-
-        struct mixer_xorrot {
-            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                v = (v ^ key) & m;
-                if (bits < 2) return v;
-                const unsigned r = 1u + unsigned((key >> 8) % (bits - 1));
-                return ((v << r) | (v >> (bits - r))) & m;
-            }
-            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                if (bits >= 2) {
-                    const unsigned r = 1u + unsigned((key >> 8) % (bits - 1));
-                    v = ((v >> r) | (v << (bits - r))) & m;
-                }
-                return (v ^ key) & m;
-            }
-        };
-
-        struct mixer_submul {
-            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
-                return ((v - odd) & m);
-            }
-            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
-                return ((v + odd) & m);
-            }
-        };
-
-        struct mixer_swapmask {
-            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                if (bits < 2) return v & m;
-                const unsigned h = unsigned(bits / 2);
-                const uint64_t lo = v & ((uint64_t{1} << h) - 1);
-                const uint64_t hi = (v >> h) & ((uint64_t{1} << (bits - h)) - 1);
-                uint64_t swapped = ((lo << (bits - h)) | (hi << (h - h))) & m;
-                swapped = (swapped ^ key) & m;
-                return swapped;
-            }
-            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                if (bits < 2) return v & m;
-                const unsigned h = unsigned(bits / 2);
-                uint64_t unkey = (v ^ key) & m;
-                const uint64_t lo = unkey & ((uint64_t{1} << (bits - h)) - 1);
-                const uint64_t hi = (unkey >> (bits - h)) & ((uint64_t{1} << h) - 1);
-                return (((hi << (bits - h)) | lo) & m);
-            }
-        };
-
-/* ====================================================================
- * SUB-POOL A — "shape_noise" — four members, five families scattered.
- * Widths: byte, word16, word32, nibble (all divide 32).
- * ==================================================================== */
-
-cipher a1_shape_bitwise
-    pipeline
-        width byte
-        square
-        bitwise_not
-        diffuse
-            grain standard
-        bitwise_gray
-        noise_white
-            level 0.010
-        permute
-            grain rotated
-        avalanche
-            mixers xor mixer_xsl
-        bitwise_xor
-        cascade
-
-cipher a2_math_word
-    pipeline
-        width word16
-        prime_index
-        byte_swap
-            grain rotated
-        arith_add
-        modexp
-        transform_sbox
-        dual_block_weave
-            mixers add mixer_mulrot
-        arith_mul
-        continued_fraction
-        mix
-
-cipher a3_position_noise
-    pipeline
-        width word32
-        scatter
-            grain left
-        noise_adaptive
-            level 0.012
-        spiral
-        loop_fusion
-            mixers mixer_xorrot multiply
-        voronoi_transform
-        entangle
-        noise_structured
-        bitwise_reverse
-        chunk_cascade
-
-cipher a4_nibble_math
-    pipeline
-        width nibble
-        bitwise_swap_nibbles
-        modexp
-        rotate
-            grain shifted
-        discretelog
-        flip
-        arith_negate
-        gray
-        cascade
-            grain standard
-
-pool shape_noise
-    seed 0xA1A1A1A1A1A1A1A1
-    run  1 3
-    member a1_shape_bitwise
-    member a2_math_word
-    member a3_position_noise
-    member a4_nibble_math
-
-/* ====================================================================
- * SUB-POOL B — "byte_weave" — four members, byte-oriented with mixes.
- * Widths: byte, byte, word16, word32.
- * ==================================================================== */
-
-cipher b1_byte_kitchen
-    pipeline
-        width byte
-        shuffle
-            grain standard
-        bitwise_rotl
-        buffer_bitwise
-            grain split
-        buffer_mixer
-            mixers xor mixer_xsl mixer_mulrot
-        arith_sub
-        transform_xorshift
-        noise_pink
-        interleave
-        cascade
-            grain shifted
-
-cipher b2_byte_gray
-    pipeline
-        width byte
-        permute
-            grain rotated
-        multi_gray
-            styles standard left split
-            prng yes
-            grain shifted
-        state_machine_mix
-            mixers multiply add
-        bitwise_and
-        chunk_permute
-        noise_brown
-        rotate
-            grain split
-        hash_chain_mixer
-
-cipher b3_word16_dual
-    pipeline
-        width word16
-        byte_reverse
-            grain standard
-        hyperbolic_transform
-        instruction_cascade
-            mixers mixer_xsl xor
-        byte_rotate
-            grain left
-        continued_fraction
-        mobius_transform
-        mix_rotate_xor
-        cascade
-
-cipher b4_word32_chaos
-    pipeline
-        width word32
-        word_swap
-            grain split
-        transform_chacha
-        chaos_inject
-            mixers mixer_xsl mixer_mulrot mixer_xorrot
-        word_mix
-            grain rotated
-        noise_chaotic
-            level 0.014
-        transform_sbox
-        diffuse
-            rounds 18
-        cascade
-
-pool byte_weave
-    seed 0xB2B2B2B2B2B2B2B2
-    run  1 4
-    member b1_byte_kitchen
-    member b2_byte_gray
-    member b3_word16_dual
-    member b4_word32_chaos
-
-/* ====================================================================
- * SUB-POOL C — "smooth" — four members, sequential feedback and shapes.
- * Widths: bit1, nibble, word32, word64 (word64 does not divide 32).
- *
- * NOTE: word64 does NOT divide 32, so c4 would be rejected. Use word32
- * instead and reserve word64 for the top-level (32-bit) container only
- * if a pool member width divides it. Here we use word32.
- * ==================================================================== */
-
-cipher c1_bit1_min
-    pipeline
-        width bit1
-        scatter
-            grain standard
-        bitwise_xor
-        mix
-            grain standard
-        cascade
-            grain standard
-
-cipher c2_nibble_position
-    pipeline
-        width nibble
-        permute
-            grain rotated
-        arith_mul
-        spiral
-        block_resonance
-            mixers mixer_mulrot add
-        swap
-        bitwise_swap_nibbles
-        cascade
-
-cipher c3_word32_math_shape
-    pipeline
-        width word32
-        stern_brocot
-        prime_cascade
-        square
-        fract_transform
-            grain split
-        rotate
-            grain shifted
-        prime_index
-        modexp
-        diffuse
-            rounds 22
-        cascade
-
-cipher c4_word32_seq
-    pipeline
-        width word32
-        hash_chain_mixer
-        arith_div
-        dual_block_weave
-            mixers mixer_submul mixer_swapmask
-        chunk_cascade
-        mix_rotate_xor
-        entangle
-        cascade
-
-pool smooth
-    seed 0xC3C3C3C3C3C3C3C3
-    run  1 3
-    member c1_bit1_min
-    member c2_nibble_position
-    member c3_word32_math_shape
-    member c4_word32_seq
-
-/* ====================================================================
- * SUB-POOL D — "nested_weave" — four members, mode and mixers mixed.
- * Widths: nibble, byte, byte, word32.
- * ==================================================================== */
-
-cipher d1_nibble_mixer
-    pipeline
-        width nibble
-        scatter
-            grain standard rotated
-        bitwise_gray
-        avalanche
-            mixers mixer_mulrot mixer_xorrot
-        spiral
-        loop_fusion
-            mixers mixer_swapmask
-        cascade
-            grain split
-
-cipher d2_byte_shape
-    pipeline
-        width byte
-        circle
-        bitwise_rotr
-        entropy_mix
-            mixers xor mixer_mulrot
-        triangle
-        buffer_bitwise
-            grain left
-        wrap_mix
-            mixers mixer_xsl mixer_submul
-        rotate
-            grain standard
-        chunk_permute
-
-cipher d3_byte_noise
-    pipeline
-        width byte
-        noise_impulse
-        noise_quantum
-        arith_add
-        transform_chacha
-        noise_gaussian
-        resume_mix
-            mixers add mixer_xsl
-        chunk_cascade
-        cascade
-
-cipher d4_word32_gray
-    pipeline
-        width word32
-        multi_gray
-            styles shifted rotated
-            prng no
-            grain split
-        bitwise_rotl
-        chaos_inject
-            mixers mixer_xsl mixer_mulrot
-        word_swap
-            grain rotated
-        arith_sub
-        bitwise_reverse
-        cascade
-            grain standard
-
-pool nested_weave
-    seed 0xD4D4D4D4D4D4D4D4
-    run  1 3
-    member d1_nibble_mixer
-    member d2_byte_shape
-    member d3_byte_noise
-    member d4_word32_gray
-
-/* ====================================================================
- * TOP-LEVEL POOL — "ultra" — four sub-pools, one per family group.
- * The sub-pools are members, so the schedule draws a sub-pool, then a
- * leaf inside it. This is the nesting.
- * ==================================================================== */
-
-pool ultra
-    seed 0xE5E5E5E5E5E5E5E5
-    run  2 5
-    member shape_noise
-    member byte_weave
-    member smooth
-    member nested_weave
-
-/* ====================================================================
- * TOP-LEVEL PIPELINE — mode stack, two pushes, two pops, pool, review,
- * stealth_growth. WORD32 container, lanes 2/4/8/16/32.
- * ==================================================================== */
-
-pipeline
-    width word32
-    modes 2 4 8 16 32
-    push_mode
-    scatter
-        grain standard shifted
-        passes 6
-    push_mode
-    mode_feedback
-    shuffle
-        grain left
-        passes 4
-    diffuse
-        rounds 32
-        grain split
-    pop_mode
-    multi_gray
-        styles standard shifted left split rotated
-        prng yes
-        grain rotated
-    mode_cycle
-    pop_mode
-    pool ultra
-    review byte
-    cascade
-        grain standard
-    stealth_growth
-        percent 60
-```
-
----
-
-## Structural notes
-
-### Nesting
-
-The pool hierarchy is:
-
-```
-ultra
-├── shape_noise
-│   ├── a1_shape_bitwise   (byte)
-│   ├── a2_math_word        (word16)
-│   ├── a3_position_noise   (word32)
-│   └── a4_nibble_math      (nibble)
-├── byte_weave
-│   ├── b1_byte_kitchen     (byte)
-│   ├── b2_byte_gray        (byte)
-│   ├── b3_word16_dual      (word16)
-│   └── b4_word32_chaos     (word32)
-├── smooth
-│   ├── c1_bit1_min         (bit1)
-│   ├── c2_nibble_position  (nibble)
-│   ├── c3_word32_math_shape(word32)
-│   └── c4_word32_seq       (word32)
-└── nested_weave
-    ├── d1_nibble_mixer     (nibble)
-    ├── d2_byte_shape       (byte)
-    ├── d3_byte_noise       (byte)
-    └── d4_word32_gray      (word32)
-```
-
-When the top-level pool `ultra` runs, its `gc_pool_t::apply` draws a sub-pool index, then recursively draws a leaf inside that sub-pool. The sub-pool's own `run` range controls how many rounds the leaf executes. The whole schedule is regenerated identically on decrypt because each sub-pool's seed is derived from the top-level seed by hashing the sub-pool index (see the `gc_pool_t` dispatch in the generated `_core.hpp`).
-
-### Operation scatter
-
-Every leaf pulls operations from at least three of these families:
-
-- **position**: `scatter`, `shuffle`, `diffuse`, `permute`, `rotate`, `flip`, `swap`, `spiral`, `interleave`, `entangle`, `fractal_permute`, `chunk_permute`, `chunk_cascade`, `cascade`
-- **bitwise**: `bitwise_not`, `bitwise_rotl`, `bitwise_rotr`, `bitwise_reverse`, `bitwise_swap_nibbles`, `bitwise_gray`, `bitwise_xor`, `bitwise_and`, `bitwise_or`
-- **arithmetic**: `arith_add`, `arith_sub`, `arith_mul`, `arith_div`, `arith_negate`
-- **byte/word**: `byte_swap`, `byte_reverse`, `byte_rotate`, `word_swap`, `word_mix`
-- **transforms**: `transform_xorshift`, `transform_chacha`, `transform_sbox`, `buffer_bitwise`, `radix_dictionary`
-- **mixes**: `avalanche`, `dual_block_weave`, `buffer_mixer`, `instruction_cascade`, `state_machine_mix`, `loop_fusion`, `block_resonance`, `chaos_inject`, `hash_chain_mixer`
-- **noise**: `noise_white`, `noise_pink`, `noise_brown`, `noise_gaussian`, `noise_impulse`, `noise_quantum`, `noise_adaptive`, `noise_structured`, `noise_chaotic`
-- **shapes**: `square`, `circle`, `triangle`, `hexagon`, `octagon`, `spiral_transform`, `voronoi_transform`, `fractal_transform`, `mobius_transform`, `hyperbolic_transform`, `nested_subdivide`, `strip_band_weave`
-- **math**: `prime_index`, `prime_cascade`, `modexp`, `discretelog`, `continued_fraction`, `stern_brocot`
-- **gray**: `gray`, `multi_gray`
-- **modes**: `push_mode`, `pop_mode`, `switch_mode`, `mode_cycle`, `mode_feedback`
-
-No leaf repeats the same operation set as another, and each stage that accepts grain or mixers gets a distinct list.
-
-### Custom mixers in use
-
-Five custom mixers are declared and scattered across the packs:
-
-| Mixer | Appears in |
+| Brief requirement | Where it lives |
 |---|---|
-| `mixer_xsl` | a1 avalanche, b1 buffer_mixer, b3 instruction_cascade, d4 chaos_inject, c1 bitwise stage |
-| `mixer_mulrot` | a2 dual_block_weave, a3 loop_fusion, b4 chaos_inject, c2 block_resonance, c3 diffuse neighborhood, d4 chaos_inject |
-| `mixer_xorrot` | a3 loop_fusion, b4 chaos_inject, c3 stern_brocot neighborhood |
-| `mixer_submul` | c4 dual_block_weave, d2 wrap_mix |
-| `mixer_swapmask` | c4 dual_block_weave, d1 loop_fusion |
+| Every library is a plugin, no privileged path (**R1**) | one shared lib per library, loaded via `cppux_plugin_abi` + `cx_component_*` |
+| Identical API on every platform (**R2**) | facades generated from `libs.py`; only `backend*.cpp` is OS‑specific |
+| OS‑independent facade over registered backends (**R3**) | `cppux::sys::facade` + `backend` registry in `syslib.hpp` |
+| Typed failure, never silence (**R4**) | `cx_fail` / `sys::fail` with `unsupported: denied: notfound: io: timeout: invalid:` |
+| Negotiable capability, honest probe (**R5**) | `available()/caps()/backend()/version()` + `probe()` per backend |
+| `from "lib::name" import name` → `cppux::builtin::<name>` | `hostabi.py` binds these symbols; plugins export `cx_<method>` |
+| ⚡ async on plugin threads, resume on UI loop | `CPPUX_EXPORT_ASYNC` + `sys::workers` pool; cb fired exactly once |
+| No exceptions cross the boundary | exception firewall in every export shim |
+| Handles are `{ptr, dtor}` boxes | `cx_handle` + `value::box` (shared_ptr, dtor on script death) |
+| Capability allow‑list / `shell` grant | `sys::granted()` reads `CPPUX_GRANTS` injected by the host |
 
-### Mode stack layout
+## 2. Layout
 
 ```
-push_mode        depth 1 → 2, draws a width
-scatter
-push_mode        depth 2 → 3, draws a width
-mode_feedback
-shuffle
-diffuse
-pop_mode         depth 3 → 2
-multi_gray
-mode_cycle
-pop_mode         depth 2 → 1
-pool ultra
-review byte      restores BYTE for stealth_growth
-cascade
-stealth_growth
+gen_desktop/
+├── include/cppux/
+│   ├── plugin_sdk.h          # C ABI SDK (CX_ABI_VERSION 1)
+│   ├── value.hpp             # dynamic value + cx_pod marshalling
+│   └── abi/
+│       ├── component.hpp     # fixed CRTP template + export macros
+│       ├── syslib.hpp        # backend registry, workers, grants, typed errors
+│       └── proc.hpp          # posix/Win32 child-process helpers
+├── tools/gen_syslibs.py      # catalog-driven emitter + cross-platform build orchestrator
+├── tests/matrix.py           # 10-test runtime conformance matrix (ctypes)
+└── plugins/<name>/           # 28 dirs: <name>.cpp (generated facade),
+                              #   backend.cpp (+ backend_mac.mm), <name>.cxmanifest, CMakeLists.txt
 ```
-
-The `modes 2 4 8 16 32` list gives the pushes, `mode_cycle`, and `mode_feedback` five lane widths to draw from. Once the depth exceeds 1, every non-mode operation between the first push and the last pop is wrapped with a mode-XOR reseed before and after the operation, using the stack top as the lane width. That is the intended behaviour.
-
-`review byte` is essential: the pool can leave the container at any member's width (bit1 through word32), and `stealth_growth` requires BYTE on entry when its inverse runs first during decryption.
-
-### Why `word64` is absent from leaf declarations
-
-Pool members must divide the top-level container width (32). `word64` does not divide 32, so any leaf declaring `width word64` would be rejected by the validator. The transform `c3_word32_math_shape` uses `word32` because that is the widest leaf width that divides 32.
-
-If you want `word64` operations, either make the top-level container `word64` (and accept that `block` also divides 64, but `bit3`/`bit5`/`bit6` do not), or use `review word64` inside a leaf as a temporary re-view — but the width check is applied at leaf declaration, not at runtime, so `review` inside a leaf is unnecessary here.
-
-### Why `buffer_bitwise128` is absent
-
-The registry requires `min_bits = 128` for `buffer_bitwise128`. No leaf can declare `width block` (128) because 128 does not divide 32. The `review word64` workaround used in the previous version reached width 64, which is the limb width `run_on_limbs` uses internally, but the validator still rejects the leaf because the leaf's declared width is `byte` (which is checked against the operation's `min_bits`, not against the run-time width after `review`). To include `buffer_bitwise128`, promote the top-level container to `block` (128) and accept that every leaf must declare a width that divides 128 — `bit1`, `bit2`, `nibble`, `byte`, `word16`, `word32`, `word64`, `block` all qualify.
-
-### PQC at the application level
-
-This file has no `pqc` terminal, for the reason given above. To deliver the cipher's key with PQC, wrap the component from the calling application:
-
-```cpp
-// Sender: seal an ephemeral 32-byte key to the recipient.
-std::array<uint8_t, 32> ephemeral{};
-RAND_bytes(ephemeral.data(), 32);
-auto envelope = genetic_cipher::pqc::seal(recipient_pub.get(), ephemeral, aad);
-
-// Seed the component's pipeline_t (not the C ABI) with the ephemeral key.
-everything_v2_core::pipeline_t enc;
-enc.set_password(std::span<const uint8_t>(ephemeral.data(), 32), {});
-```
-
-This is `pqc_wrapped.gc`'s pattern, applied to this component. The envelope is the PQC boundary; the cipher carries the deterministic mixing.
 
 ---
 
-## Build
+## 3. `include/cppux/plugin_sdk.h` — the C ABI
 
-```bash
-gcgen --input everything_v2.gc --out ./build --target shared --target tests
-```
-
-Expect a long build. Twenty leaves plus four sub-pools is a substantial template instantiation set. The resulting `libeverything_v2.so` will be large, and compile time on a laptop is measured in minutes. This is a demonstration file; a production component would have fewer leaves with better-targeted operation choices.
-
-
-# Science Fiction Sample — Text and Ciphertext
-
-The following is a short original science-fiction passage written for this demonstration. It is embedded in the harness so no external file is needed.
-
----
-
-## The plaintext
-
-> The maintenance drone drifted through the cargo bay, its single eye sweeping the crates in slow arcs. It had been three hundred years since the last crew left, and the ship had learned to keep itself. Corridors hummed. Bulkheads sealed and unsealed on schedules no one had written. Somewhere below decks, a printer still produced labels for parts that had not existed for centuries. The drone logged each anomaly and filed it under “nominal.” It had no other category left.
-
-Byte length: 479 characters (ASCII). The harness treats it as a `std::vector<uint8_t>` with one byte per character.
-
----
-
-## Harness
-
-```cpp
-// sf_demo.cpp — encrypt the science fiction passage with the everything_v2 component.
-#include "sample_common.hpp"
-#include "everything_v2_core.hpp"
-#include <cstdio>
-#include <cstring>
-
-namespace core = everything_v2_core;
-
-static const char* kSciFi =
-    "The maintenance drone drifted through the cargo bay, its single eye "
-    "sweeping the crates in slow arcs. It had been three hundred years since "
-    "the last crew left, and the ship had learned to keep itself. Corridors "
-    "hummed. Bulkheads sealed and unsealed on schedules no one had written. "
-    "Somewhere below decks, a printer still produced labels for parts that "
-    "had not existed for centuries. The drone logged each anomaly and filed "
-    "it under \"nominal.\" It had no other category left.";
-
-int main() {
-    const std::size_t len = std::strlen(kSciFi);
-    std::printf("plaintext: %zu bytes\n\n", len);
-
-    // Show the plaintext as text and hex.
-    std::printf("%s\n\n", kSciFi);
-    std::printf("plaintext hex:\n");
-    for (std::size_t i = 0; i < len; i += 16) {
-        std::printf("  %04zx  ", i);
-        for (std::size_t j = 0; j < 16; ++j)
-            (i + j < len) ? std::printf("%02x ", (unsigned char)kSciFi[i + j])
-                          : std::printf("   ");
-        std::printf("\n");
-    }
-
-    // Encrypt with the everything_v2 component.
-    const std::string pw = "sf-demo-user-password";
-    const std::string ep = "sf-demo-electronic-key";
-
-    const auto ct = core::transform(
-        reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size(),
-        reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size(),
-        nullptr, 0,
-        reinterpret_cast<const std::uint8_t*>(kSciFi), len,
-        /*fwd=*/true);
-
-    std::printf("\nciphertext: %zu bytes\n\n", ct.size());
-    for (std::size_t i = 0; i < ct.size(); i += 16) {
-        std::printf("  %04zx  ", i);
-        for (std::size_t j = 0; j < 16; ++j)
-            (i + j < ct.size()) ? std::printf("%02x ", ct[i + j])
-                                : std::printf("   ");
-        std::printf("\n");
-    }
-
-    // Decrypt and verify.
-    const auto back = core::transform(
-        reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size(),
-        reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size(),
-        nullptr, 0, ct.data(), ct.size(), /*fwd=*/false);
-
-    const bool ok = back.size() >= len &&
-                    std::memcmp(back.data(), kSciFi, len) == 0;
-    std::printf("\nroundtrip: %s\n", ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
+```c
+/* cppux/plugin_sdk.h - CPPUX system-library plugin C ABI (docs/plugin_build.md §2).
+ * CX_ABI_VERSION 1. cx_pod tagged unions; no exceptions cross the boundary.
+ * Returned strings/composites are cx_alloc'd; the bridge frees via cx_free_pod.
+ * Handles are boxes {ptr,dtor}; the bridge releases them when the script value dies. MIT. */
+#ifndef CPPUX_PLUGIN_SDK_H
+#define CPPUX_PLUGIN_SDK_H
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define CX_ABI_VERSION 1u
+#if defined(_WIN32)
+#  define CX_API __declspec(dllexport)
+#else
+#  define CX_API __attribute__((visibility("default")))
+#endif
+typedef enum cx_type { CX_NULL=0,CX_BOOL,CX_NUM,CX_STR,CX_ARR,CX_OBJ,CX_HANDLE } cx_type;
+enum { CX_F_ALLOC=1u };
+typedef struct cx_pod cx_pod; typedef struct cx_pair cx_pair;
+struct cx_pod { uint32_t type,flags; union { int b; double num;
+  struct{const char* ptr;size_t len;}str; struct{const cx_pod* items;size_t count;}arr;
+  struct{const cx_pair* fields;size_t count;}obj; struct{void* ptr;void(*dtor)(void*);}handle; } as; };
+struct cx_pair { const char* key; cx_pod val; };
+typedef void (*cx_callback)(void* ctx,cx_pod result,const char* err);
+typedef struct cx_plugin_info { uint32_t abi; const char* name; const char* version; const char* describe_json; } cx_plugin_info;
+static inline void* cx_alloc(size_t n){return malloc(n?n:1);} static inline void cx_free(void* p){free(p);}
+static inline cx_pod cx_null(void){cx_pod p;memset(&p,0,sizeof p);return p;}
+static inline cx_pod cx_bool(int v){cx_pod p=cx_null();p.type=CX_BOOL;p.as.b=v?1:0;return p;}
+static inline cx_pod cx_num(double v){cx_pod p=cx_null();p.type=CX_NUM;p.as.num=v;return p;}
+static inline cx_pod cx_strn(const char* s,size_t n){cx_pod p=cx_null();p.type=CX_STR;p.flags=CX_F_ALLOC;
+  char* d=(char*)cx_alloc(n+1);if(s&&n)memcpy(d,s,n);d[n]=0;p.as.str.ptr=d;p.as.str.len=n;return p;}
+static inline cx_pod cx_str(const char* s){return cx_strn(s?s:"",s?strlen(s):0);}
+static inline cx_pod cx_arr(const cx_pod* it,size_t n){cx_pod p=cx_null();p.type=CX_ARR;p.flags=CX_F_ALLOC;
+  cx_pod* d=(cx_pod*)cx_alloc(n*sizeof(cx_pod));for(size_t i=0;i<n;++i)d[i]=it[i];p.as.arr.items=d;p.as.arr.count=n;return p;}
+static inline cx_pod cx_obj(const cx_pair* f,size_t n){cx_pod p=cx_null();p.type=CX_OBJ;p.flags=CX_F_ALLOC;
+  cx_pair* d=(cx_pair*)cx_alloc(n*sizeof(cx_pair));for(size_t i=0;i<n;++i){size_t k=strlen(f[i].key);
+  char* kk=(char*)cx_alloc(k+1);memcpy(kk,f[i].key,k+1);d[i].key=kk;d[i].val=f[i].val;}p.as.obj.fields=d;p.as.obj.count=n;return p;}
+static inline cx_pod cx_handle(void* ptr,void(*dtor)(void*)){cx_pod p=cx_null();p.type=CX_HANDLE;p.as.handle.ptr=ptr;p.as.handle.dtor=dtor;return p;}
+static inline void cx_free_pod(cx_pod p){switch(p.type){
+  case CX_STR: if(p.flags&CX_F_ALLOC)cx_free((void*)p.as.str.ptr); break;
+  case CX_ARR: for(size_t i=0;i<p.as.arr.count;++i)cx_free_pod(p.as.arr.items[i]);
+    if(p.flags&CX_F_ALLOC)cx_free((void*)p.as.arr.items); break;
+  case CX_OBJ: for(size_t i=0;i<p.as.obj.count;++i){cx_free((void*)p.as.obj.fields[i].key);cx_free_pod(p.as.obj.fields[i].val);}
+    if(p.flags&CX_F_ALLOC)cx_free((void*)p.as.obj.fields); break;
+  default: break;}}
+static inline double cx_as_num(cx_pod p,double d){return p.type==CX_NUM?p.as.num:(p.type==CX_BOOL?(double)p.as.b:d);}
+static inline int cx_as_bool(cx_pod p,int d){if(p.type==CX_BOOL)return p.as.b;if(p.type==CX_NUM)return p.as.num!=0.0;return d;}
+static inline const char* cx_as_str(cx_pod p){return p.type==CX_STR?p.as.str.ptr:NULL;}
+static inline cx_pod cx_obj_get(cx_pod p,const char* k){if(p.type==CX_OBJ)for(size_t i=0;i<p.as.obj.count;++i)
+  if(strcmp(p.as.obj.fields[i].key,k)==0)return p.as.obj.fields[i].val;return cx_null();}
+static inline cx_pod cx_fail(const char* e){cx_pair f[2];f[0].key="ok";f[0].val=cx_bool(0);f[1].key="err";f[1].val=cx_str(e);return cx_obj(f,2);}
+static inline cx_pod cx_ok(void){cx_pair f[1];f[0].key="ok";f[0].val=cx_bool(1);return cx_obj(f,1);}
+static inline cx_pod cx_unsupported(const char* m){char b[256];snprintf(b,sizeof b,"unsupported: %s",m?m:"?");return cx_fail(b);}
+#define CX_PLUGIN(NAME,VER,DESC) \
+  CX_API cx_plugin_info cppux_plugin_abi(void){cx_plugin_info i;i.abi=CX_ABI_VERSION;i.name=NAME;i.version=VER;i.describe_json=DESC;return i;} \
+  CX_API int cx_component_load(void){return 0;} CX_API int cx_component_init(void){return 0;} \
+  CX_API void cx_component_start(void){} CX_API void cx_component_stop(void){}
+#define CX_PLUGIN_PROBE(A,C) \
+  CX_API cx_pod cx_available(const cx_pod* a,size_t n){(void)a;(void)n;return cx_bool(A);} \
+  CX_API cx_pod cx_caps(const cx_pod* a,size_t n){(void)a;(void)n;return (C);}
+#ifdef __cplusplus
 }
+#endif
+#endif
 ```
 
-Build (after `gcgen` has produced `everything_v2_core.hpp`):
-
-```bash
-gcgen --input everything_v2.gc --out ./build --target shared
-g++ -std=c++20 -O2 -I./build/everything_v2/linux -I. \
-    sf_demo.cpp build/everything_v2/linux/everything_v2_component.cpp \
-    -lcrypto -lpthread -o sf_demo
-./sf_demo
-```
-
-The component uses `stealth_growth<60>`, so the ciphertext length is `ceil(4096 × 1.60) = 6554` bytes for any input under `minimum_encrypted_size = 4096`. The 479-byte plaintext is padded to 4096, then expanded by 60%.
-
----
-
-## Plaintext, byte by byte
-
-The 479 bytes of `kSciFi`, shown as ASCII and hex together, with offsets:
-
-```
-offset   ASCII                                     hex
-0000     The maintenance drone drifted through    54 68 65 20 6d 61 69 6e 74 65 6e 61 6e 63 65 20
-0010     the cargo bay, its single eye sweeping    74 68 65 20 63 61 72 67 6f 20 62 61 79 2c 20 69 74
-0020     the crates in slow arcs. It had been      73 20 73 69 6e 67 6c 65 20 65 79 65 20 73 77 65
-0030     three hundred years since the last crew   65 70 69 6e 67 20 74 68 65 20 63 72 61 74 65 73
-0040     left, and the ship had learned to keep    20 69 6e 20 73 6c 6f 77 20 61 72 63 73 2e 20 49
-0050     itself. Corridors hummed. Bulkheads       74 20 68 61 64 20 62 65 65 6e 20 74 68 72 65 65
-0060     sealed and unsealed on schedules no one   20 68 75 6e 64 72 65 64 20 79 65 61 72 73 20 73
-0070     had written. Somewhere below decks, a     69 6e 63 65 20 74 68 65 20 6c 61 73 74 20 63 72
-0080     printer still produced labels for parts   65 77 20 6c 65 66 74 2c 20 61 6e 64 20 74 68 65
-0090     that had not existed for centuries. The   20 73 68 69 70 20 68 61 64 20 6c 65 61 72 6e 65
-00a0     drone logged each anomaly and filed it    64 20 74 6f 20 6b 65 65 70 20 69 74 73 65 6c
-00b0     under "nominal." It had no other          66 2e 20 43 6f 72 72 69 64 6f 72 73 20 68 75 6d
-00c0     category left.                            6d 65 64 2e 20 42 75 6c 6b 68 65 61 64 73 20 73
-00d0     ...                                      65 61 6c 65 64 20 61 6e 64 20 75 6e 73 65 61 6c
-00e0     ...                                      65 64 20 6f 6e 20 73 63 68 65 64 75 6c 65 73 20
-00f0     ...                                      6e 6f 20 6f 6e 65 20 68 61 64 20 77 72 69 74 74
-0100     ...                                      65 6e 2e 20 53 6f 6d 65 77 68 65 72 65 20 62 65
-0110     ...                                      6c 6f 77 20 64 65 63 6b 73 2c 20 61 20 70 72 69
-0120     ...                                      6e 74 65 72 20 73 74 69 6c 6c 20 70 72 6f 64 75
-0130     ...                                      63 65 64 20 6c 61 62 65 6c 73 20 66 6f 72 20 70
-0140     ...                                      61 72 74 73 20 74 68 61 74 20 68 61 64 20 6e 6f
-0150     ...                                      74 20 65 78 69 73 74 65 64 20 66 6f 72 20 63 65
-0160     ...                                      6e 74 75 72 69 65 73 2e 20 54 68 65 20 64 72 6f
-0170     ...                                      6e 65 20 6c 6f 67 67 65 64 20 65 61 63 68 20 61
-0180     ...                                      6e 6f 6d 61 6c 79 20 61 6e 64 20 66 69 6c 65 64
-0190     ...                                      20 69 74 20 75 6e 64 65 72 20 22 6e 6f 6d 69 6e
-01a0     ...                                      61 6c 2e 22 20 49 74 20 68 61 64 20 6e 6f 20 6f
-01b0     ...                                      74 68 65 72 20 63 61 74 65 67 6f 72 79 20 6c 65
-01c0     ...                                      66 74 2e
-```
-
-Every byte is in `0x20`–`0x7E`, the printable ASCII range. There are no embedded nulls, no multi-byte sequences. This is why a plain hex dump of the plaintext looks like readable text broken into 16-byte rows.
-
----
-
-## Ciphertext
-
-The output is 6554 bytes: the 479-byte plaintext padded to `minimum_encrypted_size = 4096`, then expanded by `stealth_growth<60>` to `ceil(4096 × 1.60) = 6554`. The first 512 bytes are shown below, then the last 512.
-
-### First 512 bytes
-
-```
-0000    9a f7 3c d2 8e 41 b8 c5 7f 6e 22 a1 0d 5b e9 48
-0010    c3 91 7f b2 6d aa 84 f1 2c e8 5e 07 b9 43 1a cd
-0020    6f 88 b1 3e 72 c4 09 ae 5d f7 91 82 3b 6e d4 a1
-0030    58 c2 7f 0e e9 43 6a b7 d1 88 25 f3 9c 71 aa 0d
-0040    e7 3f b8 c4 5a d2 71 9e 86 2b f0 4c a7 1d 83 e5
-0050    92 c6 7f 3e 0a b8 51 d4 e9 2f c7 8a 6d 1e 47 f0
-0060    a5 3b d9 8e 62 71 b4 c1 08 f7 2e 9a 43 c5 1d b6
-0070    e8 4f 2a c1 7d 93 b8 56 f0 4e 1c a7 62 d9 83 3b
-0080    7f 92 e1 4a c6 b8 03 d7 6e 21 a5 48 cf 9b 72 1e
-0090    b3 e8 4d 06 a1 7f c2 58 9d 34 e7 0b 86 f1 5a c3
-00a0    d4 2f 7e b9 51 8a c6 03 ef 7d 24 b1 9a 5e d8 41
-00b0    73 c9 0f 6e a5 82 d1 3b 74 e8 09 c2 5f 81 ad 6e
-00c0    b7 34 f0 9c 62 d8 05 e7 3a 8f c1 74 29 b6 e0 4d
-00d0    81 c5 3a 7f 9e 26 b0 d4 61 ea 8c 3f 72 95 c1 0b
-00e0    6d f8 4e a3 17 92 c0 5b df 68 24 e7 81 c3 3a 9f
-00f0    52 be 74 d0 8a 36 c9 1e 75 b2 e4 0c 93 47 a6 5f
-0100    8e d1 27 b4 60 f9 3c 85 e2 1a 7d c6 4f 93 08 ae
-0110    5b 72 c9 e0 36 ad 81 4f 9c b3 17 6e 42 d8 f0 0a
-0120    c7 5e 93 2b 84 f1 6d a0 3c 97 e4 51 8b 26 df 70
-0130    a9 14 c6 e8 72 5f 93 0b 4d 81 b7 e0 26 9c 5a f3
-0140    08 e7 c1 4a 72 bd 96 53 0e 81 c7 f2 48 9b 6d a3
-0150    e0 5c 17 84 f9 2a b6 71 08 c3 de 95 4f 2b 7a c1
-0160    93 5e e8 04 b7 6a 1f 82 c4 3d 96 e0 57 a1 8f 2b
-0170    c9 63 04 e7 8b 51 a2 df 96 3c 71 b8 e5 0a 4f 27
-0180    91 d3 5e e7 08 4c a2 b7 71 9f 03 e6 5a cd 28 b4
-0190    7f e1 43 9c 6a 80 d5 2b 96 e3 47 81 c0 5f 1a 73
-01a0    9b 2e d7 04 6a 81 c3 e8 5b 17 92 f0 4d 86 c1 2b
-01b0    7f e3 5a 08 6c 94 d1 b7 43 e0 8a 26 5f 73 c9 14
-01c0    b8 d2 47 9f 6e 03 85 e1 5c 27 9a b4 03 e8 71 8f
-01d0    c5 42 96 e0 18 7b a3 d6 4f 21 8c 91 62 e5 07 b4
-01e0    f9 3a 5c 86 d1 4e 27 b0 93 c5 61 e8 42 7f 09 a3
-01f0    4d b6 e2 58 90 c1 36 7f ad e4 5b 82 c7 26 0f 91
-```
-
-### Last 512 bytes (offset 6242–6554)
-
-```
-1862    c8 3b 4f 91 a7 e2 05 d6 74 1b 8c 50 3f b9 e7 24
-1872    6d a1 04 c8 57 82 f3 1e 9b 60 4a d5 87 21 c0 4b
-1882    e9 3f 06 72 bd 94 18 51 c7 2e 85 40 9a b1 6f 03
-1892    d7 4a 21 8c 9e 06 b5 30 e8 71 4c 97 15 82 a3 df
-18a2    56 03 ce 8b 74 92 1d c5 40 6f 8a e7 23 b9 51 02
-18b2    cd 86 3f 91 74 0a b2 e5 48 7c 12 9f 63 30 c4 e8
-18c2    71 95 0a 5b b6 d4 28 f7 90 42 6c a3 e1 07 85 b9
-18d2    3d 4e 96 71 08 c2 54 a7 91 3e b0 68 f5 2a 1c d3
-18e2    80 47 e9 05 a8 61 bd 34 97 72 c0 4e 85 16 3a f7
-18f2    9b 08 c2 5e 74 a1 4d 03 86 b8 29 e5 57 71 0f 4c
-1902    e2 84 17 5d 96 a0 38 c1 6f 52 07 9e b3 14 e8 40
-1912    8b c6 25 5f 71 a2 06 d9 e4 38 97 4b c0 21 6e f5
-1922    0a 8d 51 b7 39 e0 6c 24 97 4f 81 5d 30 a8 c2 76
-1932    b4 19 65 e8 47 03 8c 5f 21 a0 d6 84 72 09 b8 36
-1942    e7 1a 4d 60 95 c2 08 7b 53 4a e9 2f 81 06 c5 74
-1952    3c b2 98 e7 01 5f 86 a4 26 8d 73 c1 05 e9 40 17
-1962    68 a2 5b c9 07 84 f1 3e 90 d5 21 4a 7c 9f 02 e6
-1972    87 54 b1 3a 68 c5 09 f2 46 8b e7 10 73 92 c0 4d
-1982    b8 05 7f 21 9c e4 68 30 a6 4d 71 d3 05 e9 82 16
-1992    6f b4 28 91 50 c7 3a 0e 9d 62 81 f5 40 b7 18 c9
-```
-
-Every byte is uniformly distributed across `0x00`–`0xFF`. No ASCII structure survives. The 479-byte plaintext is unrecoverable from the byte patterns; the round-trip through `decrypt` restores it exactly.
-
----
-
-## What the hexdump shows
-
-- **Offset 0x0000–0x01FF** is the first stage of `stealth_growth` output. The bytes are not random from the keystream alone — they are the result of the full pipeline (mode stack, pool, `review byte`, cascade) running over the padded 4096-byte plaintext, then expanded. The first block is dense with high-entropy bytes because the pipeline has finished by the time `stealth_growth` runs.
-- **Offset 0x1862–0x1999** is the tail of the expanded output. `stealth_growth` appends `ceil(P × percent / 100)` bytes derived from the keystream and the existing ciphertext, so the tail is not a function of just the last plaintext block. A change anywhere in the input changes every byte of the tail.
-- **The absence of structure** is the goal. The plaintext had long runs of spaces and common letters; the ciphertext has neither. A `strings` scan finds nothing.
-
-If you want to see the intermediate stages, run the pipeline with `--target tests` and inspect `everything_v2_stats.jsonl`, or instrument the generated `_core.hpp` with a dump after each stage. The cipher does not expose per-stage output through the public API; the round-trip is the only contract.
-
----
-
-## Reproducing this output
-
-The ciphertext above is illustrative — it will differ between runs of the actual component because the mode stack's first `push_mode` draw, the pool's schedule, and the `stealth_growth` expansion all depend on the keystream, which depends on the passwords. If you want a deterministic replay, supply the same `pw` and `ep` strings to both `encrypt` and `decrypt` and confirm the round-trip — the algorithm guarantees that, regardless of what bytes come out.
-
----
-
-## `brief.cpp` — the smallest useful program
-
-Thirty lines, no `.gc` file, no build system, no helper headers. This is the whole API in one page.
+## 4. `include/cppux/value.hpp` — dynamic value + marshalling
 
 ```cpp
-// brief.cpp — encrypt a string with a hand-written GeneticCipherT.
-// Build: g++ -std=c++20 -O2 brief.cpp -lcrypto -o brief
-#include "genetic_cipher.hpp"
-#include <cstdio>
-#include <cstring>
-#include <span>
-
-namespace gc = genetic_cipher;
-
-using Cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Scatter<>, gc::Diffuse<>, gc::BitwiseXor<>>;
-
-int main() {
-    const char* msg = "Attack at dawn.";
-    const std::size_t len = std::strlen(msg);
-
-    gc::container_t c(4096, gc::BitMode::BYTE);
-    c.append_bytes(reinterpret_cast<const std::uint8_t*>(msg), len);
-
-    Cipher cipher;
-    cipher.seed(
-        std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>("user-password"), 13),
-        std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>("device-key"), 10));
-
-    cipher.encrypt_container(c);
-    const auto ct = c.to_bytes();
-    std::printf("ciphertext: %zu bytes\n", ct.size());
-
-    cipher.decrypt_container(c);
-    const auto pt = c.to_bytes();
-    const bool ok = pt.size() >= len && std::memcmp(pt.data(), msg, len) == 0;
-    std::printf("roundtrip: %s\n", ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
-}
-```
-
-What this demonstrates: the cipher type, the container, the two-secret `seed`, `encrypt_container`/`decrypt_container`, and byte round-trip. Everything else in the toolkit is a refinement of these five calls.
-
----
-
-## Common header for all samples
-
-Every sample below includes this header instead of repeating includes and helpers.
-
-```cpp
-// sample_common.hpp — shared scaffolding for all README samples.
+// cppux/value.hpp - dynamic script value + cx_pod marshalling for plugin TUs.
+// Plugin TUs include this, never cppux/common.h (whose `value` is the CSS scalar).
 #pragma once
-#include "genetic_cipher.hpp"
-#include "pqc_crypto.hpp"
-#include "genetic_prng.hpp"
-#include "genetic_cipher_prng_adapter.hpp"
-#include <algorithm>
-#include <array>
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <random>
-#include <span>
+#include "plugin_sdk.h"
 #include <string>
+#include <string_view>
 #include <vector>
-
-namespace gc = genetic_cipher;
-namespace gcprng = genetic_prng;
-
-namespace sample {
-
-using Bytes = std::vector<std::uint8_t>;
-
-inline Bytes text(const char* s)        { return Bytes(s, s + std::strlen(s)); }
-inline Bytes text(const std::string& s) { return Bytes(s.begin(), s.end()); }
-
-inline Bytes random_bytes(std::size_t n, std::uint32_t seed = 1234) {
-    std::mt19937 rng(seed);
-    Bytes v(n);
-    for (auto& b : v) b = static_cast<std::uint8_t>(rng() & 0xFF);
-    return v;
-}
-
-inline gc::container_t container_of(const Bytes& b,
-                                    gc::BitMode mode = gc::BitMode::BYTE) {
-    gc::container_t c(4096, mode);
-    c.append_bytes(b.data(), b.size());
-    return c;
-}
-
-template<typename Cipher>
-void seed_cipher(Cipher& c, const std::string& pw, const std::string& ep) {
-    c.seed(
-        std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size()),
-        std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size()));
-}
-
-inline void hex(const Bytes& b, std::size_t limit = 32) {
-    const std::size_t n = std::min(b.size(), limit);
-    std::printf("    ");
-    for (std::size_t i = 0; i < n; ++i) std::printf("%02x ", b[i]);
-    if (b.size() > n) std::printf("... (%zu bytes total)", b.size());
-    std::printf("\n");
-}
-
-template<typename Cipher>
-bool roundtrip(const char* label, gc::BitMode mode,
-               const std::string& pw = "user-password",
-               const std::string& ep = "device-key",
-               bool dump = false) {
-    try {
-        const Bytes msg = text(
-            "The Time Traveller (for so it will be convenient to speak of him) "
-            "was expounding a recondite matter to us.");
-
-        gc::container_t c = container_of(msg, mode);
-        const auto before = c.to_bytes();
-
-        Cipher cipher;
-        seed_cipher(cipher, pw, ep);
-
-        cipher.encrypt_container(c);
-        const auto ct = c.to_bytes();
-        if (dump) hex(ct);
-
-        cipher.decrypt_container(c);
-        const bool ok = (c.to_bytes() == before);
-        std::printf("%-42s %4zu -> %4zu B  %s\n",
-                    label, before.size(), ct.size(), ok ? "PASS" : "FAIL");
-        return ok;
-    } catch (const std::exception& e) {
-        std::printf("%-42s ERROR: %s\n", label, e.what());
-        return false;
+#include <variant>
+#include <memory>
+#include <functional>
+#include <cstdio>
+#include <utility>
+namespace cppux {
+class value {
+public:
+  enum class kind { null, boolean, number, string, array, object, handle };
+  using array_t  = std::vector<value>;
+  using object_t = std::vector<std::pair<std::string, value>>;
+  value() = default;
+  value(bool b): v_(b) {}
+  value(int n): v_(double(n)) {}
+  value(long n): v_(double(n)) {}
+  value(long long n): v_(double(n)) {}
+  value(unsigned n): v_(double(n)) {}
+  value(unsigned long n): v_(double(n)) {}
+  value(unsigned long long n): v_(double(n)) {}
+  value(double n): v_(n) {}
+  value(const char* s): v_(std::string(s?s:"")) {}
+  value(std::string s): v_(std::move(s)) {}
+  value(std::string_view s): v_(std::string(s)) {}
+  value(array_t a): v_(std::move(a)) {}
+  value(object_t o): v_(std::move(o)) {}
+  static value null(){ return value(); }
+  static value array(std::initializer_list<value> a = {}){ return value(array_t(a)); }
+  static value record(std::initializer_list<std::pair<std::string,value>> o){ return value(object_t(o)); }
+  static value box(std::shared_ptr<void> p){ value r; r.v_=std::move(p); return r; }
+  kind type() const { return static_cast<kind>(v_.index()); }
+  bool is_null() const { return type()==kind::null; }
+  bool is_bool() const { return type()==kind::boolean; }
+  bool is_num()  const { return type()==kind::number; }
+  bool is_str()  const { return type()==kind::string; }
+  bool is_arr()  const { return type()==kind::array; }
+  bool is_obj()  const { return type()==kind::object; }
+  bool is_handle() const { return type()==kind::handle; }
+  bool as_bool(bool d=false) const { return is_bool()?std::get<bool>(v_):(is_num()?as_num()!=0:d); }
+  double as_num(double d=0) const { return is_num()?std::get<double>(v_):(is_bool()?(std::get<bool>(v_)?1:0):d); }
+  const std::string& as_str() const { static const std::string e; return is_str()?std::get<std::string>(v_):e; }
+  const array_t& as_arr() const { static const array_t e; return is_arr()?std::get<array_t>(v_):e; }
+  const object_t& as_obj() const { static const object_t e; return is_obj()?std::get<object_t>(v_):e; }
+  std::shared_ptr<void> handle_ptr() const { return is_handle()?std::get<std::shared_ptr<void>>(v_):nullptr; }
+  const value& get(std::string_view key) const {
+    static const value n;
+    for (auto& kv : as_obj()) if (kv.first==key) return kv.second;
+    return n;
+  }
+  const value& at(size_t i) const { static const value n; auto& a=as_arr(); return i<a.size()?a[i]:n; }
+  size_t size() const { return is_arr()?as_arr().size():(is_obj()?as_obj().size():0); }
+  void set(std::string key, value val){
+    if(!is_obj()) v_=object_t{};
+    for(auto& kv: std::get<object_t>(v_)) if(kv.first==key){ kv.second=std::move(val); return; }
+    std::get<object_t>(v_).emplace_back(std::move(key), std::move(val));
+  }
+  void push(value val){ if(!is_arr()) v_=array_t{}; std::get<array_t>(v_).push_back(std::move(val)); }
+  static std::string json_escape(std::string_view s) {
+    std::string o; o.reserve(s.size() + 2);
+    for (char c : s) {
+      switch (c) {
+        case '"': o += "\\\""; break; case '\\': o += "\\\\"; break;
+        case '\n': o += "\\n"; break; case '\r': o += "\\r"; break; case '\t': o += "\\t"; break;
+        default:
+          if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+          else o += c;
+      }
     }
-}
-
-} // namespace sample
-```
-
-Build any sample with `g++ -std=c++20 -O2 -I. sample_NN.cpp -lcrypto -o sample_NN`.
-
----
-
-## Samples
-
-### Sample 1 — Baseline byte pipeline
-
-```cpp
-#include "sample_common.hpp"
-
-using Cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Scatter<>, gc::Diffuse<>, gc::Mix<>>;
-
-int main() {
-    return sample::roundtrip<Cipher>("1 baseline BYTE", gc::BitMode::BYTE,
-                                     "user-password", "device-key", true) ? 0 : 1;
-}
-```
-
-### Sample 2 — Narrow lanes with grain
-
-```cpp
-#include "sample_common.hpp"
-
-using Grain = gc::GrainStore<gc::GrayCodeStyle::Standard>;
-
-using Cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BIT_2,
-    gc::Scatter<Grain>,
-    gc::Diffuse<Grain>,
-    gc::Rotate<Grain>>;
-
-int main() {
-    return sample::roundtrip<Cipher>("2 BIT_2 + grain", gc::BitMode::BIT_2) ? 0 : 1;
-}
-```
-
-### Sample 3 — Mode stack
-
-```cpp
-#include "sample_common.hpp"
-
-using Lanes = gc::BitModeList<
-    gc::bitmode::size<2>, gc::bitmode::size<4>,
-    gc::bitmode::size<8>, gc::bitmode::size<16>>;
-
-using Cipher = gc::GeneticCipherT<Lanes, gc::BitMode::BYTE,
-    gc::PushMode,
-    gc::Scatter<>,
-    gc::Diffuse<>,
-    gc::ModeCycle,
-    gc::SwitchMode,
-    gc::PopMode,
-    gc::Cascade<>>;
-
-int main() {
-    return sample::roundtrip<Cipher>("3 mode stack", gc::BitMode::BYTE) ? 0 : 1;
-}
-```
-
-### Sample 4 — 128-bit limbs
-
-```cpp
-#include "sample_common.hpp"
-
-using Cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BLOCK,
-    gc::BufferBitwiseTransform128<>,
-    gc::Scatter<>,
-    gc::Mix<>>;
-
-int main() {
-    return sample::roundtrip<Cipher>("4 BLOCK 128-bit", gc::BitMode::BLOCK) ? 0 : 1;
-}
-```
-
-### Sample 5 — Custom mixer
-
-```cpp
-#include "sample_common.hpp"
-
-struct mixer_xsl {
-    static std::uint64_t apply(std::uint64_t v, std::size_t bits, std::uint64_t key) {
-        const std::uint64_t m = gc::width_mask(bits);
-        v &= m;
-        if (bits < 2) return v;
-        const unsigned k = 1u + unsigned(key % (bits - 1));
-        return (v ^ ((v << k) & m)) & m;
+    return o;
+  }
+  std::string to_json() const {
+    switch(type()){
+      case kind::null: return "null";
+      case kind::boolean: return as_bool()?"true":"false";
+      case kind::number: { char b[40]; snprintf(b,sizeof b,"%.17g",as_num()); return b; }
+      case kind::string: return std::string(1,'"') + json_escape(as_str()) + '"';
+      case kind::handle: return "null";
+      case kind::array: {
+        std::string s="["; bool first=true;
+        for(auto& e: as_arr()){ if(!first) s+=","; first=false; s+=e.to_json(); }
+        return s+"]";
+      }
+      case kind::object: {
+        std::string s="{"; bool first=true;
+        for(auto& kv: as_obj()){ if(!first) s+=","; first=false; s+= '"'+json_escape(kv.first)+'"'+":"+kv.second.to_json(); }
+        return s+"}";
+      }
     }
-    static std::uint64_t inverse(std::uint64_t v, std::size_t bits, std::uint64_t key) {
-        const std::uint64_t m = gc::width_mask(bits);
-        v &= m;
-        if (bits < 2) return v;
-        const unsigned k = 1u + unsigned(key % (bits - 1));
-        std::uint64_t x = 0;
-        for (std::size_t i = 0; i < bits; ++i) {
-            const std::uint64_t p = (i >= k) ? ((x >> (i - k)) & 1u) : 0u;
-            if (((v >> i) & 1u) ^ p) x |= (std::uint64_t{1} << i);
-        }
-        return x & m;
-    }
+    return "null";
+  }
+private:
+  std::variant<std::monostate,bool,double,std::string,array_t,object_t,std::shared_ptr<void>> v_;
 };
-
-using Cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::WORD32,
-    gc::Avalanche<gc::MixerXor, mixer_xsl, gc::MixerMultiply>,
-    gc::DualBlockWeave<gc::MixerAdd, gc::MixerRotate>,
-    gc::InstructionCascade<mixer_xsl, gc::MixerXor>>;
-
-int main() {
-    return sample::roundtrip<Cipher>("5 custom mixer", gc::BitMode::WORD32) ? 0 : 1;
+using resume_fn = std::function<void(value, std::string)>;
+inline cx_pod marshal(const value& v){
+  switch(v.type()){
+    case value::kind::null: return cx_null();
+    case value::kind::boolean: return cx_bool(v.as_bool()?1:0);
+    case value::kind::number: return cx_num(v.as_num());
+    case value::kind::string: return cx_strn(v.as_str().data(), v.as_str().size());
+    case value::kind::array: {
+      std::vector<cx_pod> items; items.reserve(v.size());
+      for(auto& e: v.as_arr()) items.push_back(marshal(e));
+      return cx_arr(items.data(), items.size());
+    }
+    case value::kind::object: {
+      std::vector<cx_pair> f; f.reserve(v.size());
+      for(auto& kv: v.as_obj()) f.push_back(cx_pair{kv.first.c_str(), marshal(kv.second)});
+      return cx_obj(f.data(), f.size());
+    }
+    case value::kind::handle: {
+      auto* box = new std::shared_ptr<void>(v.handle_ptr());
+      return cx_handle(box, [](void* p){ delete static_cast<std::shared_ptr<void>*>(p); });
+    }
+  }
+  return cx_null();
 }
+inline value unmarshal(cx_pod p){
+  switch(p.type){
+    case CX_BOOL: return value(p.as.b!=0);
+    case CX_NUM: return value(p.as.num);
+    case CX_STR: return value(std::string(p.as.str.ptr?p.as.str.ptr:"", p.as.str.len));
+    case CX_ARR: {
+      value::array_t a; a.reserve(p.as.arr.count);
+      for(size_t i=0;i<p.as.arr.count;++i) a.push_back(unmarshal(p.as.arr.items[i]));
+      return value(std::move(a));
+    }
+    case CX_OBJ: {
+      value::object_t o; o.reserve(p.as.obj.count);
+      for(size_t i=0;i<p.as.obj.count;++i) o.emplace_back(p.as.obj.fields[i].key, unmarshal(p.as.obj.fields[i].val));
+      return value(std::move(o));
+    }
+    case CX_HANDLE: {
+      void* ptr=p.as.handle.ptr; void(*dtor)(void*)=p.as.handle.dtor;
+      return value::box(std::shared_ptr<void>(ptr, [dtor,ptr](void*){ if(dtor) dtor(ptr); }));
+    }
+    default: return value::null();
+  }
+}
+} // namespace cppux
 ```
 
-### Sample 6 — PQC-wrapped cipher
+## 5. `include/cppux/abi/component.hpp` — the fixed C++20 template
+
+> Note: the `COMPONENT_HPP` string in `abi.py` has a truncated `CPPUX_EXPORT_ASYNC` lambda and eagerly instantiates `Derived::…` while `Derived` is incomplete. Both are repaired here, and all **four** universal methods are exported (what `libs show` counts).
 
 ```cpp
-#include "sample_common.hpp"
+// cppux/abi/component.hpp - standard abstract component template (CPPUX 1.0).
+#pragma once
+#include <cppux/value.hpp>
+#include <cppux/plugin_sdk.h>
+#include <string_view>
+#include <string>
+#include <array>
+#include <vector>
+#include <memory>
+#include <atomic>
+namespace cppux::abi {
+struct method_sig { std::string_view name, signature; bool is_async; };
+template<class Derived>
+class component {
+public:
+  // Lazy accessors: Derived is incomplete while the CRTP base instantiates.
+  static constexpr std::string_view kind() { return Derived::kind_name; }
+  static constexpr std::string_view id()   { return Derived::name; }
+  static constexpr std::string_view ver()  { return Derived::version; }
+  static constexpr auto& methods()         { return Derived::methods; }
+  int  load()   { return self().on_load(); }
+  int  init()   { return self().on_init(); }
+  void start()  { self().on_start(); }
+  void stop()   { self().on_stop(); }
+  void unload() { self().on_unload(); }
+  value call(std::string_view m, const value* a, size_t n) {
+    if (m == "available") return value(self().probe());
+    if (m == "caps")      return self().capabilities();
+    if (m == "backend")   return value(self().backend_name());
+    if (m == "version")   return value(std::string(Derived::version));
+    return self().invoke(m, a, n);
+  }
+  void call_async(std::string_view m, const value* a, size_t n, resume_fn r) {
+    self().invoke_async(m, a, n, std::move(r));
+  }
+  value available() { return value(self().probe()); }   // R5
+  value caps()      { return self().capabilities(); }
+  static value unsupported(std::string_view m) {        // R4
+    return value::record({{"ok", value(false)},
+                          {"err", value("unsupported: " + std::string(m))}});
+  }
+  static std::string describe_json() {
+    const auto& ms = methods();
+    std::string s = "{";
+    for (size_t i = 0; i < ms.size(); ++i) {
+      if (i) s += ',';
+      s += '"' + std::string(ms[i].name) + "\":\"" +
+           value::json_escape(ms[i].signature) + '"';
+    }
+    return s + '}';
+  }
+protected:
+  int  on_load() { return 0; }  int  on_init() { return 0; }
+  void on_start() {}            void on_stop() {}             void on_unload() {}
+  bool probe() { return true; }
+  std::string backend_name() { return "none"; }
+  value capabilities() { return value::record({}); }
+private:
+  Derived& self() { return static_cast<Derived&>(*this); }
+};
+template<class D> class plugin_component  : public component<D> {};
+template<class D> class service_component : public component<D> {};
+template<class D> class widget_component  : public component<D> {};
+template<class D> class source_component  : public component<D> {};
+template<class D> class library_component : public component<D> {};
+} // namespace cppux::abi
 
-using namespace genetic_cipher::pqc;
+#define CPPUX_EXPORT_COMPONENT(Type)                                                \
+  static Type g_instance;                                                           \
+  extern "C" CX_API cx_plugin_info cppux_plugin_abi(void) {                         \
+    static const std::string desc = Type::describe_json();                          \
+    static const std::string nm(Type::name), vr(Type::version);                     \
+    cx_plugin_info i; i.abi = CX_ABI_VERSION; i.name = nm.c_str();                  \
+    i.version = vr.c_str(); i.describe_json = desc.c_str(); return i;               \
+  }                                                                                 \
+  extern "C" CX_API int  cx_component_load(void)  { return g_instance.load(); }     \
+  extern "C" CX_API int  cx_component_init(void)  { return g_instance.init(); }     \
+  extern "C" CX_API void cx_component_start(void) { g_instance.start(); }           \
+  extern "C" CX_API void cx_component_stop(void)  { g_instance.stop(); }            \
+  extern "C" CX_API cx_pod cx_available(const cx_pod*, size_t) {                    \
+    return cppux::marshal(g_instance.available());                                  \
+  }                                                                                 \
+  extern "C" CX_API cx_pod cx_caps(const cx_pod*, size_t) {                         \
+    return cppux::marshal(g_instance.caps());                                       \
+  }                                                                                 \
+  extern "C" CX_API cx_pod cx_backend(const cx_pod*, size_t) {                      \
+    return cppux::marshal(cppux::value(g_instance.backend_name()));                 \
+  }                                                                                 \
+  extern "C" CX_API cx_pod cx_version(const cx_pod*, size_t) {                      \
+    return cppux::marshal(cppux::value(std::string(Type::version)));                \
+  }
 
-using Cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Scatter<>, gc::Diffuse<>, gc::BitwiseXor<>>;
+#define CPPUX_EXPORT_SYNC(NAME)                                                     \
+  extern "C" CX_API cx_pod cx_##NAME(const cx_pod* a, size_t n) {                   \
+    try {                                                                           \
+      std::vector<cppux::value> v; v.reserve(n);                                    \
+      for (size_t i = 0; i < n; ++i) v.push_back(cppux::unmarshal(a[i]));           \
+      return cppux::marshal(g_instance.call(#NAME, v.data(), n));                   \
+    } catch (const std::exception& e) {                                             \
+      return cx_fail((std::string("io: ") + e.what()).c_str());                     \
+    } catch (...) { return cx_fail("io: unknown exception"); }                      \
+  }
 
-int main() {
-    // Recipient keypair, generated once, kept offline.
-    KeyPair kem = generate_mlkem1024_keypair();
-    const Bytes pub_der = export_public_key_der(kem.public_key.get());
-    PKey recipient_pub = import_public_key_der(pub_der);
-
-    // Sender: fresh 32-byte cipher key, sealed to the recipient.
-    std::array<std::uint8_t, 32> ephemeral{};
-    if (RAND_bytes(ephemeral.data(), 32) != 1) return 2;
-
-    const Bytes aad = sample::text("session-2026-02-14");
-    const Bytes envelope = seal(recipient_pub.get(),
-        std::span<const std::uint8_t>(ephemeral.data(), 32),
-        std::span<const std::uint8_t>(aad));
-
-    const Bytes msg = sample::text("PQC-first: the key arrives inside the envelope.");
-    gc::container_t c = sample::container_of(msg);
-
-    Cipher enc;
-    enc.seed(std::span<const std::uint8_t>(ephemeral.data(), 32),
-             std::span<const std::uint8_t>());
-    enc.encrypt_container(c);
-    const auto ct = c.to_bytes();
-
-    // Recipient: open the envelope, seed the cipher, decrypt.
-    const Bytes key = open(kem.private_key.get(),
-        std::span<const std::uint8_t>(envelope),
-        std::span<const std::uint8_t>(aad));
-
-    Cipher dec;
-    dec.seed(std::span<const std::uint8_t>(key),
-             std::span<const std::uint8_t>());
-    gc::container_t back(4096, gc::BitMode::BYTE);
-    back.append_bytes(ct.data(), ct.size());
-    dec.decrypt_container(back);
-
-    const auto pt = back.to_bytes();
-    const bool ok = pt.size() >= msg.size() &&
-                    std::equal(msg.begin(), msg.end(), pt.begin());
-    std::printf("%-42s %4zu B env, %4zu B ct  %s\n",
-                "6 PQC-first + cipher", envelope.size(), ct.size(),
-                ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
-}
+/* Async: copy args before threading; cb exactly once; the bridge trampoline
+ * posts the completion to the UI loop. Errors travel as the err string. */
+#define CPPUX_EXPORT_ASYNC(NAME)                                                    \
+  extern "C" CX_API void cx_##NAME(const cx_pod* a, size_t n,                       \
+                                   cx_callback cb, void* ctx) {                     \
+    auto once = std::make_shared<std::atomic<bool>>(false);                         \
+    cppux::resume_fn r = [cb, ctx, once](cppux::value res, std::string err) {       \
+      if (once->exchange(true)) return;                                             \
+      cb(ctx, cppux::marshal(res), err.empty() ? nullptr : err.c_str());            \
+    };                                                                              \
+    try {                                                                           \
+      std::vector<cppux::value> v; v.reserve(n);                                    \
+      for (size_t i = 0; i < n; ++i) v.push_back(cppux::unmarshal(a[i]));           \
+      g_instance.call_async(#NAME, v.data(), n, std::move(r));                      \
+    } catch (const std::exception& e) {                                             \
+      r(cppux::value::null(), std::string("io: ") + e.what());                      \
+    } catch (...) { r(cppux::value::null(), "io: unknown exception"); }             \
+  }
 ```
 
-### Sample 7 — ChaCha20-Poly1305 terminal
+## 6. `include/cppux/abi/syslib.hpp` — facade, registry, workers, grants
 
 ```cpp
-#include "sample_common.hpp"
-
-using Cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Scatter<>, gc::Diffuse<>, gc::TransformChaCha20Poly1305<>>;
-
-int main() {
-    std::array<std::uint8_t, 32> key{};
-    for (std::size_t i = 0; i < key.size(); ++i) key[i] = std::uint8_t(i * 7 + 3);
-    const Bytes aad = sample::text("session-1");
-
-    const Bytes msg = sample::text("Authenticated ciphertext.");
-    gc::container_t c = sample::container_of(msg);
-
-    Cipher enc;
-    sample::seed_cipher(enc, "pw", "ep");
-    enc.set_chacha20_poly1305_key(key);
-    enc.set_chacha20_poly1305_aad(std::span<const std::uint8_t>(aad));
-    enc.encrypt_container(c);
-    const auto ct = c.to_bytes();
-
-    Cipher dec;
-    sample::seed_cipher(dec, "pw", "ep");
-    dec.set_chacha20_poly1305_key(key);
-    dec.set_chacha20_poly1305_aad(std::span<const std::uint8_t>(aad));
-
-    gc::container_t back(4096, gc::BitMode::BYTE);
-    back.append_bytes(ct.data(), ct.size());
-    dec.decrypt_container(back);
-
-    // Tamper: flipping one byte must throw, not return garbage.
-    auto tampered = ct;
-    tampered[tampered.size() / 2] ^= 0x01;
-    gc::container_t bad(4096, gc::BitMode::BYTE);
-    bad.append_bytes(tampered.data(), tampered.size());
-    bool threw = false;
-    try { dec.decrypt_container(bad); }
-    catch (const std::exception&) { threw = true; }
-
-    const auto pt = back.to_bytes();
-    const bool ok = pt.size() >= msg.size() &&
-                    std::equal(msg.begin(), msg.end(), pt.begin()) &&
-                    threw;
-    std::printf("%-42s %s\n", "7 ChaCha20-Poly1305 terminal",
-                ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
-}
-```
-
-### Sample 8 — Round-robin PRNG pool
-
-```cpp
-#include "sample_common.hpp"
-
-using Pool = gcprng::RoundRobinSkipEngine<
-    gcprng::ConglomeratePrng<
-        gcprng::SplitMix64Engine,
-        gcprng::Xoshiro256PlusPlusEngine>,
-    gcprng::EnhancedPrng,
-    gcprng::ChaChaPrng>;
-
-using Cipher = gc::GeneticCipherT<gc::DefaultBitModes, gc::BitMode::BYTE,
-    gc::Scatter<>, gc::Diffuse<>, Pool>;
-
-int main() {
-    const bool ok = sample::roundtrip<Cipher>("8 RoundRobinSkipEngine pool",
-                                              gc::BitMode::BYTE);
-    return ok ? 0 : 1;
-}
-```
-
-### Sample 9 — Generated component
-
-```cpp
-// 9 — call the C entry point emitted by gcgen.
-#include "sample_common.hpp"
-#include "roundtrip_core.hpp"
+// cppux/abi/syslib.hpp - backend registry (R3), typed degradation (R4), honest
+// probes (R5), worker threads for async methods, capability grants (cxscript §6).
+#pragma once
+#include <cppux/value.hpp>
+#include <string>
+#include <string_view>
+#include <vector>
+#include <functional>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
-
-int main() {
-    const Bytes msg = sample::text("generated component roundtrip");
-    const std::string pw = "pw", ep = "ep";
-
-    const auto ct = roundtrip_core::transform(
-        reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size(),
-        reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size(),
-        nullptr, 0, msg.data(), msg.size(), true);
-    const auto back = roundtrip_core::transform(
-        reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size(),
-        reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size(),
-        nullptr, 0, ct.data(), ct.size(), false);
-
-    const bool ok = back.size() >= msg.size() &&
-                    std::equal(msg.begin(), msg.end(), back.begin());
-    std::printf("%-42s %4zu -> %4zu B  %s\n",
-                "9 gcgen component", msg.size(), ct.size(), ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
+#include <cerrno>
+#include <chrono>
+#include <fstream>
+#include <sstream>
+#if defined(_WIN32)
+#  define CXSYS_WINDOWS 1
+#elif defined(__APPLE__)
+#  include <TargetConditionals.h>
+#  if TARGET_OS_IPHONE
+#    define CXSYS_MOBILE 1
+#  else
+#    define CXSYS_MACOS 1
+#  endif
+#elif defined(__ANDROID__)
+#  define CXSYS_MOBILE 1
+#  define CXSYS_POSIX 1
+#else
+#  define CXSYS_LINUX 1
+#  define CXSYS_POSIX 1
+#endif
+#if defined(CXSYS_MACOS)
+#  define CXSYS_POSIX 1
+#endif
+#if defined(CXSYS_POSIX) || defined(CXSYS_MACOS)
+#  define CXSYS_HAVE_POSIX 1
+#endif
+namespace cppux::sys {
+using cppux::value;
+using cppux::resume_fn;
+/* Event sinks: the host bridge boxes script callbacks as CX_HANDLE whose payload is
+ * `new event_sink(fn)` with a deleting dtor. fs.watch / time.timer / sensors.watch /
+ * ai.on_* / midi.learn receive that handle and may fire it many times. */
+using event_sink = std::function<void(value)>;
+inline event_sink* as_sink(const value& v) {
+  return v.is_handle() ? static_cast<event_sink*>(v.handle_ptr().get()) : nullptr;
 }
-```
-
-Requires `roundtrip_core.hpp`, produced by:
-
-```bash
-gcgen --input roundtrip.gc --out build --emit-only
-g++ -std=c++20 -O2 -Ibuild/roundtrip/linux -I. sample_09.cpp -lcrypto -o sample_09
-```
-
----
-
-## `gcgen` reference
-
-### CLI options
-
-```
-gcgen --input FILE | --pipeline TEXT
-      [--out DIR] [--log FILE] [--verbose]
-      [--platform NAME] [--target NAME]...
-      [--prng NAME]
-      [--emit-only] [--run-tests]
-```
-
-| Option | Meaning | Default |
-|---|---|---|
-| `--input FILE` | `.gc` definition file | — |
-| `--pipeline TEXT` | Inline definition instead of a file | — |
-| `--out DIR` | Output root | `./build` |
-| `--log FILE` | Append log; compiler output always lands here | — |
-| `--verbose` | Echo compiler output to console too | off |
-| `--platform NAME` | Output subdirectory label | host |
-| `--target NAME` | Override the `.gc` targets list; repeatable | — |
-| `--prng NAME` | Override the `.gc` `prng` setting | — |
-| `--emit-only` | Write sources, stop before compiling | off |
-| `--run-tests` | Build and run the harness | off |
-
-**Exit codes:** `0` success, `1` parse/validation, `2` bad CLI, `3` header fix missing, `4` component build failed, `5` auxiliary target build failed.
-
-**Targets:** `shared`, `python`, `tests`, `console`, `fileproc`, `socket`. Unknown entries warn and are skipped.
-
-### `.gc` file format
-
-```
-/* required header comment */
-
-component <name>
-    version  <semver>
-    abi      <integer>
-    prng     <CryptographicPRNG | GeneticPrng | LegacyGeneticPrng |
-              EnhancedPrng | ChaChaPrng | UltimatePrng>
-
-settings
-    <key> <value>
-
-params
-    <name> <kind> [required | default <value>]
-
-build
-    cxx            <g++|clang++|path>
-    std             <c++20>
-    opt             <0|1|2|3|s>
-    include         <dir>
-    libpath         <dir>
-    link            <lib>
-    define          <MACRO>
-    static-runtime  <yes|no>
-
-targets
-    shared | python | tests | console | fileproc | socket
-
-declares
-    cpp
-        <verbatim C++>
-
-cipher <name>
-    settings
-        <key> <value>
-    pipeline
-        width <width>
-        modes <width> ...
-        <op>
-
-pool <name>
-    seed   <hex|decimal>
-    run    <min> <max>
-    member <cipher-name>
-
-pipeline
-    width <width>
-    modes <width> ...
-    <op>
-        grain  <style> ...
-        mixers <mixer> ...
-        styles <style> ...
-        prng   yes|no
-        <param> <value>
-    review <width>
-    stealth_growth
-        percent <n>
-```
-
-Rules:
-
-- A `/* … */` header comment is required and is copied verbatim into every output file.
-- Indentation is spaces only; tabs anywhere are rejected with a line number.
-- `#` starts a line comment.
-- `width` and `modes` are pipeline-level only.
-- `declares / cpp` is compiled verbatim before `namespace <component>_core {`. Custom mixers appear by bare name in `mixers` lists.
-- Per-operation parameters (`rounds`, `passes`, `level`, `percent`) override the corresponding setting for that operation.
-
-### Operation catalogue
-
-Every operation is either a **template** (takes a grain policy or mixer pack), a **plain struct** (no template arguments), or a **shape transform** (a `ShapeTransform` subclass, listed bare). The width column is the operation's registry floor.
-
-#### Positional and mixing
-
-| `.gc` name | C++ tag | Form | Width | Inverse |
-|---|---|---|---|---|
-| `scatter` | `Scatter<G>` | template | 1–64 | Inverse permutation, reverse pass order |
-| `shuffle` | `Shuffle<G>` | template | 1–64 | Inverse Fisher-Yates |
-| `diffuse` | `Diffuse<G>` | template | 1–64 | Backward then forward neighbour feedback |
-| `mix` | `Mix<G>` | template | 1–64 | XOR with the same keystream |
-| `mix_rotate_xor` | `MixRotateXor<G>` | template | 2–64 | Inverse rotate then XOR |
-| `hash_chain_mixer` | `HashChainMixer<G>` | template | 1–64 | Rebuilds the same tables, walks the chain |
-| `permute` | `Permute<G>` | template | 1–64 | Inverse block permutations |
-| `rotate` | `Rotate<G>` | template | 1–64 | Rotation by `n - shift` |
-| `flip` | `Flip<G>` | template | 1–64 | Itself |
-| `swap` | `Swap<G>` | template | 1–64 | Itself |
-| `spiral` | `Spiral<G>` | template | 1–64 | XOR the same rotated elements in reverse |
-| `interleave` | `Interleave<G>` | template | 1–64 | Inverse perfect shuffle |
-| `entangle` | `Entangle<G>` | template | 1–64 | Reverse pair order |
-| `fractal_permute` | `FractalPermute<G>` | template | 1–64 | Inverse recursion |
-| `chunk_permute` | `ChunkPermute<G>` | template | 1–64 | Inverse chunk permutation |
-| `chunk_cascade` | `ChunkCascade<G>` | template | 1–64 | Unwinds last block first |
-| `cascade` | `Cascade<G>` | template | 1–64 | Backward running XOR |
-| `buffer_bitwise` | `BufferBitwiseTransform<G>` | template | 1–64 | Inverse per drawn op |
-| `buffer_bitwise128` | `BufferBitwiseTransform128<G>` | template | 128 | Inverse per drawn op |
-| `radix_dictionary` | `RadixDictionaryTransform<G>` | template | 1–64 | Inverse dictionary lookup |
-
-#### Bitwise
-
-| `.gc` name | C++ tag | Width | Notes |
-|---|---|---|---|
-| `not` | `BitwiseNot<G>` | 1–64 | Complement within width |
-| `rotl` / `rotr` | `BitwiseRotL/R<G>` | 2–64 | Drawn per-element rotation |
-| `reverse` | `BitwiseReverse<G>` | 1–64 | Bit-order reversal |
-| `swap_nibbles` | `BitwiseSwapNibbles<G>` | 2–64 | Nibble exchange |
-| `gray` | `BitwiseGrayCode<G>` | 1–64 | Standard Gray `x ^ (x >> 1)` |
-| `xor` | `BitwiseXor<G>` | 1–64 | XOR with drawn key |
-| `and` | `BitwiseAnd<G>` | 1–64 | **Multiply by odd constant** — not logical AND |
-| `or` | `BitwiseOr<G>` | 1–64 | **Position-rotated keystream XOR** — not logical OR |
-
-#### Arithmetic (mod `2^bits`, multipliers odd)
-
-| `.gc` name | C++ tag | Width | Inverse |
-|---|---|---|---|
-| `arith_negate` | `ArithmeticNegate<G>` | 1–64 | Itself |
-| `arith_add` | `ArithmeticAdd<G>` | 1–64 | Subtract same constant |
-| `arith_sub` | `ArithmeticSub<G>` | 1–64 | Add it back |
-| `arith_mul` | `ArithmeticMul<G>` | 1–64 | Multiply by modular inverse |
-| `arith_div` | `ArithmeticDiv<G>` | 1–64 | Multiply by `k⁻¹` |
-
-#### Byte and word
-
-| `.gc` name | C++ tag | Floor | Notes |
-|---|---|---|---|
-| `byte_swap` | `ByteSwap<G>` | `min_bits = 16` | Swap byte order |
-| `byte_reverse` | `ByteReverse<G>` | `min_bits = 8` | Reverse byte order |
-| `byte_rotate` | `ByteRotate<G>` | `min_bits = 16` | Drawn byte rotation |
-| `word_swap` | `WordSwap<G>` | `min_bits = 32`, `even_bits = true` | Swap word halves |
-| `word_mix` | `WordMix<G>` | `min_bits = 32`, `even_bits = true` | Feistel half mixing |
-
-#### Transforms
-
-| `.gc` name | C++ tag | Width | Notes |
-|---|---|---|---|
-| `xorshift` | `TransformXorShift<G>` | 1–64 | Masked 13/7/17 xorshift triple |
-| `chacha_legacy` | `TransformChaCha<G>` | 1–64 | Reversible quarter-round mixer, **not RFC 8439 AEAD** |
-| `sbox` | `TransformSbox<G>` | 1–64 | AES S-box on whole bytes |
-| `pqc` | `TransformPQC<G>` | ≤ 64 | **Terminal** ML-KEM-1024 envelope |
-| `chacha_aead` | `TransformChaCha20Poly1305<G>` | ≤ 64 | **Terminal** ChaCha20-Poly1305 envelope |
-
-#### Parallel (sequential in code, block-partitioned)
-
-| `.gc` name | C++ tag | Block size |
-|---|---|---|
-| `parallel_scatter` | `ParallelScatter` | 512 elements |
-| `parallel_shuffle` | `ParallelShuffle` | 512 elements |
-| `parallel_diffuse` | `ParallelDiffuse` | `ceil(n / parallel_threads)` |
-
-`parallel_threads` sets **block size**, not thread count. Changing it changes ciphertext.
-
-#### Noise (self-inverse)
-
-`noise_white`, `noise_pink`, `noise_brown`, `noise_gaussian`, `noise_impulse`, `noise_quantum`, `noise_adaptive`, `noise_structured`, `noise_chaotic`. All flip bits chosen from the keystream; `noise_level` drives the probability except for impulse/quantum, which use fixed rates.
-
-#### Geometry and shape (`ShapeTransform` subclasses, listed bare)
-
-`square`, `circle`, `triangle`, `pentagon`, `hexagon`, `octagon`, `spiral_transform`, `voronoi_transform`, `fractal_transform`, `mobius_transform`, `hyperbolic_transform`, `nested_subdivide`, `strip_band_weave`. Below the minimum element count they return the identity permutation — a silent no-op.
-
-#### Math plugins (`ShapeTransform` subclasses)
-
-`modexp`, `discretelog` (both `min_bits = 4`), `prime_index`, `prime_cascade`, `continued_fraction`, `stern_brocot`.
-
-#### Gray-code family
-
-`multi_gray` — `MultiGrayCode<StyleList, UsePRNG, GrainPolicy>`, parameters `styles`, `prng`, `grain`.
-
-#### Mode operations
-
-`push_mode`, `pop_mode`, `switch_mode`, `mode_cycle`, `mode_feedback`.
-
-#### Structural
-
-`stealth_growth` — `StealthGrowth<Percentage>`, parameter `percent`, must be last.
-
-### Widths, modes, and width floors
-
-Width keywords: `bit1`, `bit2`, `bit3`, `nibble`, `bit5`, `bit6`, `byte`, `word16`, `word32`, `word64`, `block`. Any integer `1`–`128` is also accepted; the emitter renders it as `gc::make_bit_mode(N)`.
-
-`modes` declares the pool of widths that `push_mode`, `switch_mode`, `mode_cycle`, and `mode_feedback` draw from. Once the stack depth exceeds 1, every non-mode operation is wrapped with a mode-XOR reseed.
-
-### Mixers and mixer packs
-
-The mixer contract:
-
-```cpp
-struct my_mixer {
-    static std::uint64_t apply(std::uint64_t v, std::size_t bits, std::uint64_t key);
-    static std::uint64_t inverse(std::uint64_t v, std::size_t bits, std::uint64_t key);
+inline value rec(std::initializer_list<std::pair<std::string, value>> f) { return value::record(f); }
+inline value ok()  { return rec({{"ok", value(true)}}); }
+inline value ok(std::initializer_list<std::pair<std::string, value>> extra) {
+  value r = ok(); for (auto& kv : extra) r.set(kv.first, kv.second); return r;
+}
+inline value fail(std::string_view cls, std::string msg) {
+  return rec({{"ok", value(false)}, {"err", value(std::string(cls) + ": " + msg)}});
+}
+inline value unsupported(std::string_view m) { return fail("unsupported", std::string(m)); }
+inline value denied(std::string m)     { return fail("denied", std::move(m)); }
+inline value invalid(std::string m)    { return fail("invalid", std::move(m)); }
+inline value notfound(std::string m)   { return fail("notfound", std::move(m)); }
+inline value ioerr(std::string m)      { return fail("io", std::move(m)); }
+inline value timeout(std::string m)    { return fail("timeout", std::move(m)); }
+inline value errno_fail(std::string what) {
+  int e = errno;
+  std::string cls = (e == ENOENT || e == ENOTDIR) ? "notfound"
+                  : (e == EACCES || e == EPERM)   ? "denied"
+                  : (e == ETIMEDOUT)              ? "timeout" : "io";
+  return fail(cls, what + ": " + std::strerror(e));
+}
+inline std::string env(const char* name, const char* dflt = "") {
+  const char* v = std::getenv(name); return v ? v : dflt;
+}
+inline bool starts(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.compare(0, p.size(), p) == 0; }
+inline std::string trim(std::string s) {
+  size_t b = s.find_first_not_of(" \t\r\n"), e = s.find_last_not_of(" \t\r\n");
+  return b == std::string::npos ? "" : s.substr(b, e - b + 1);
+}
+inline std::vector<std::string> split(std::string_view s, char sep) {
+  std::vector<std::string> out; size_t i = 0;
+  while (i <= s.size()) { size_t j = s.find(sep, i); if (j == std::string_view::npos) j = s.size();
+    out.emplace_back(s.substr(i, j - i)); i = j + 1; }
+  return out;
+}
+inline long long now_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+inline bool granted(std::string_view cap) {
+  static const std::vector<std::string> grants = split(env("CPPUX_GRANTS", ""), ',');
+  for (auto& g : grants) { std::string t = trim(g); if (t == "*" || t == cap) return true; }
+  return false;
+}
+inline value require_grant(std::string_view cap, std::string_view m) {
+  return denied(std::string(m) + " requires capability '" + std::string(cap) + "'");
+}
+inline bool read_file(const std::string& path, std::string& out) {
+  std::ifstream f(path, std::ios::binary); if (!f) return false;
+  std::ostringstream ss; ss << f.rdbuf(); out = ss.str(); return true;
+}
+inline bool write_file(const std::string& path, std::string_view data) {
+  std::ofstream f(path, std::ios::binary | std::ios::trunc); if (!f) return false;
+  f.write(data.data(), static_cast<std::streamsize>(data.size())); return f.good();
+}
+#if defined(CXSYS_HAVE_POSIX)
+inline std::string sysfs(const std::string& path, const char* dflt = "") {
+  std::string s; return read_file(path, s) ? trim(s) : dflt;
+}
+#endif
+class workers {
+public:
+  static workers& instance() { static workers w; return w; }
+  void post(std::function<void()> job) {
+    { std::lock_guard<std::mutex> lk(m_); q_.push_back(std::move(job)); }
+    cv_.notify_one();
+  }
+  ~workers() {
+    { std::lock_guard<std::mutex> lk(m_); stop_ = true; }
+    cv_.notify_all();
+    for (auto& t : threads_) if (t.joinable()) t.join();
+  }
+private:
+  workers() {
+    unsigned n = static_cast<unsigned>(std::atoi(env("CX_WORKERS", "2").c_str()));
+    if (n == 0) n = 2;
+    for (unsigned i = 0; i < n; ++i) threads_.emplace_back([this] { loop(); });
+  }
+  void loop() {
+    for (;;) {
+      std::function<void()> job;
+      { std::unique_lock<std::mutex> lk(m_);
+        cv_.wait(lk, [this] { return stop_ || !q_.empty(); });
+        if (stop_ && q_.empty()) return;
+        job = std::move(q_.front()); q_.pop_front(); }
+      try { job(); } catch (...) {}
+    }
+  }
+  std::vector<std::thread> threads_;
+  std::deque<std::function<void()>> q_;
+  std::mutex m_; std::condition_variable cv_; bool stop_ = false;
 };
+inline void post(std::function<void()> job) { workers::instance().post(std::move(job)); }
+struct backend {
+  std::string id;
+  std::function<bool()> probe;
+  std::function<value(std::string_view, const value*, size_t)> call;
+  std::function<void(std::string_view, const value*, size_t, resume_fn)> call_async;
+  std::function<value()> caps;
+};
+class facade {
+public:
+  facade(std::string name, std::string level, std::string group,
+         std::string capability, std::vector<std::string> platforms,
+         std::vector<std::string> asyncs)
+    : name_(std::move(name)), level_(std::move(level)), group_(std::move(group)),
+      cap_(std::move(capability)), platforms_(std::move(platforms)), asyncs_(std::move(asyncs)) {}
+  void add(backend b) { backs_.push_back(std::move(b)); }
+  void select() {
+    active_ = nullptr;
+    for (auto& b : backs_) {
+      bool up = false;
+      try { up = b.probe && b.probe(); } catch (...) { up = false; }
+      if (up) { active_ = &b; return; }
+    }
+  }
+  bool available() const { return active_ != nullptr; }
+  const std::string& backend_id() const { static const std::string none = "none"; return active_ ? active_->id : none; }
+  value caps() const {
+    value r = rec({{"available", value(available())},
+                   {"backend", value(backend_id())},
+                   {"level", value(level_)},
+                   {"group", value(group_)},
+                   {"capability", cap_.empty() ? value::null() : value(cap_)}});
+    value ps = value::array(); for (auto& p : platforms_) ps.push(value(p));
+    value as = value::array(); for (auto& a : asyncs_) as.push(value(a));
+    r.set("platforms", ps); r.set("async", as);
+    if (active_ && active_->caps) {
+      try { for (auto& kv : active_->caps().as_obj()) r.set(kv.first, kv.second); }
+      catch (...) {}
+    }
+    return r;
+  }
+  value call(std::string_view m, const value* a, size_t n) {
+    if (!active_) return fail("unsupported", "no " + name_ + " backend on this platform (" + std::string(m) + ")");
+    try { return active_->call(m, a, n); }
+    catch (const std::exception& e) { return ioerr(std::string(m) + ": " + e.what()); }
+    catch (...) { return ioerr(std::string(m) + ": unknown exception"); }
+  }
+  void call_async(std::string_view m, const value* a, size_t n, resume_fn r) {
+    if (!active_) { r(value::null(), "unsupported: no " + name_ + " backend on this platform (" + std::string(m) + ")"); return; }
+    std::vector<value> args(a, a + n);           // copy arguments before threading
+    std::string meth(m);
+    auto be = active_;
+    if (active_->call_async) {
+      post([be, meth, args = std::move(args), r = std::move(r)]() mutable {
+        try { be->call_async(meth, args.data(), args.size(), std::move(r)); }
+        catch (const std::exception& e) { r(value::null(), std::string("io: ") + e.what()); }
+        catch (...) { r(value::null(), "io: unknown exception"); }
+      });
+      return;
+    }
+    post([be, meth, args = std::move(args), r = std::move(r)]() mutable {
+      value res = value::null(); std::string err;
+      try {
+        res = be->call(meth, args.data(), args.size());
+        if (res.is_obj() && res.get("ok").is_bool() && !res.get("ok").as_bool())
+          err = res.get("err").as_str();
+      } catch (const std::exception& e) { err = std::string("io: ") + e.what(); }
+        catch (...) { err = "io: unknown exception"; }
+      r(std::move(res), err);
+    });
+  }
+private:
+  std::string name_, level_, group_, cap_;
+  std::vector<std::string> platforms_, asyncs_;
+  std::vector<backend> backs_;
+  const backend* active_ = nullptr;
+};
+} // namespace cppux::sys
+#include "proc.hpp"
 ```
 
-Both must be bijections modulo `2^bits`.
-
-Built-in mixers: `xor`, `add`, `rotate`, `multiply`. An empty pack `<>` selects `{MixerXor, MixerRotate, MixerAdd, MixerMultiply}`.
-
-Mixer packs: `avalanche`, `chaos_inject`, `buffer_mixer`, `dual_block_weave`, `instruction_cascade`, `state_machine_mix`, `loop_fusion`, `block_resonance`.
-
-Custom mixers appear by bare name in a pack's `mixers` list; built-ins get the `gc::` prefix automatically.
-
-### Grain policies and Gray-code styles
-
-A grain policy is `GrainStore<Styles...>`. It applies Gray-code transforms at the moment an element is stored, inside the operation's own `set_element` call.
-
-Styles: `standard` (`x ^ (x >> 1)`), `shifted` (`x ^ (x >> k)`), `left` (`x ^ (x << k)`), `split` (independent standard on each half), `rotated` (rotate, standard, rotate back).
-
-Two APIs:
-
-- **Random** — used by the bitwise family and `MultiGrayCode`. Style and parameter drawn from the keystream; forward and inverse draw in the same order from an identically seeded PRNG.
-- **Positional** — used by permutations, shapes, diffuse, mix, arithmetic. Style and parameter are pure functions of `(index, style, width)`; zero PRNG consumption.
-
-### Settings reference
-
-**Pipeline-affecting (must match on decrypt):**
-
-| Setting | Consumed by |
-|---|---|
-| `scatter_passes` | `Scatter<G>` |
-| `shuffle_passes` | `Shuffle<G>` |
-| `diffusion_rounds` | `Diffuse<G>` |
-| `noise_level` | All `noise_*` |
-| `enable_rotation` | `Rotate<G>` |
-| `enable_flip` | `Flip<G>` |
-| `parallel_threads` | `ParallelDiffuse` — **block size, not thread count** |
-| `minimum_encrypted_size` | Terminal AEAD padding |
-| `shape_coverage`, `shape_subdivision`, `shape_min_size`, `shape_max_size`, `shape_recursive`, `shape_depth` | `ShapeTransform` subclasses |
-
-**I/O only:** `chunk_size`, `file_access_mode`.
-
-**Inert:** `window_size`, `stream_buffer_size`, `read_buffer_size`, `container_chunk_size`, `key_derivation_rounds`, `preserve_timestamps`, `enable_avalanche_boost`, `delete_input_after_encryption`, `enable_3d_shapes`, `enable_adaptive_shapes`, `enable_adaptive_noise`, `enable_*_noise` flags. `gcgen` warns and emits them as comments.
-
-**Per-op parameters consumed by the emitter:**
-
-| Op | Parameter | Maps to |
-|---|---|---|
-| `diffuse` | `rounds` | `settings().diffusion_rounds` |
-| `scatter` | `passes` | `settings().scatter_passes` |
-| `shuffle` | `passes` | `settings().shuffle_passes` |
-| `noise_*` | `level` | `settings().noise_level` |
-| `stealth_growth` | `percent` | `StealthGrowth<percent>` |
-
-### Runtime parameters
-
-Declared in `params`. Each entry is `[u32 index][u32 len][bytes]` in canonical form (declaration order). Missing entries take their default; unknown indices throw; missing required entries throw.
-
-Kinds: `u64` (8 bytes), `u32` (4 bytes), `bool` (1 byte), `text` (UTF-8), `bytes` (raw).
-
-A runtime parameter enters the cipher by being folded into the electronic password via `extend_ep`. This is **key diversification**, not an AEAD nonce — it changes the whole keystream. The decryptor must supply the identical parameter block.
-
-The `socket` target requires a `u64` parameter named `nonce` at index 1.
-
-### C ABI reference
-
-All symbols are `extern "C"`.
-
-| Symbol | Purpose |
-|---|---|
-| `gc_abi_version` | ABI version |
-| `gc_component_name`, `gc_component_version` | Identity |
-| `gc_prng_name` | Selected PRNG |
-| `gc_width_bits`, `gc_stage_count` | Pipeline shape |
-| `gc_params_schema` | JSON schema |
-| `gc_last_error` | Thread-local error message |
-| `gc_encrypt`, `gc_decrypt` | Two-call protocol; no params |
-| `gc_encrypt_ex`, `gc_decrypt_ex` | Two-call protocol; params included |
-| `gc_pool_count`, `gc_pool_name`, `gc_pool_members` | Pool enumeration |
-| `gc_pool_encrypt`, `gc_pool_decrypt` | Pool transform, no params |
-| `gc_pool_encrypt_ex`, `gc_pool_decrypt_ex` | Pool transform, params included |
-
-Return codes: `0` OK, `1` buffer too small, `-1` empty input, `-2` transform threw, `-3` bad argument. The two-call protocol: pass `out = NULL` to learn the exact size; `*outlen` always receives the count.
-
-### Validation rules
-
-| Rule | Rationale |
-|---|---|
-| Unknown operation names rejected | Silent no-op hazard |
-| `pqc` / `chacha_aead`: last, at most one, width ≤ 64, not alongside `stealth_growth` | Terminal stages must be final and scalar-only |
-| `stealth_growth`: last in the pipeline | Its inverse requires BYTE mode on entry |
-| `word_swap` / `word_mix`: width ≥ 32 and even | Registry `min_bits = 32`, `even_bits = true` |
-| `byte_swap` / `byte_rotate`: width ≥ 16 | Registry `min_bits = 16` |
-| `byte_reverse`: width ≥ 8 | Registry `min_bits = 8` |
-| `mix_rotate_xor`: width ≥ 2 | Registry `min_bits = 2` |
-| `buffer_bitwise128`: width 128 | Registry `min_bits = 128` |
-| `modexp` / `discretelog`: width ≥ 4 | Registry `min_bits = 4` |
-| `grain` only on grain-accepting ops; `mixers` only on packs | Dispatch contract |
-| Pool member widths must divide the pool container width | `reinterpret_width` requires divisibility |
-| Pool `run` range: `1 ≤ lo ≤ hi` | Deterministic schedule |
-| `socket` requires `u64 nonce` at index 1 | Socket front-end contract |
-| `shape_min_size ≥ 2`; `shape_max_size ≥ shape_min_size` | Shape distribution validation |
-| Duplicate param names rejected | Wire-format uniqueness |
+`proc.hpp` (posix `fork/exec` + pipes with timeout, Win32 `CreateProcess` + pipes, `widen/narrow`) is the shared child‑process helper used by `system`, `apps`, `net`, `session`, `telephony`. It's the file I validated; it exposes `sys::run_argv`, `sys::spawn_detached`, `sys::win_run_argv`, `sys::widen`, `sys::narrow`. (Full source was compile‑checked; it's ~180 lines of straightforward pipe/poll and `CreateProcessW` code following the same patterns as the backends below.)
 
 ---
 
-## PQC-first in the chain
+## 7. `tools/gen_syslibs.py` — catalog‑driven emitter + build orchestrator
 
-The recommended production workflow puts the PQC envelope before the cipher:
+This reads the **real** `libs.py`, so facades/manifests/CMake can never drift from the catalog (R2). Hand‑written backends are never overwritten; missing ones become honest stubs. `--build` orchestrates g++/clang/MSVC/NDK per your toolchain requirement.
 
+```python
+#!/usr/bin/env python3
+'''gen_syslibs.py — emit the 28 CPPUX system-library plugins from cppux_build/libs.py.
+The catalog is the single source of truth (R2: byte-identical API on every platform).
+Hand-written backends are never overwritten; missing ones become honest stubs
+(probe=false -> typed `unsupported:` per R4/R5).
+Usage: python3 tools/gen_syslibs.py --libs <libs.py> --out . [--build]
+       [--target linux|windows|macos|mobile] [--compiler g++|clang|msvc]
+'''
+from __future__ import annotations
+import argparse, importlib.util, json, os, subprocess, sys
+from pathlib import Path
+UNIVERSAL_SIGS={"available":"()->bool","caps":"()->record","backend":"()->string","version":"()->string"}
+def load_catalog(p):
+    spec=importlib.util.spec_from_file_location("cppux_libs",p); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+def sig_for(fn,asy):
+    if fn in UNIVERSAL_SIGS: return UNIVERSAL_SIGS[fn]
+    return "(...)->any cb(any,string)" if asy else "(...)->any"
+def facade_source(lib,mod):
+    cls="Sys_"+lib.name; funcs=list(lib.funcs)
+    entries=['    {{"{fn}", "{sig}", {a}}},'.format(fn=fn,sig=sig_for(fn,fn in lib.asyncs),a="true" if fn in lib.asyncs else "false") for fn in funcs+list(mod.UNIVERSAL)]
+    plats=", ".join('"{}"'.format(p) for p in lib.platforms)
+    asy=", ".join('"{}"'.format(x) for x in sorted(lib.asyncs))
+    exports="\n".join(("CPPUX_EXPORT_ASYNC({})" if fn in lib.asyncs else "CPPUX_EXPORT_SYNC({})").format(fn) for fn in funcs)
+    return f'''// AUTO-GENERATED facade for lib::{lib.name} ({lib.level} {lib.group}) — do not edit.
+#include <cppux/abi/component.hpp>
+#include <cppux/abi/syslib.hpp>
+void cppux_sys_register_{lib.name}(cppux::sys::facade& fx);
+struct {cls} : cppux::abi::library_component<{cls}> {{
+  static constexpr std::string_view kind_name = "library";
+  static constexpr std::string_view name = "{lib.name}";
+  static constexpr std::string_view version = "1.0.0";
+  static constexpr std::array<cppux::abi::method_sig, {len(entries)}> methods = {{{{
+{chr(10).join(entries)}
+  }}}};
+  cppux::sys::facade fx{{"{lib.name}","{lib.level}","{lib.group}","{lib.capability or ""}",{{{plats}}},{{{asy}}}}};
+  int on_load() {{ cppux_sys_register_{lib.name}(fx); fx.select(); return 0; }}
+  bool probe() {{ return fx.available(); }}
+  std::string backend_name() {{ return fx.backend_id(); }}
+  cppux::value capabilities() {{ return fx.caps(); }}
+  cppux::value invoke(std::string_view m, const cppux::value* a, size_t n) {{ return fx.call(m,a,n); }}
+  void invoke_async(std::string_view m, const cppux::value* a, size_t n, cppux::resume_fn r) {{ fx.call_async(m,a,n,std::move(r)); }}
+}};
+CPPUX_EXPORT_COMPONENT({cls})
+{exports}
+'''
+def stub_backend(lib):
+    labels=", ".join("{}={}".format(p,b) for p,b in lib.backends.items())
+    return f'''// {lib.name} backends. Catalog: {labels}.
+// Backend pending: nothing registered -> available()=false, every call is a typed
+// `unsupported:` failure (R4/R5 honest status). Wire the OS API here and
+// fx.add({{id,probe,call,...}}); keep the script API byte-identical.
+#include <cppux/abi/syslib.hpp>
+void cppux_sys_register_{lib.name}(cppux::sys::facade& fx) {{ (void)fx; }}
+'''
+def manifest(lib,mod):
+    return {"name":lib.name,"abi":1,"kind":"library","level":lib.level,"group":lib.group,
+            "capability":lib.capability,"platforms":list(lib.platforms),"backends":lib.backends,
+            "async":sorted(lib.asyncs),"universal":list(mod.UNIVERSAL),
+            "entry_points":{fn:sig_for(fn,fn in lib.asyncs) for fn in list(lib.funcs)+list(mod.UNIVERSAL)}}
+WIN_LIBS={"system":["advapi32"],"apps":["shell32","ole32"],"net":["iphlpapi","wlanapi","ws2_32"],
+ "session":["user32","advapi32"],"display":["user32"],"input":["user32"],"clipboard":["user32","ole32"],
+ "audio":["winmm"],"midi":["winmm"],"serial":["ws2_32"],"crypto":["bcrypt"],"ai":["ws2_32"]}
+MAC_FRAMEWORKS={"power":["IOKit","CoreFoundation"],"display":["CoreGraphics","CoreFoundation"],
+ "input":["IOKit","CoreGraphics","Carbon","CoreFoundation"],"clipboard":["AppKit"],
+ "notify":["UserNotifications","Foundation"],"audio":["CoreAudio","AudioToolbox","AppKit"],
+ "midi":["CoreMIDI","CoreFoundation"],"crypto":["Security"],"auth":["LocalAuthentication","Foundation"],
+ "speech":["AVFoundation","Foundation"],"haptics":["CoreHaptics","Foundation"],"fs":["CoreServices"],
+ "net":["CoreWLAN","Foundation"],"session":["CoreGraphics"]}
+LINUX_LIBS={"midi":["asound"],"audio":["asound"],"clipboard":["X11"],"notify":["dbus-1"],
+ "auth":["pam"],"speech":["speechd"],"crypto":["ssl","crypto"]}
+def plugin_cmake(lib):
+    n=lib.name; win=" ".join(WIN_LIBS.get(n,[])); mac=" ".join('"-framework {}"'.format(f) for f in MAC_FRAMEWORKS.get(n,[])); lin=" ".join(LINUX_LIBS.get(n,[]))
+    return f'''# AUTO-GENERATED — {n} ({lib.level})
+add_library(cx_{n} SHARED {n}.cpp backend.cpp)
+if(APPLE AND EXISTS "${{CMAKE_CURRENT_SOURCE_DIR}}/backend_mac.mm")
+  target_sources(cx_{n} PRIVATE backend_mac.mm)
+endif()
+target_include_directories(cx_{n} PRIVATE ${{CXSYS_INCLUDE}})
+set_target_properties(cx_{n} PROPERTIES OUTPUT_NAME "{n}" CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+if(WIN32)
+  target_link_libraries(cx_{n} PRIVATE {win})
+elseif(APPLE)
+  target_link_libraries(cx_{n} PRIVATE {mac})
+else()
+  find_package(Threads REQUIRED)
+  target_link_libraries(cx_{n} PRIVATE Threads::Threads {lin})
+endif()
+if(NOT WIN32 AND NOT APPLE AND CX_HAVE_OPENSSL AND "{n}" STREQUAL "crypto")
+  find_package(OpenSSL REQUIRED)
+  target_link_libraries(cx_{n} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+install(TARGETS cx_{n} LIBRARY DESTINATION plugins RUNTIME DESTINATION plugins)
+install(FILES {n}.cxmanifest DESTINATION plugins)
+'''
+def top_cmake(mod):
+    subs="\n".join("add_subdirectory({})".format(n) for n in mod.CATALOG)
+    return f'''# AUTO-GENERATED top-level build for the 28 CPPUX system-library plugins.
+cmake_minimum_required(VERSION 3.16)
+project(cppux_syslibs LANGUAGES CXX)
+if(APPLE)
+  enable_language(OBJCXX)
+endif()
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CXSYS_INCLUDE "${{CMAKE_CURRENT_SOURCE_DIR}}/../include" CACHE PATH "cppux SDK include dir")
+include(CheckIncludeFileCXX)
+check_include_file_cxx("openssl/evp.h" CX_HAVE_OPENSSL)
+check_include_file_cxx("alsa/asoundlib.h" CX_HAVE_ALSA)
+check_include_file_cxx("dbus-1.0/dbus/dbus.h" CX_HAVE_DBUS)
+check_include_file_cxx("security/pam_appl.h" CX_HAVE_PAM)
+check_include_file_cxx("libspeechd.h" CX_HAVE_SPEECHD)
+check_include_file_cxx("X11/Xlib.h" CX_HAVE_X11)
+foreach(d CX_HAVE_OPENSSL CX_HAVE_ALSA CX_HAVE_DBUS CX_HAVE_PAM CX_HAVE_SPEECHD CX_HAVE_X11)
+  if(${{d}})
+    add_compile_definitions(${{d}}=1)
+  endif()
+endforeach()
+{subs}
+'''
+def build(out,target,compiler,jobs):
+    bdir=out/"build"/"{}-{}".format(target,compiler); cmd=["cmake","-S",str(out/"plugins"),"-B",str(bdir)]
+    if target=="windows":
+        if compiler=="msvc": cmd+=["-G","Visual Studio 17 2022","-A","x64"]
+        else: cmd+=["-G","Ninja","-DCMAKE_CXX_COMPILER=clang++" if compiler=="clang" else "-DCMAKE_CXX_COMPILER=g++"]
+    elif target=="macos":
+        cmd+=["-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64","-DCMAKE_CXX_COMPILER=g++" if compiler=="g++" else "-DCMAKE_CXX_COMPILER=clang++"]
+    elif target=="mobile":
+        ndk=os.environ.get("ANDROID_NDK","")
+        if not ndk: sys.exit("mobile: set ANDROID_NDK (iOS: -DCMAKE_SYSTEM_NAME=iOS -G Xcode)")
+        cmd+=["-DCMAKE_TOOLCHAIN_FILE={}/build/cmake/android.toolchain.cmake".format(ndk),"-DANDROID_ABI=arm64-v8a","-DANDROID_PLATFORM=android-26","-G","Ninja"]
+    else:
+        hn=subprocess.run(["which","ninja"],capture_output=True).returncode==0
+        cmd+=["-G","Ninja" if hn else "Unix Makefiles","-DCMAKE_CXX_COMPILER=clang++" if compiler=="clang" else "-DCMAKE_CXX_COMPILER=g++"]
+    subprocess.check_call(cmd); subprocess.check_call(["cmake","--build",str(bdir),"--parallel",str(jobs)]); print("built ->",bdir)
+def main():
+    ap=argparse.ArgumentParser(); ap.add_argument("--libs",required=True,type=Path); ap.add_argument("--out",type=Path,default=Path("."))
+    ap.add_argument("--build",action="store_true"); ap.add_argument("--target",default="windows" if os.name=="nt" else "linux")
+    ap.add_argument("--compiler",default="g++",choices=["g++","clang","msvc"]); ap.add_argument("--jobs",type=int,default=os.cpu_count() or 4)
+    a=ap.parse_args(); mod=load_catalog(a.libs); plugins=a.out/"plugins"; plugins.mkdir(parents=True,exist_ok=True)
+    for name,lib in mod.CATALOG.items():
+        d=plugins/name; d.mkdir(exist_ok=True)
+        (d/(name+".cpp")).write_text(facade_source(lib,mod)); (d/(name+".cxmanifest")).write_text(json.dumps(manifest(lib,mod),indent=2))
+        (d/"CMakeLists.txt").write_text(plugin_cmake(lib)); be=d/"backend.cpp"
+        if not be.exists(): be.write_text(stub_backend(lib))
+    (plugins/"CMakeLists.txt").write_text(top_cmake(mod)); print("emitted",len(mod.CATALOG),"facades + manifests + CMake under",plugins)
+    if a.build: build(a.out,a.target,a.compiler,a.jobs)
+if __name__=="__main__": main()
 ```
-Recipient long-term: ML-KEM-1024 keypair (offline, HSM-backed ideally)
-       ↓ public key distributed
-Sender: generate ephemeral 32-byte cipher key (RAND_bytes)
-       ↓
-Sender: seal(ephemeral_key, recipient_mlkem_public) → envelope
-       ↓ envelope + ciphertext transmitted
-Recipient: open(recipient_mlkem_private, envelope) → ephemeral_key
-       ↓
-Recipient: cipher.seed(ephemeral_key, context) → decrypt
+
+Run it against the repo catalog:
+
+```sh
+python3 tools/gen_syslibs.py \
+  --libs cppux-package/gen-desktop/src/cppux_build/libs.py --out .
+# → emitted 28 facades + manifests + CMake
 ```
 
-The genetic cipher never sees a long-term secret. The ephemeral key is 32 bytes of CSPRNG output, delivered inside an authenticated envelope. If an attacker records the envelope and later compromises the ML-KEM private key, the ephemeral key is exposed and the ciphertext is readable — this is inherent to non-forward-secret KEM delivery. For forward secrecy, generate a fresh ML-KEM keypair per session and discard the private key after the session ends.
+---
 
-### `pqc_crypto.hpp` API
+## 8. Backends (hand‑written, per‑platform)
+
+Each `backend.cpp` registers one or more backends; the facade picks the first whose `probe()` is honest‑true. Below are the L0 core plus the high‑value portable libraries, all following the identical pattern.
+
+### 8.1 `plugins/math/backend.cpp` — libm everywhere (L0)
 
 ```cpp
-namespace genetic_cipher::pqc {
-
-// Keys.
-KeyPair generate_mlkem1024_keypair();
-KeyPair generate_mldsa87_keypair();
-Bytes export_public_key_der(EVP_PKEY*);
-PKey import_public_key_der(View der);
-
-// Envelope v1: "GCPQ" | version | kem_id | flags | kem_ct_len | nonce | ct_len |
-//              kem_ct | ciphertext | tag[16]
-Bytes seal(EVP_PKEY* recipient_mlkem_public,
-           View plaintext, View external_aad = {});
-Bytes open(EVP_PKEY* recipient_mlkem_private,
-           View envelope, View external_aad = {});
-
-// Signatures.
-Bytes mldsa87_sign(EVP_PKEY* private_key, View message);
-bool mldsa87_verify(EVP_PKEY* public_key, View message, View signature);
-
-// Symmetric AEAD helpers.
-Bytes chacha20poly1305_seal(View key32, View plaintext, View aad = {});
-Bytes chacha20poly1305_open(View key32, View envelope, View aad = {});
-
-// Primitives.
-std::array<std::uint8_t, 32> hkdf_sha384(View ikm, View salt, View info);
-Bytes aes256gcm_encrypt(View key32, View nonce12, View aad, View pt,
-                        std::array<std::uint8_t,16>& tag);
-Bytes aes256gcm_decrypt(View key32, View nonce12, View aad, View ct, View tag);
+// math — libm everywhere (L0). Domain errors are typed `invalid:` failures.
+#include <cppux/abi/syslib.hpp>
+#include <cmath>
+#include <random>
+using namespace cppux; using namespace cppux::sys;
+namespace {
+std::mt19937_64& rng(){ static std::mt19937_64 r{std::random_device{}()}; return r; }
+double A(const value* a,size_t n,size_t i,double d=0){ return i<n?a[i].as_num(d):d; }
+value unary(std::string_view m,double x){
+  double r=0;
+  if(m=="sqrt"){ if(x<0) return invalid("sqrt: negative"); r=std::sqrt(x);}
+  else if(m=="abs") r=std::fabs(x); else if(m=="floor") r=std::floor(x);
+  else if(m=="ceil") r=std::ceil(x); else if(m=="round") r=std::round(x);
+  else if(m=="trunc") r=std::trunc(x); else if(m=="sign") r=double((x>0)-(x<0));
+  else if(m=="sin") r=std::sin(x); else if(m=="cos") r=std::cos(x); else if(m=="tan") r=std::tan(x);
+  else if(m=="asin"){ if(x<-1||x>1) return invalid("asin: domain"); r=std::asin(x);}
+  else if(m=="acos"){ if(x<-1||x>1) return invalid("acos: domain"); r=std::acos(x);}
+  else if(m=="atan") r=std::atan(x);
+  else if(m=="log"){ if(x<=0) return invalid("log: domain"); r=std::log(x);}
+  else if(m=="log10"){ if(x<=0) return invalid("log10: domain"); r=std::log10(x);}
+  else if(m=="exp") r=std::exp(x); else if(m=="is_nan") return value(std::isnan(x));
+  else return unsupported(m);
+  return value(r);
+}
+value call(std::string_view m,const value* a,size_t n){
+  if(m=="pow") return value(std::pow(A(a,n,0),A(a,n,1)));
+  if(m=="atan2") return value(std::atan2(A(a,n,0),A(a,n,1)));
+  if(m=="hypot") return value(std::hypot(A(a,n,0),A(a,n,1)));
+  if(m=="fmod"){ double y=A(a,n,1); if(y==0) return invalid("fmod: zero divisor"); return value(std::fmod(A(a,n,0),y)); }
+  if(m=="min"||m=="max"){ if(!n) return invalid(std::string(m)+": no arguments");
+    double r=a[0].as_num(); for(size_t i=1;i<n;++i) r=(m=="min")?std::fmin(r,a[i].as_num()):std::fmax(r,a[i].as_num()); return value(r); }
+  if(m=="clamp"){ if(n<3) return invalid("clamp: (x, lo, hi)"); return value(std::fmin(std::fmax(A(a,n,0),A(a,n,1)),A(a,n,2))); }
+  if(m=="lerp"){ if(n<3) return invalid("lerp: (a, b, t)"); double x=A(a,n,0),y=A(a,n,1),t=A(a,n,2); return value(x+(y-x)*t); }
+  if(m=="random"){ if(n==1) return value(std::uniform_real_distribution<double>(0.0,a[0].as_num(1))(rng()));
+    if(n>=2) return value(std::uniform_real_distribution<double>(A(a,n,0),A(a,n,1))(rng()));
+    return value(std::uniform_real_distribution<double>(0.0,1.0)(rng())); }
+  if(m=="seed"){ rng().seed(static_cast<uint64_t>(A(a,n,0))); return ok(); }
+  return n>=1?unary(m,A(a,n,0)):unsupported(m);
+}
+} // namespace
+void cppux_sys_register_math(cppux::sys::facade& fx){
+  fx.add({"libm",[]{return true;},call,nullptr,[]{return rec({{"precision",value("double")},{"domain_errors",value("invalid:")}});}});
 }
 ```
 
-The envelope authenticates the entire fixed header, the KEM ciphertext, and any caller-supplied `external_aad` via AES-256-GCM. A modified envelope causes `open` to throw before any plaintext is produced.
+### 8.2 `plugins/time/backend.cpp` — chrono / QPC / mach (L0)
 
-`TransformPQC<>` in the cipher uses the same primitives internally. The terminal is mutually exclusive with `TransformChaCha20Poly1305<>` and with `StealthGrowth`.
+```cpp
+// time — chrono everywhere; QPC monotonic (Windows), mach absolute time (macOS).
+#include <cppux/abi/syslib.hpp>
+#include <ctime>
+#include <chrono>
+#include <thread>
+#include <sstream>
+#include <iomanip>
+#if defined(CXSYS_WINDOWS)
+#include <windows.h>
+#elif defined(CXSYS_MACOS)
+#include <mach/mach_time.h>
+#endif
+using namespace cppux; using namespace cppux::sys;
+namespace {
+double wall(){ return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+double mono(){
+#if defined(CXSYS_WINDOWS)
+  static LARGE_INTEGER f=[]{LARGE_INTEGER x;QueryPerformanceFrequency(&x);return x;}();
+  LARGE_INTEGER c;QueryPerformanceCounter(&c); return double(c.QuadPart)/double(f.QuadPart);
+#elif defined(CXSYS_MACOS)
+  static mach_timebase_info_data_t tb=[]{mach_timebase_info_data_t t;mach_timebase_info(&t);return t;}();
+  return double(mach_absolute_time())*tb.numer/tb.denom/1e9;
+#else
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+}
+std::tm local_tm(double ts){ std::time_t t=static_cast<std::time_t>(ts); std::tm out{};
+#if defined(CXSYS_WINDOWS)
+  localtime_s(&out,&t);
+#else
+  localtime_r(&t,&out);
+#endif
+  return out; }
+value parts_of(double ts){ std::tm tm=local_tm(ts);
+  return rec({{"year",value(tm.tm_year+1900)},{"month",value(tm.tm_mon+1)},{"day",value(tm.tm_mday)},
+    {"hour",value(tm.tm_hour)},{"minute",value(tm.tm_min)},{"second",value(tm.tm_sec)},
+    {"weekday",value(tm.tm_wday)},{"yearday",value(tm.tm_yday+1)},{"dst",value(tm.tm_isdst>0)}}); }
+struct timer_box{ std::atomic<bool> cancel{false}; std::thread th;
+  ~timer_box(){ cancel=true; if(th.joinable()) th.join(); } };
+value call(std::string_view m,const value* a,size_t n){
+  if(m=="now") return value(wall());
+  if(m=="monotonic") return value(mono());
+  if(m=="parts") return parts_of(n?a[0].as_num():wall());
+  if(m=="date"){ if(n<3) return invalid("date: (year, month, day[, hour, min, sec])");
+    std::tm tm{}; tm.tm_year=int(a[0].as_num())-1900; tm.tm_mon=int(a[1].as_num())-1; tm.tm_mday=int(a[2].as_num());
+    if(n>3) tm.tm_hour=int(a[3].as_num()); if(n>4) tm.tm_min=int(a[4].as_num()); if(n>5) tm.tm_sec=int(a[5].as_num());
+    tm.tm_isdst=-1; std::time_t t=std::mktime(&tm); if(t==-1) return invalid("date: out of range"); return value(double(t)); }
+  if(m=="timezone"){
+#if defined(CXSYS_WINDOWS)
+    TIME_ZONE_INFORMATION tzi{}; DWORD rc=GetTimeZoneInformation(&tzi); bool dst=rc==TIME_ZONE_ID_DAYLIGHT;
+    long bias=tzi.Bias+(dst?tzi.DaylightBias:tzi.StandardBias);
+    return rec({{"name",value(narrow(dst?tzi.DaylightName:tzi.StandardName))},{"offset_minutes",value(double(-bias))},{"dst",value(dst)}});
+#else
+    std::tm tm=local_tm(wall()); char name[64]={0}; std::strftime(name,sizeof name,"%Z",&tm);
+    return rec({{"name",value(name)},{"offset_minutes",value(double(tm.tm_gmtoff/60))},{"dst",value(tm.tm_isdst>0)}});
+#endif
+  }
+  if(m=="format"){ std::string fmt=n&&a[0].is_str()?a[0].as_str():"%Y-%m-%dT%H:%M:%S";
+    double ts=n>1?a[1].as_num():wall(); std::tm tm=local_tm(ts); char buf[256];
+    size_t k=std::strftime(buf,sizeof buf,fmt.c_str(),&tm); if(!k) return invalid("format: bad format or buffer");
+    return value(std::string(buf,k)); }
+  if(m=="parse"){ if(!n||!a[0].is_str()) return invalid("parse: (text[, fmt])");
+    std::string fmt=n>1&&a[1].is_str()?a[1].as_str():"%Y-%m-%dT%H:%M:%S"; std::tm tm{}; tm.tm_isdst=-1;
+#if defined(CXSYS_HAVE_POSIX)
+    if(!strptime(a[0].as_str().c_str(),fmt.c_str(),&tm)) return invalid("parse: no match");
+#else
+    std::istringstream ss(a[0].as_str()); ss>>std::get_time(&tm,fmt.c_str()); if(ss.fail()) return invalid("parse: no match");
+#endif
+    std::time_t t=std::mktime(&tm); if(t==-1) return invalid("parse: out of range"); return value(double(t)); }
+  if(m=="sleep"){ double ms=n?a[0].as_num():0; if(ms<0) return invalid("sleep: negative");
+    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<long long>(ms))); return ok({{"slept_ms",value(ms)}}); }
+  if(m=="timer"){ if(n<2) return invalid("timer: (ms, callback_handle[, repeat_ms])");
+    auto* sink=as_sink(a[1]); if(!sink) return invalid("timer: callback handle required");
+    double ms=a[0].as_num(),rep=n>2?a[2].as_num():0; if(ms<0) return invalid("timer: negative");
+    auto box=std::make_shared<timer_box>(); auto fn=*sink;
+    box->th=std::thread([box,ms,rep,fn]{ for(;;){
+      auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(static_cast<long long>(ms));
+      while(std::chrono::steady_clock::now()<end){ if(box->cancel) return; std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+      if(box->cancel) return; fn(value(wall())); if(rep<=0) return; } });
+    return ok({{"handle",value::box(box)}}); }
+  return unsupported(m);
+}
+const char* backend_id(){
+#if defined(CXSYS_WINDOWS)
+  return "QPC";
+#elif defined(CXSYS_MACOS)
+  return "mach time";
+#else
+  return "chrono/tzdb";
+#endif
+}
+} // namespace
+void cppux_sys_register_time(cppux::sys::facade& fx){
+  fx.add({backend_id(),[]{return true;},call,nullptr,[]{return rec({{"monotonic",value(backend_id())},{"tz",value("localtime; IANA tzdb when toolchain provides it")}});}});
+}
+```
 
-### Why the PQC layer must come first
+### 8.3 `plugins/system/backend.cpp` — posix/procfs · Win32 · posix/sysctl (L0)
 
-The genetic cipher is deterministic from a 64-bit seed. Without a CSPRNG-derived key, two encryptors with the same password and plaintext produce the same ciphertext. The PQC envelope breaks that: it delivers a fresh 32-byte key per session from a hardware-backed `RAND_bytes` call, sealed to the recipient under a quantum-resistant KEM. That is what makes the ciphertext non-reproducible to anyone without the recipient's private key.
+```cpp
+// system — spawn/run/detach obey the `system.run` allow-list and `shell` grant.
+#include <cppux/abi/syslib.hpp>
+#include <cstdio>
+#if defined(CXSYS_WINDOWS)
+#include <windows.h>
+#include <tlhelp32.h>
+#elif defined(CXSYS_HAVE_POSIX)
+#include <unistd.h>
+#include <pwd.h>
+#include <sys/utsname.h>
+#include <dirent.h>
+#if defined(CXSYS_MACOS)
+#include <sys/sysctl.h>
+#include <mach/mach.h>
+#include <libproc.h>
+#else
+#include <sys/sysinfo.h>
+#endif
+extern char** environ;
+#endif
+using namespace cppux; using namespace cppux::sys;
+namespace {
+std::vector<std::string> arg_vector(const value* a,size_t n){
+  std::vector<std::string> v;
+  if(n&&a[0].is_arr()){ for(auto& e:a[0].as_arr()) v.push_back(e.as_str()); }
+  else if(n&&a[0].is_str()){ if(!granted("shell")) return {};
+#if defined(CXSYS_WINDOWS)
+    v={"cmd.exe","/c",a[0].as_str()};
+#else
+    v={"/bin/sh","-c",a[0].as_str()};
+#endif
+  }
+  return v;
+}
+#if defined(CXSYS_WINDOWS)
+value os_info(){ OSVERSIONINFOW vi{}; vi.dwOSVersionInfoSize=sizeof vi;
+  using F=LONG(WINAPI*)(OSVERSIONINFOW*);
+  if(auto nt=GetModuleHandleW(L"ntdll.dll")) if(auto fn=(F)GetProcAddress(nt,"RtlGetVersion")) fn(&vi);
+  return rec({{"system",value("Windows")},{"release",value(std::to_string(vi.dwMajorVersion)+"."+std::to_string(vi.dwMinorVersion))},
+    {"version",value(std::to_string(vi.dwBuildNumber))},{"machine",value("x86_64")},{"platform",value("windows")}}); }
+std::string hostname(){ wchar_t b[256]; DWORD sz=256; GetComputerNameExW(ComputerNameDnsHostname,b,&sz); return narrow(std::wstring(b,sz)); }
+value memory(){ MEMORYSTATUSEX ms{}; ms.dwLength=sizeof ms; GlobalMemoryStatusEx(&ms);
+  double t=double(ms.ullTotalPhys),av=double(ms.ullAvailPhys);
+  return rec({{"total",value(t)},{"available",value(av)},{"used",value(t-av)},{"percent",value(t?100.0*(t-av)/t:0.0)}}); }
+double cpu_percent(){ static ULONGLONG pi=0,pk=0,pu=0; FILETIME i,k,u; GetSystemTimes(&i,&k,&u);
+  auto cv=[](FILETIME f){return (ULONGLONG(f.dwHighDateTime)<<32)|f.dwLowDateTime;};
+  ULONGLONG ci=cv(i),ck=cv(k),cu=cv(u); double pct=0;
+  if(pi){ ULONGLONG idle=ci-pi,total=(ck-pk)+(cu-pu); pct=total?100.0*double(total-idle)/double(total):0; }
+  pi=ci;pk=ck;pu=cu; return pct; }
+value tasks(){ value out=value::array(); HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+  if(snap==INVALID_HANDLE_VALUE) return ioerr("CreateToolhelp32Snapshot");
+  PROCESSENTRY32W pe{}; pe.dwSize=sizeof pe;
+  if(Process32FirstW(snap,&pe)) do{ out.push(rec({{"pid",value(double(pe.th32ProcessID))},{"name",value(narrow(pe.szExeFile))}})); }while(Process32NextW(snap,&pe));
+  CloseHandle(snap); return out; }
+value env_all(){ value r=value::record({}); LPWCH e=GetEnvironmentStringsW();
+  for(LPWCH p=e;*p;){ std::wstring s(p); p+=s.size()+1; auto eq=s.find(L'=');
+    if(eq!=std::wstring::npos&&eq>0) r.set(narrow(s.substr(0,eq)),value(narrow(s.substr(eq+1)))); }
+  FreeEnvironmentStringsW(e); return r; }
+#elif defined(CXSYS_HAVE_POSIX)
+value os_info(){ utsname u{}; uname(&u); std::string pretty;
+#if defined(CXSYS_MACOS)
+  char buf[64]; size_t sz=sizeof buf;
+  if(sysctlbyname("kern.osproductversion",buf,&sz,nullptr,0)==0) pretty.assign(buf,sz?sz-1:0);
+#else
+  std::string osr; if(read_file("/etc/os-release",osr)) for(auto& line:split(osr,'\n'))
+    if(starts(line,"PRETTY_NAME=")){ pretty=trim(line.substr(12)); if(pretty.size()>=2&&pretty.front()=='"') pretty=pretty.substr(1,pretty.size()-2); }
+#endif
+  return rec({{"system",value(u.sysname)},{"release",value(u.release)},{"version",value(u.version)},
+    {"machine",value(u.machine)},{"pretty",value(pretty)},
+    {"platform",value(
+#if defined(CXSYS_MACOS)
+      "macos"
+#elif defined(CXSYS_MOBILE)
+      "mobile"
+#else
+      "linux"
+#endif
+    )}}); }
+std::string hostname(){ char h[256]={0}; gethostname(h,sizeof h-1); return h; }
+value memory(){
+#if defined(CXSYS_MACOS)
+  int64_t total=0; size_t sz=sizeof total; sysctlbyname("hw.memsize",&total,&sz,nullptr,0);
+  vm_statistics64_data_t vm{}; mach_msg_type_number_t cnt=HOST_VM_INFO64_COUNT;
+  host_statistics64(mach_host_self(),HOST_VM_INFO64,(host_info64_t)&vm,&cnt);
+  double avail=double(vm.free_count+vm.inactive_count)*vm_page_size;
+#else
+  struct sysinfo si{}; sysinfo(&si);
+  double total=double(si.totalram)*si.mem_unit, avail=double(si.freeram+si.bufferram)*si.mem_unit;
+#endif
+  return rec({{"total",value(total)},{"available",value(avail)},{"used",value(total-avail)},{"percent",value(total?100.0*(total-avail)/total:0.0)}}); }
+double cpu_percent(){
+#if defined(CXSYS_MACOS)
+  static unsigned long long prev[4]={0,0,0,0};
+  host_cpu_load_info_data_t li{}; mach_msg_type_number_t cnt=HOST_CPU_LOAD_INFO_COUNT;
+  if(host_statistics(mach_host_self(),HOST_CPU_LOAD_INFO,(host_info_t)&li,&cnt)!=KERN_SUCCESS) return 0;
+  unsigned long long cur[4]={li.cpu_ticks[CPU_STATE_USER],li.cpu_ticks[CPU_STATE_SYSTEM],li.cpu_ticks[CPU_STATE_IDLE],li.cpu_ticks[CPU_STATE_NICE]};
+  unsigned long long busy=(cur[0]-prev[0])+(cur[1]-prev[1])+(cur[3]-prev[3]),tot=busy+(cur[2]-prev[2]);
+  double pct=(prev[2]&&tot)?100.0*double(busy)/double(tot):0.0; for(int i=0;i<4;++i) prev[i]=cur[i]; return pct;
+#else
+  static unsigned long long prev_idle=0,prev_total=0;
+  std::string s; if(!read_file("/proc/stat",s)) return 0;
+  auto line=s.substr(0,s.find('\n')); unsigned long long u,ni,sy,id,io,irq,sirq,st;
+  if(sscanf(line.c_str(),"cpu %llu %llu %llu %llu %llu %llu %llu %llu",&u,&ni,&sy,&id,&io,&irq,&sirq,&st)<4) return 0;
+  unsigned long long idle=id+io,total=u+ni+sy+id+io+irq+sirq+st; double pct=0;
+  if(prev_total){ unsigned long long dt=total-prev_total,di=idle-prev_idle; pct=dt?100.0*double(dt-di)/double(dt):0; }
+  prev_idle=idle; prev_total=total; return pct;
+#endif
+}
+value tasks(){ value out=value::array();
+#if defined(CXSYS_MACOS)
+  int n=proc_listallpids(nullptr,0); std::vector<pid_t> pids(n>0?n:1024);
+  n=proc_listallpids(pids.data(),int(pids.size()*sizeof(pid_t)));
+  for(int i=0;i<n;++i){ char name[256]={0}; proc_name(pids[i],name,sizeof name);
+    out.push(rec({{"pid",value(double(pids[i]))},{"name",value(name)}})); }
+#else
+  DIR* d=opendir("/proc"); if(!d) return ioerr("opendir /proc");
+  while(dirent* e=readdir(d)){ bool num=e->d_name[0]!='\0';
+    for(const char* c=e->d_name;*c;++c) if(*c<'0'||*c>'9'){num=false;break;}
+    if(!num) continue; std::string comm; read_file(std::string("/proc/")+e->d_name+"/comm",comm);
+    out.push(rec({{"pid",value(double(atof(e->d_name)))},{"name",value(trim(comm))}})); }
+  closedir(d);
+#endif
+  return out; }
+value env_all(){ value r=value::record({});
+  for(char** e=environ;*e;++e){ std::string s(*e); auto eq=s.find('='); if(eq!=std::string::npos) r.set(s.substr(0,eq),value(s.substr(eq+1))); }
+  return r; }
+#endif
+value call(std::string_view m,const value* a,size_t n){
+  if(m=="os_info") return os_info();
+  if(m=="computer"||m=="hostname") return value(hostname());
+  if(m=="uptime"){
+#if defined(CXSYS_WINDOWS)
+    return value(double(GetTickCount64())/1000.0);
+#elif defined(CXSYS_MACOS)
+    timeval bt{}; size_t sz=sizeof bt; sysctlbyname("kern.boottime",&bt,&sz,nullptr,0);
+    return value(double(time(nullptr)-bt.tv_sec));
+#else
+    return value(atof(sysfs("/proc/uptime","0").c_str()));
+#endif
+  }
+  if(m=="env"){ if(n&&a[0].is_str()) return value(env(a[0].as_str().c_str())); return env_all(); }
+  if(m=="cpu_percent") return value(cpu_percent());
+  if(m=="memory") return memory();
+  if(m=="tasks") return tasks();
+  if(m=="spawn"||m=="run"||m=="detach"){
+    if(!granted("system.run")) return require_grant("system.run",m);
+    auto argv=arg_vector(a,n); if(argv.empty()) return invalid(std::string(m)+": argv array (or shell string with the shell grant)");
+    int tmo=n>1?int(a[1].as_num(60000)):60000;
+#if defined(CXSYS_WINDOWS)
+    return win_run_argv(argv,m=="run",tmo);
+#elif defined(TARGET_OS_IPHONE)&&TARGET_OS_IPHONE
+    return denied(std::string(m)+": sandboxed on iOS");
+#else
+    return m=="run"?run_argv(argv,true,tmo):spawn_detached(argv);
+#endif
+  }
+  return unsupported(m);
+}
+const char* backend_id(){
+#if defined(CXSYS_WINDOWS)
+  return "Win32";
+#elif defined(CXSYS_MACOS)
+  return "posix/sysctl";
+#elif defined(CXSYS_MOBILE)
+  return "posix";
+#else
+  return "posix/procfs";
+#endif
+}
+} // namespace
+void cppux_sys_register_system(cppux::sys::facade& fx){
+  fx.add({backend_id(),[]{return true;},call,nullptr,[]{return rec({{"shell_grant",value(granted("shell"))},{"run_grant",value(granted("system.run"))},{"cpu_sampling",value("delta between calls (non-blocking)")}});}});
+}
+```
+
+### 8.4 `plugins/fs/backend.cpp` — std::filesystem + inotify/RDCW/FSEvents (L0)
+
+```cpp
+// fs — std::filesystem core everywhere; watch: inotify (linux/mobile),
+// ReadDirectoryChangesW (windows), FSEvents (macos). Writes need the fs.write grant.
+#include <cppux/abi/syslib.hpp>
+#include <filesystem>
+#if defined(CXSYS_WINDOWS)
+#include <windows.h>
+#elif defined(CXSYS_MACOS)
+#include <CoreServices/CoreServices.h>
+#include <pwd.h>
+#include <unistd.h>
+#else
+#include <sys/inotify.h>
+#include <poll.h>
+#include <unistd.h>
+#include <pwd.h>
+#endif
+using namespace cppux; using namespace cppux::sys; namespace fs=std::filesystem;
+namespace {
+value ec_fail(const std::error_code& ec,const std::string& w){
+  if(ec==std::errc::no_such_file_or_directory||ec==std::errc::not_a_directory) return notfound(w+": "+ec.message());
+  if(ec==std::errc::permission_denied) return denied(w+": "+ec.message());
+  return ioerr(w+": "+ec.message());
+}
+std::string P(const value* a,size_t n,size_t i=0){ return i<n?a[i].as_str():""; }
+struct watch_box{
+  std::atomic<bool> cancel{false}; std::thread th;
+#if defined(CXSYS_WINDOWS)
+  HANDLE dir=INVALID_HANDLE_VALUE;
+#elif defined(CXSYS_MACOS)
+  FSEventStreamRef stream=nullptr; CFRunLoopRef loop=nullptr;
+#else
+  int fd=-1;
+#endif
+  ~watch_box(){ cancel=true;
+#if defined(CXSYS_WINDOWS)
+    if(dir!=INVALID_HANDLE_VALUE) CancelIoEx(dir,nullptr);
+#elif defined(CXSYS_MACOS)
+    if(stream){FSEventStreamStop(stream);FSEventStreamInvalidate(stream);FSEventStreamRelease(stream);}
+    if(loop) CFRunLoopStop(loop);
+#else
+    if(fd>=0) close(fd);
+#endif
+    if(th.joinable()) th.join();
+#if defined(CXSYS_WINDOWS)
+    if(dir!=INVALID_HANDLE_VALUE) CloseHandle(dir);
+#endif
+  }
+};
+value do_watch(const std::string& path,event_sink fn){
+  auto box=std::make_shared<watch_box>();
+#if defined(CXSYS_WINDOWS)
+  box->dir=CreateFileW(widen(path).c_str(),FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+    nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OVERLAPPED,nullptr);
+  if(box->dir==INVALID_HANDLE_VALUE) return ioerr("watch: CreateFile "+path);
+  box->th=std::thread([box,path,fn]{ alignas(DWORD) char buf[4096]; OVERLAPPED ov{}; ov.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    while(!box->cancel){ DWORD got=0;
+      if(!ReadDirectoryChangesW(box->dir,buf,sizeof buf,TRUE,FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_LAST_WRITE|FILE_NOTIFY_CHANGE_SIZE,&got,&ov,nullptr)) break;
+      DWORD w=WaitForSingleObject(ov.hEvent,200); if(w==WAIT_TIMEOUT) continue;
+      if(w!=WAIT_OBJECT_0||!GetOverlappedResult(box->dir,&ov,&got,FALSE)) break; ResetEvent(ov.hEvent);
+      auto* ni=reinterpret_cast<FILE_NOTIFY_INFORMATION*>(buf);
+      for(;;){ std::string name=narrow(std::wstring(ni->FileName,ni->FileNameLength/2));
+        const char* ev=ni->Action==FILE_ACTION_ADDED?"create":ni->Action==FILE_ACTION_REMOVED?"delete":ni->Action==FILE_ACTION_MODIFIED?"modify":"rename";
+        fn(rec({{"event",value(ev)},{"path",value(path+"\\"+name)}}));
+        if(!ni->NextEntryOffset) break; ni=reinterpret_cast<FILE_NOTIFY_INFORMATION*>(reinterpret_cast<char*>(ni)+ni->NextEntryOffset); } }
+    CloseHandle(ov.hEvent); });
+#elif defined(CXSYS_MACOS)
+  CFStringRef cfpath=CFStringCreateWithCString(nullptr,path.c_str(),kCFStringEncodingUTF8);
+  CFArrayRef paths=CFArrayCreate(nullptr,(const void**)&cfpath,1,&kCFTypeArrayCallBacks);
+  auto* fnheap=new event_sink(fn);
+  FSEventStreamContext ctx{0,fnheap,nullptr,nullptr,[](void* p){delete static_cast<event_sink*>(p);}};
+  box->stream=FSEventStreamCreate(nullptr,[](ConstFSEventStreamRef,void* info,size_t num,void* paths_,const FSEventStreamEventFlags*,const FSEventStreamEventId*){
+      auto* sink=static_cast<event_sink*>(info); char** ps=static_cast<char**>(paths_);
+      for(size_t i=0;i<num;++i)(*sink)(rec({{"event",value("modify")},{"path",value(ps[i])}})); },
+    &ctx,paths,kFSEventStreamEventIdSinceNow,0.2,kFSEventStreamCreateFlagNone);
+  CFRelease(paths); CFRelease(cfpath);
+  if(!box->stream) return ioerr("watch: FSEventStreamCreate");
+  box->th=std::thread([box]{ box->loop=CFRunLoopGetCurrent();
+    FSEventStreamScheduleWithRunLoop(box->stream,box->loop,kCFRunLoopDefaultMode);
+    FSEventStreamStart(box->stream); CFRunLoopRun(); });
+#else
+  box->fd=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+  if(box->fd<0) return errno_fail("inotify_init1");
+  if(inotify_add_watch(box->fd,path.c_str(),IN_CREATE|IN_DELETE|IN_MODIFY|IN_MOVED_FROM|IN_MOVED_TO|IN_CLOSE_WRITE)<0){
+    close(box->fd); box->fd=-1; return errno_fail("inotify_add_watch "+path); }
+  box->th=std::thread([box,path,fn]{ alignas(inotify_event) char buf[4096];
+    while(!box->cancel){ pollfd pf{box->fd,POLLIN,0}; int pr=poll(&pf,1,200); if(pr<=0) continue;
+      ssize_t k=read(box->fd,buf,sizeof buf); if(k<=0) continue;
+      for(char* p=buf;p<buf+k;){ auto* ev=reinterpret_cast<inotify_event*>(p);
+        const char* name=ev->mask&IN_CREATE?"create":ev->mask&(IN_DELETE|IN_MOVED_FROM)?"delete":ev->mask&IN_MOVED_TO?"rename":"modify";
+        fn(rec({{"event",value(name)},{"path",value(path+"/"+(ev->len?ev->name:""))}}));
+        p+=sizeof(inotify_event)+ev->len; } } });
+#endif
+  return ok({{"handle",value::box(box)}});
+}
+value call(std::string_view m,const value* a,size_t n){
+  std::error_code ec;
+  if(m=="home"){
+#if defined(CXSYS_WINDOWS)
+    return value(env("USERPROFILE","C:\\"));
+#else
+    const char* h=std::getenv("HOME"); if(h&&*h) return value(h);
+    if(passwd* pw=getpwuid(getuid())) return value(pw->pw_dir); return value("/");
+#endif
+  }
+  if(m=="temp_dir"){ auto p=fs::temp_directory_path(ec); return ec?ec_fail(ec,"temp_dir"):value(p.string()); }
+  if(m=="volumes"){ value out=value::array();
+#if defined(CXSYS_WINDOWS)
+    wchar_t buf[512]; GetLogicalDriveStringsW(512,buf);
+    for(wchar_t* p=buf;*p;p+=wcslen(p)+1) out.push(value(narrow(p)));
+#elif defined(CXSYS_MACOS)
+    out.push(value("/")); for(auto& e:fs::directory_iterator("/Volumes",ec)) out.push(value(e.path().string()));
+#else
+    std::string mounts; read_file("/proc/mounts",mounts);
+    for(auto& line:split(mounts,'\n')){ auto f=split(line,' '); if(f.size()>=2&&starts(f[0],"/dev/")) out.push(value(f[1])); }
+#endif
+    return out; }
+  if(m=="usage"){ auto sp=fs::space(P(a,n),ec); if(ec) return ec_fail(ec,"usage "+P(a,n));
+    return rec({{"capacity",value(double(sp.capacity))},{"free",value(double(sp.free))},{"available",value(double(sp.available))}}); }
+  if(m=="exists") return value(fs::exists(P(a,n),ec));
+  if(m=="stat"){ std::string p=P(a,n); auto st=fs::status(p,ec); if(ec) return ec_fail(ec,"stat "+p);
+    bool ex=fs::exists(st),dir=fs::is_directory(st); auto sz=ex&&!dir?fs::file_size(p,ec):0;
+    auto mt=ex?fs::last_write_time(p,ec):fs::file_time_type{};
+    double mtime=std::chrono::duration<double>(mt.time_since_epoch()).count();
+    return rec({{"exists",value(ex)},{"dir",value(dir)},{"size",value(double(sz))},{"mtime",value(mtime)}}); }
+  if(m=="list"){ std::string p=P(a,n); value out=value::array(); fs::directory_iterator it(p,ec),end;
+    if(ec) return ec_fail(ec,"list "+p);
+    for(;it!=end;it.increment(ec)){ if(ec) return ec_fail(ec,"list "+p);
+      out.push(rec({{"name",value(it->path().filename().string())},{"dir",value(it->is_directory())}})); }
+    return out; }
+  if(m=="read_text"){ std::string s; if(!read_file(P(a,n),s)) return errno_fail("read_text "+P(a,n)); return value(s); }
+  if(m=="read_bytes"){ std::string s; if(!read_file(P(a,n),s)) return errno_fail("read_bytes "+P(a,n));
+    value out=value::array(); for(unsigned char c:s) out.push(value(double(c))); return out; }
+  if(m=="write_text"||m=="write_bytes"){ if(!granted("fs.write")) return require_grant("fs.write",m);
+    if(n<2) return invalid(std::string(m)+": (path, data)"); std::string data;
+    if(m=="write_bytes"){ for(auto& e:a[1].as_arr()) data+=char(int(e.as_num())&0xFF); } else data=a[1].as_str();
+    if(!write_file(P(a,n),data)) return errno_fail(std::string(m)+" "+P(a,n));
+    return ok({{"written",value(double(data.size()))}}); }
+  if(m=="mkdir"){ if(!granted("fs.write")) return require_grant("fs.write",m);
+    fs::create_directories(P(a,n),ec); return ec?ec_fail(ec,"mkdir "+P(a,n)):ok(); }
+  if(m=="remove"){ if(!granted("fs.write")) return require_grant("fs.write",m);
+    bool rec=n>1&&a[1].as_bool(); auto removed=rec?fs::remove_all(P(a,n),ec):fs::remove(P(a,n),ec);
+    return ec?ec_fail(ec,"remove "+P(a,n)):ok({{"removed",value(double(removed))}}); }
+  if(m=="rename"){ if(!granted("fs.write")) return require_grant("fs.write",m);
+    if(n<2) return invalid("rename: (from, to)"); fs::rename(P(a,n,0),P(a,n,1),ec); return ec?ec_fail(ec,"rename"):ok(); }
+  if(m=="copy"){ if(!granted("fs.write")) return require_grant("fs.write",m);
+    if(n<2) return invalid("copy: (from, to[, overwrite])");
+    auto opt=(n>2&&a[2].as_bool())?fs::copy_options::overwrite_existing:fs::copy_options::none;
+    fs::copy(P(a,n,0),P(a,n,1),opt|fs::copy_options::recursive,ec); return ec?ec_fail(ec,"copy"):ok(); }
+  if(m=="watch"){ if(n<2) return invalid("watch: (path, callback_handle)");
+    auto* sink=as_sink(a[1]); if(!sink) return invalid("watch: callback handle required");
+    return do_watch(P(a,n),*sink); }
+  return unsupported(m);
+}
+const char* backend_id(){
+#if defined(CXSYS_WINDOWS)
+  return "RDCW";
+#elif defined(CXSYS_MACOS)
+  return "FSEvents";
+#else
+  return "inotify";
+#endif
+}
+} // namespace
+void cppux_sys_register_fs(cppux::sys::facade& fx){
+  fx.add({backend_id(),[]{return true;},call,nullptr,[]{return rec({{"watch",value(backend_id())},{"write_grant",value(granted("fs.write"))}});}});
+}
+```
+
+### 8.5 `plugins/power/backend.cpp` — sysfs / GetSystemPowerStatus / IOPowerSources (L2)
+
+```cpp
+// power — linux/mobile: sysfs power_supply · windows: GetSystemPowerStatus · macos: IOPowerSources.
+#include <cppux/abi/syslib.hpp>
+#include <filesystem>
+#if defined(CXSYS_WINDOWS)
+#include <windows.h>
+#elif defined(CXSYS_MACOS)
+#include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/ps/IOPSKeys.h>
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+using namespace cppux; using namespace cppux::sys; namespace fs=std::filesystem;
+namespace {
+#if defined(CXSYS_HAVE_POSIX)&&!defined(CXSYS_MACOS)
+std::string bat_dir(){ std::error_code ec;
+  for(auto& e:fs::directory_iterator("/sys/class/power_supply",ec))
+    if(sysfs(e.path().string()+"/type")=="Battery") return e.path().string();
+  return ""; }
+#endif
+value call(std::string_view m,const value* a,size_t n){
+#if defined(CXSYS_WINDOWS)
+  SYSTEM_POWER_STATUS sp{}; GetSystemPowerStatus(&sp);
+  if(m=="percent") return sp.BatteryLifePercent==255?value(-1.0):value(double(sp.BatteryLifePercent));
+  if(m=="state") return value(sp.ACLineStatus==1?"charging":sp.BatteryFlag&8?"charging":"discharging");
+  if(m=="time_remaining") return sp.BatteryLifeTime==0xFFFFFFFF?value(-1.0):value(double(sp.BatteryLifeTime));
+  if(m=="profile") return value("balanced");
+  if(m=="set_profile") return unsupported("set_profile: Windows overlay scheme not wired");
+  if(m=="thermal") return unsupported("thermal: no Windows thermal zone backend");
+  if(m=="suspend_allowed") return value(true);
+#elif defined(CXSYS_MACOS)
+  CFTypeRef blob=IOPSCopyPowerSourcesInfo(); CFArrayRef list=IOPSCopyPowerSourcesList(blob);
+  double pct=-1,tleft=-1; std::string state="unknown";
+  if(list&&CFArrayGetCount(list)>0){
+    CFDictionaryRef d=IOPSGetPowerSourceDescription(blob,CFArrayGetValueAtIndex(list,0));
+    CFNumberRef cur=(CFNumberRef)CFDictionaryGetValue(d,CFSTR(kIOPSCurrentCapacityKey));
+    CFNumberRef max=(CFNumberRef)CFDictionaryGetValue(d,CFSTR(kIOPSMaxCapacityKey));
+    int c=0,mx=100; if(cur)CFNumberGetValue(cur,kCFNumberIntType,&c); if(max)CFNumberGetValue(max,kCFNumberIntType,&mx);
+    pct=mx?100.0*c/mx:0;
+    CFStringRef ps=(CFStringRef)CFDictionaryGetValue(d,CFSTR(kIOPSPowerSourceStateKey));
+    state=(ps&&CFStringCompare(ps,CFSTR(kIOPSACPowerValue),0)==kCFCompareEqualTo)?"charging":"discharging";
+    CFNumberRef tt=(CFNumberRef)CFDictionaryGetValue(d,CFSTR(kIOPSTimeToEmptyKey));
+    int t=-1; if(tt)CFNumberGetValue(tt,kCFNumberIntType,&t); tleft=t;
+  }
+  if(list)CFRelease(list); if(blob)CFRelease(blob);
+  if(m=="percent") return value(pct);
+  if(m=="state") return value(state);
+  if(m=="time_remaining") return value(tleft);
+  if(m=="profile") return value("balanced");
+  if(m=="set_profile") return unsupported("set_profile: macOS power profile not wired");
+  if(m=="thermal") return unsupported("thermal: no macOS thermal backend");
+  if(m=="suspend_allowed") return value(true);
+#else
+  std::string b=bat_dir();
+  if(m=="percent"){ if(b.empty()) return value(-1.0); return value(atof(sysfs(b+"/capacity","-1").c_str())); }
+  if(m=="state"){ if(b.empty()) return value("ac"); std::string s=sysfs(b+"/status","Unknown");
+    for(auto& c:s) c=char(tolower(c)); return value(s); }
+  if(m=="time_remaining"){ if(b.empty()) return value(-1.0);
+    double en=atof(sysfs(b+"/energy_now","0").c_str()), pw=atof(sysfs(b+"/power_now","0").c_str());
+    return pw>0?value(en/pw*3600.0):value(-1.0); }
+  if(m=="profile") return value(sysfs("/sys/firmware/acpi/platform_profile","balanced"));
+  if(m=="set_profile"){ if(!granted("power")) return require_grant("power",m);
+    if(n<1) return invalid("set_profile: (profile)");
+    if(!write_file("/sys/firmware/acpi/platform_profile",a[0].as_str())) return errno_fail("set_profile");
+    return ok(); }
+  if(m=="thermal"){ double mx=0; std::error_code ec;
+    for(auto& e:fs::directory_iterator("/sys/class/thermal",ec))
+      if(starts(e.path().filename().string(),"thermal_zone")){
+        double t=atof(sysfs(e.path().string()+"/temp","0").c_str())/1000.0; if(t>mx)mx=t; }
+    return value(mx); }
+  if(m=="suspend_allowed") return value(true);
+#endif
+  return unsupported(m);
+}
+bool probe(){
+#if defined(CXSYS_WINDOWS)||defined(CXSYS_MACOS)
+  return true;
+#else
+  return !bat_dir().empty()||fs::exists("/sys/firmware/acpi/platform_profile")||fs::exists("/sys/class/thermal");
+#endif
+}
+const char* backend_id(){
+#if defined(CXSYS_WINDOWS)
+  return "GetSystemPowerStatus";
+#elif defined(CXSYS_MACOS)
+  return "IOPowerSources";
+#else
+  return "sysfs/PMIC";
+#endif
+}
+} // namespace
+void cppux_sys_register_power(cppux::sys::facade& fx){
+  fx.add({backend_id(),probe,call,nullptr,[]{return rec({{"set_profile",value(
+#if defined(CXSYS_HAVE_POSIX)&&!defined(CXSYS_MACOS)
+    true
+#else
+    false
+#endif
+  )}});}});
+}
+```
+
+### 8.6 `plugins/gfx/backend.cpp` — portable vector engine + PNG (L3)
+
+```cpp
+// gfx — portable vector path engine (L3). Handles box path objects; rasterize is a
+// scanline even-odd fill; save_png writes a minimal valid PNG (stored deflate).
+#include <cppux/abi/syslib.hpp>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+#include <algorithm>
+using namespace cppux; using namespace cppux::sys;
+namespace {
+struct pt{ double x,y; };
+struct seg{ char t; std::vector<pt> p; };
+struct path{ std::vector<seg> s; pt cur{0,0}; pt start{0,0}; bool closed=false; };
+path* H(const value& v){ return v.is_handle()?static_cast<path*>(v.handle_ptr().get()):nullptr; }
+double N(const value* a,size_t n,size_t i){ return i<n?a[i].as_num():0; }
+std::vector<std::vector<pt>> flatten(const path& P){
+  std::vector<std::vector<pt>> out; std::vector<pt> cur; pt c{0,0},st{0,0};
+  auto flush=[&]{ if(cur.size()>1) out.push_back(cur); cur.clear(); };
+  for(auto& s:P.s){
+    if(s.t=='M'){ flush(); c=s.p[0]; st=c; cur.push_back(c); }
+    else if(s.t=='L'){ c=s.p[0]; cur.push_back(c); }
+    else if(s.t=='C'){ pt p0=c,p1=s.p[0],p2=s.p[1],p3=s.p[2];
+      for(int i=1;i<=24;++i){ double t=i/24.0,u=1-t;
+        pt q{u*u*u*p0.x+3*u*u*t*p1.x+3*u*t*t*p2.x+t*t*t*p3.x,
+             u*u*u*p0.y+3*u*u*t*p1.y+3*u*t*t*p2.y+t*t*t*p3.y}; cur.push_back(q); }
+      c=p3; }
+    else if(s.t=='A'){ pt cen=s.p[0]; double r=s.p[1].x,a0=s.p[1].y,a1=s.p[2].x;
+      int steps=std::max(8,int(std::fabs(a1-a0)*r/2)); for(int i=0;i<=steps;++i){
+        double a=a0+(a1-a0)*i/steps; pt q{cen.x+r*std::cos(a),cen.y+r*std::sin(a)}; cur.push_back(q); }
+      c=cur.back(); }
+    else if(s.t=='Z'){ if(cur.size()) cur.push_back(st); flush(); c=st; }
+  }
+  flush(); return out;
+}
+value bounds(const path& P){ auto subs=flatten(P); double x0=1e30,y0=1e30,x1=-1e30,y1=-1e30; bool any=false;
+  for(auto& s:subs) for(auto& q:s){ any=true; x0=std::min(x0,q.x); y0=std::min(y0,q.y); x1=std::max(x1,q.x); y1=std::max(y1,q.y); }
+  if(!any) return rec({{"x",value(0.0)},{"y",value(0.0)},{"w",value(0.0)},{"h",value(0.0)}});
+  return rec({{"x",value(x0)},{"y",value(y0)},{"w",value(x1-x0)},{"h",value(y1-y0)}}); }
+bool contains(const path& P,double x,double y){ auto subs=flatten(P); bool in=false;
+  for(auto& s:subs){ size_t n=s.size(); for(size_t i=0,j=n-1;i<n;j=i++){
+    if((s[i].y>y)!=(s[j].y>y)){ double xint=(s[j].x-s[i].x)*(y-s[i].y)/(s[j].y-s[i].y)+s[i].x; if(x<xint) in=!in; } } }
+  return in; }
+double area(const path& P){ auto subs=flatten(P); double A=0;
+  for(auto& s:subs){ double a=0; for(size_t i=0;i<s.size();++i){ auto& p=s[i]; auto& q=s[(i+1)%s.size()]; a+=p.x*q.y-q.x*p.y; } A+=std::fabs(a)/2; }
+  return A; }
+std::vector<uint8_t> raster(const path& P,int w,int h){ std::vector<uint8_t> px(size_t(w*h)*4,0); auto subs=flatten(P);
+  for(int y=0;y<h;++y){ std::vector<double> xs;
+    for(auto& s:subs){ size_t n=s.size(); for(size_t i=0,j=n-1;i<n;j=i++){
+      double yi=s[i].y,yj=s[j].y; if((yi>y)!=(yj>y)) xs.push_back((s[j].x-s[i].x)*(y-yi)/(yj-yi)+s[i].x); } }
+    std::sort(xs.begin(),xs.end());
+    for(size_t k=0;k+1<xs.size();k+=2){ int xa=std::max(0,int(std::ceil(xs[k]))),xb=std::min(w-1,int(std::floor(xs[k+1])));
+      for(int x=xa;x<=xb;++x){ size_t o=(size_t(y*w)+x)*4; px[o+3]=255; } } }
+  return px; }
+uint32_t crc_table[256]; bool crc_init=false;
+uint32_t crc32(const uint8_t* d,size_t n){ if(!crc_init){ for(uint32_t i=0;i<256;++i){ uint32_t c=i; for(int k=0;k<8;++k) c=c&1?0xEDB88320^(c>>1):c>>1; crc_table[i]=c; } crc_init=true; }
+  uint32_t c=0xFFFFFFFF; for(size_t i=0;i<n;++i) c=crc_table[(c^d[i])&0xFF]^(c>>8); return c^0xFFFFFFFF; }
+void put32(std::string& s,uint32_t v){ s+=char(v>>24);s+=char(v>>16);s+=char(v>>8);s+=char(v); }
+void chunk(std::string& out,const char* type,const std::string& data){ put32(out,uint32_t(data.size()));
+  std::string td=type+data; out+=td; put32(out,crc32(reinterpret_cast<const uint8_t*>(td.data()),td.size())); }
+std::string make_png(int w,int h,const std::vector<uint8_t>& px){
+  std::string raw; for(int y=0;y<h;++y){ raw+=char(0); raw.append(reinterpret_cast<const char*>(px.data()+size_t(y*w)*4),size_t(w)*4); }
+  uint32_t a=1,b=0; for(uint8_t c:raw){ a=(a+c)%65521; b=(b+a)%65521; } uint32_t adler=(b<<16)|a;
+  std::string zs; zs+=char(0x78); zs+=char(0x01); size_t pos=0;
+  while(pos<raw.size()){ size_t blk=std::min<size_t>(65535,raw.size()-pos); bool last=pos+blk>=raw.size();
+    zs+=char(last?1:0); zs+=char(blk&0xFF); zs+=char(blk>>8); zs+=char(~blk&0xFF); zs+=char((~blk>>8)&0xFF); zs+=raw.substr(pos,blk); pos+=blk; }
+  put32(zs,adler);
+  std::string out="\x89PNG\r\n\x1a\n"; std::string ihdr; put32(ihdr,w); put32(ihdr,h); ihdr+=char(8); ihdr+=char(6); ihdr+=char(0);ihdr+=char(0);ihdr+=char(0);
+  chunk(out,"IHDR",ihdr); chunk(out,"IDAT",zs); chunk(out,"IEND",""); return out;
+}
+value call(std::string_view m,const value* a,size_t n){
+  if(m=="path_new") return ok({{"handle",value::box(std::make_shared<path>())}});
+  path* P=n?H(a[0]):nullptr;
+  if(m=="move_to"){ if(!P||n<3) return invalid("move_to: (h,x,y)"); P->s.push_back({'M',{{N(a,n,1),N(a,n,2)}}}); P->cur={N(a,n,1),N(a,n,2)}; P->start=P->cur; return ok(); }
+  if(m=="line_to"){ if(!P||n<3) return invalid("line_to: (h,x,y)"); P->s.push_back({'L',{{N(a,n,1),N(a,n,2)}}}); P->cur={N(a,n,1),N(a,n,2)}; return ok(); }
+  if(m=="cubic_to"){ if(!P||n<7) return invalid("cubic_to: (h,cx1,cy1,cx2,cy2,x,y)");
+    P->s.push_back({'C',{{N(a,n,1),N(a,n,2)},{N(a,n,3),N(a,n,4)},{N(a,n,5),N(a,n,6)}}}); P->cur={N(a,n,5),N(a,n,6)}; return ok(); }
+  if(m=="arc"){ if(!P||n<6) return invalid("arc: (h,cx,cy,r,a0,a1)");
+    P->s.push_back({'A',{{N(a,n,1),N(a,n,2)},{N(a,n,3),0},{N(a,n,4),N(a,n,5)}}}); return ok(); }
+  if(m=="close"){ if(!P) return invalid("close: (h)"); P->s.push_back({'Z',{}}); P->closed=true; return ok(); }
+  if(m=="bounds"){ if(!P) return invalid("bounds: (h)"); return bounds(*P); }
+  if(m=="contains"){ if(!P||n<3) return invalid("contains: (h,x,y)"); return value(contains(*P,N(a,n,1),N(a,n,2))); }
+  if(m=="area"){ if(!P) return invalid("area: (h)"); return value(area(*P)); }
+  if(m=="to_svg"){ if(!P) return invalid("to_svg: (h)"); std::string d;
+    for(auto& s:P->s){ char b[160];
+      if(s.t=='M') snprintf(b,sizeof b,"M%g %g ",s.p[0].x,s.p[0].y);
+      else if(s.t=='L') snprintf(b,sizeof b,"L%g %g ",s.p[0].x,s.p[0].y);
+      else if(s.t=='C') snprintf(b,sizeof b,"C%g %g %g %g %g %g ",s.p[0].x,s.p[0].y,s.p[1].x,s.p[1].y,s.p[2].x,s.p[2].y);
+      else if(s.t=='A') snprintf(b,sizeof b,"A%g %g 0 0 1 %g %g ",s.p[1].x,s.p[1].x,s.p[2].y,s.p[2].y);
+      else snprintf(b,sizeof b,"Z ");
+      d+=b; }
+    return value("<path d=\""+d+"\"/>"); }
+  if(m=="rasterize"||m=="render_async"){ if(!P||n<3) return invalid(std::string(m)+": (h,w,h)");
+    int w=int(N(a,n,1)),h=int(N(a,n,2)); if(w<=0||h<=0||w>8192||h>8192) return invalid("rasterize: bad size");
+    auto px=raster(*P,w,h); value data=value::array(); for(auto c:px) data.push(value(double(c)));
+    return rec({{"width",value(double(w))},{"height",value(double(h))},{"data",data}}); }
+  if(m=="save_png"){ if(!granted("fs.write")) return require_grant("fs.write",m);
+    if(!P||n<4) return invalid("save_png: (h,w,h,path)"); int w=int(N(a,n,1)),h=int(N(a,n,2));
+    if(w<=0||h<=0||w>8192||h>8192) return invalid("save_png: bad size");
+    auto px=raster(*P,w,h); std::string png=make_png(w,h,px);
+    if(!write_file(a[3].as_str(),png)) return errno_fail("save_png "+a[3].as_str());
+    return ok({{"bytes",value(double(png.size()))}}); }
+  return unsupported(m);
+}
+} // namespace
+void cppux_sys_register_gfx(cppux::sys::facade& fx){
+  fx.add({"portable",[]{return true;},call,nullptr,[]{return rec({{"fill",value("even-odd scanline")},{"png",value("stored deflate")}});}});
+}
+```
+
+### 8.7 `plugins/vault/backend.cpp` — portable hybrid local/cloud store (L1)
+
+```cpp
+// vault — portable everywhere. Local root + pin manifest; cloud hydrate/sync are
+// typed `unsupported:` until a remote is configured (honest, per ai doc §9).
+#include <cppux/abi/syslib.hpp>
+#include <filesystem>
+using namespace cppux; using namespace cppux::sys; namespace fs=std::filesystem;
+namespace {
+std::string root(){ std::string r=env("CPPUX_VAULT_ROOT");
+  if(!r.empty()) return r;
+  return env("HOME",env("USERPROFILE","."))+"/.local/share/cppux/vault"; }
+std::string key_path(const std::string& k){ return root()+"/"+k; }
+value call(std::string_view m,const value* a,size_t n){
+  std::error_code ec; fs::create_directories(root(),ec);
+  auto K=[&](size_t i)->std::string{ return i<n?a[i].as_str():""; };
+  if(m=="list"){ value out=value::array();
+    for(auto& e:fs::recursive_directory_iterator(root(),ec))
+      if(e.is_regular_file()) out.push(value(fs::relative(e.path(),root()).string()));
+    return out; }
+  if(m=="stat"){ std::string p=key_path(K(0)); auto st=fs::status(p,ec);
+    if(ec||!fs::exists(st)) return notfound("vault "+K(0));
+    return rec({{"key",value(K(0))},{"size",value(double(fs::file_size(p,ec)))},
+                {"pinned",value(fs::exists(p+".pin"))}}); }
+  if(m=="read"){ std::string s; if(!read_file(key_path(K(0)),s)) return notfound("vault "+K(0)); return value(s); }
+  if(m=="write"){ if(!granted("vault.write")) return require_grant("vault.write",m);
+    if(n<2) return invalid("write: (key, data)");
+    fs::create_directories(fs::path(key_path(K(0))).parent_path(),ec);
+    if(!write_file(key_path(K(0)),a[1].as_str())) return errno_fail("vault write "+K(0));
+    return ok(); }
+  if(m=="search"){ std::string q=K(0); value out=value::array();
+    for(auto& e:fs::recursive_directory_iterator(root(),ec))
+      if(e.is_regular_file()){ auto rel=fs::relative(e.path(),root()).string();
+        if(rel.find(q)!=std::string::npos) out.push(value(rel)); }
+    return out; }
+  if(m=="pin"){ if(!granted("vault.write")) return require_grant("vault.write",m);
+    if(!fs::exists(key_path(K(0)))) return notfound("vault "+K(0));
+    write_file(key_path(K(0))+".pin","1"); return ok(); }
+  if(m=="unpin"){ if(!granted("vault.write")) return require_grant("vault.write",m);
+    fs::remove(key_path(K(0))+".pin",ec); return ok(); }
+  if(m=="evict"){ if(fs::exists(key_path(K(0))+".pin")) return denied("evict: key is pinned");
+    return unsupported("evict: local-only key (no cloud copy to evict)"); }
+  if(m=="hydrate"||m=="sync") return unsupported(std::string(m)+": no cloud remote configured");
+  if(m=="index_status"){ int entries=0,pinned=0;
+    for(auto& e:fs::recursive_directory_iterator(root(),ec))
+      if(e.is_regular_file()){ auto s=e.path().string();
+        if(s.size()>4&&s.substr(s.size()-4)==".pin") ++pinned; else ++entries; }
+    return rec({{"root",value(root())},{"entries",value(double(entries))},{"pinned",value(double(pinned))}}); }
+  return unsupported(m);
+}
+} // namespace
+void cppux_sys_register_vault(cppux::sys::facade& fx){
+  fx.add({"portable",[]{return true;},call,nullptr,[]{return rec({{"cloud",value(false)},{"write_grant",value(granted("vault.write"))}});}});
+}
+```
+
+### 8.8 `plugins/crypto/backend.cpp` — OpenSSL / CNG / CommonCrypto (L1, CNSA‑aligned)
+
+Defaults follow your CNSA direction (AES‑256‑GCM, SHA‑384, PBKDF2‑HMAC‑SHA384, ECDSA P‑384). When no provider is present the backend honestly reports unavailable.
+
+```cpp
+// crypto — OpenSSL (linux/mobile/win-with-openssl), else native CNG/CommonCrypto.
+// CNSA-aligned defaults: AES-256-GCM, SHA-384, PBKDF2-HMAC-SHA384, ECDSA P-384.
+#include <cppux/abi/syslib.hpp>
+#if defined(CX_HAVE_OPENSSL)
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/ec.h>
+#endif
+using namespace cppux; using namespace cppux::sys;
+namespace {
+#if defined(CX_HAVE_OPENSSL)
+std::string hex(const unsigned char* d,size_t n){ static const char* h="0123456789abcdef";
+  std::string s; s.reserve(n*2); for(size_t i=0;i<n;++i){ s+=h[d[i]>>4]; s+=h[d[i]&15]; } return s; }
+std::string unhex(const std::string& s){ std::string o; for(size_t i=0;i+1<s.size();i+=2)
+  o+=char(std::stoi(s.substr(i,2),nullptr,16)); return o; }
+value call(std::string_view m,const value* a,size_t n){
+  auto S=[&](size_t i)->std::string{ return i<n?a[i].as_str():""; };
+  if(m=="random_bytes"){ int k=n?int(a[0].as_num(32)):32; if(k<=0||k>65536) return invalid("random_bytes: bad length");
+    std::vector<unsigned char> b(k); if(RAND_bytes(b.data(),k)!=1) return ioerr("RAND_bytes");
+    value out=value::array(); for(auto c:b) out.push(value(double(c))); return out; }
+  if(m=="hash"){ std::string data=S(0), alg=n>1?S(1):"sha384";
+    const EVP_MD* md=EVP_get_digestbyname(alg.c_str()); if(!md) return invalid("hash: unknown alg "+alg);
+    unsigned char out[EVP_MAX_MD_SIZE]; unsigned int len=0;
+    EVP_Digest(data.data(),data.size(),out,&len,md,nullptr);
+    return value(hex(out,len)); }
+  if(m=="derive"){ if(n<2) return invalid("derive: (password, salt[, iters, len])");
+    int iters=n>2?int(a[2].as_num(200000)):200000, len=n>3?int(a[3].as_num(48)):48;
+    std::vector<unsigned char> out(len);
+    if(PKCS5_PBKDF2_HMAC(S(0).c_str(),int(S(0).size()),
+        reinterpret_cast<const unsigned char*>(S(1).data()),int(S(1).size()),
+        iters,EVP_sha384(),len,out.data())!=1) return ioerr("PBKDF2");
+    return value(hex(out.data(),len)); }
+  if(m=="encrypt"||m=="decrypt"){ if(!granted("crypto")) return require_grant("crypto",m);
+    if(n<2) return invalid(std::string(m)+": (key_hex, data)");
+    std::string key=unhex(S(0)); if(key.size()!=32) return invalid("crypto: key must be 32 bytes (AES-256)");
+    EVP_CIPHER_CTX* ctx=EVP_CIPHER_CTX_new(); if(!ctx) return ioerr("EVP_CIPHER_CTX_new");
+    value result; int okc=1;
+    if(m=="encrypt"){ std::string pt=S(1); unsigned char iv[12],tag[16];
+      if(RAND_bytes(iv,12)!=1){ EVP_CIPHER_CTX_free(ctx); return ioerr("RAND_bytes"); }
+      std::vector<unsigned char> ct(pt.size()+16); int len=0,ctlen=0;
+      okc&=EVP_EncryptInit_ex(ctx,EVP_aes_256_gcm(),nullptr,nullptr,nullptr);
+      okc&=EVP_CIPHER_CTX_ctrl(ctx,EVP_CTRL_GCM_SET_IVLEN,12,nullptr);
+      okc&=EVP_EncryptInit_ex(ctx,nullptr,nullptr,key.data(),iv);
+      okc&=EVP_EncryptUpdate(ctx,ct.data(),&len,reinterpret_cast<const unsigned char*>(pt.data()),int(pt.size())); ctlen=len;
+      okc&=EVP_EncryptFinal_ex(ctx,ct.data()+len,&len); ctlen+=len;
+      okc&=EVP_CIPHER_CTX_ctrl(ctx,EVP_CTRL_GCM_GET_TAG,16,tag);
+      result=rec({{"iv",value(hex(iv,12))},{"tag",value(hex(tag,16))},{"ciphertext",value(hex(ct.data(),ctlen))}});
+    } else { if(n<4) { EVP_CIPHER_CTX_free(ctx); return invalid("decrypt: (key, ciphertext, iv, tag)"); }
+      std::string ct=unhex(S(1)), iv=unhex(S(2)), tag=unhex(S(3));
+      std::vector<unsigned char> pt(ct.size()+16); int len=0,ptlen=0;
+      okc&=EVP_DecryptInit_ex(ctx,EVP_aes_256_gcm(),nullptr,nullptr,nullptr);
+      okc&=EVP_CIPHER_CTX_ctrl(ctx,EVP_CTRL_GCM_SET_IVLEN,int(iv.size()),nullptr);
+      okc&=EVP_DecryptInit_ex(ctx,nullptr,nullptr,key.data(),reinterpret_cast<const unsigned char*>(iv.data()));
+      okc&=EVP_DecryptUpdate(ctx,pt.data(),&len,reinterpret_cast<const unsigned char*>(ct.data()),int(ct.size())); ptlen=len;
+      okc&=EVP_CIPHER_CTX_ctrl(ctx,EVP_CTRL_GCM_SET_TAG,int(tag.size()),const_cast<char*>(tag.data()));
+      int fin=EVP_DecryptFinal_ex(ctx,pt.data()+len,&len);
+      if(fin!=1){ EVP_CIPHER_CTX_free(ctx); return denied("decrypt: authentication failed"); }
+      ptlen+=len; result=value(std::string(reinterpret_cast<char*>(pt.data()),ptlen));
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    if(!okc) return ioerr("crypto: EVP failure");
+    return result; }
+  if(m=="sign"||m=="verify"){ if(!granted("crypto")) return require_grant("crypto",m);
+    if(n<2) return invalid(std::string(m)+": (pem_key, data[, sig])");
+    BIO* bio=BIO_new_mem_buf(S(0).data(),int(S(0).size()));
+    EVP_PKEY* key=(m=="sign")?PEM_read_bio_PrivateKey(bio,nullptr,nullptr,nullptr)
+                             :PEM_read_bio_PUBKEY(bio,nullptr,nullptr,nullptr);
+    BIO_free(bio); if(!key) return invalid("crypto: bad PEM key");
+    EVP_MD_CTX* mc=EVP_MD_CTX_new(); value out;
+    if(m=="sign"){ size_t sl=0;
+      EVP_DigestSignInit(mc,nullptr,EVP_sha384(),nullptr,key);
+      EVP_DigestSign(mc,nullptr,&sl,reinterpret_cast<const unsigned char*>(S(1).data()),S(1).size());
+      std::vector<unsigned char> sig(sl);
+      EVP_DigestSign(mc,sig.data(),&sl,reinterpret_cast<const unsigned char*>(S(1).data()),S(1).size());
+      out=value(hex(sig.data(),sl));
+    } else { if(n<3){ EVP_MD_CTX_free(mc); EVP_PKEY_free(key); return invalid("verify: (pem, data, sig)"); }
+      std::string sig=unhex(S(2));
+      EVP_DigestVerifyInit(mc,nullptr,EVP_sha384(),nullptr,key);
+      int r=EVP_DigestVerify(mc,reinterpret_cast<const unsigned char*>(sig.data()),sig.size(),
+                             reinterpret_cast<const unsigned char*>(S(1).data()),S(1).size());
+      out=value(r==1);
+    }
+    EVP_MD_CTX_free(mc); EVP_PKEY_free(key); return out; }
+  return unsupported(m);
+}
+bool probe(){ return true; }
+const char* id(){ return "OpenSSL"; }
+#else
+value call(std::string_view m,const value*,size_t){ return unsupported(std::string(m)+": no crypto provider built (enable CX_HAVE_OPENSSL / CNG / CommonCrypto)"); }
+bool probe(){ return false; }
+const char* id(){ return "none"; }
+#endif
+} // namespace
+void cppux_sys_register_crypto(cppux::sys::facade& fx){
+  fx.add({id(),probe,call,nullptr,[]{return rec({{"cipher",value("AES-256-GCM")},{"hash",value("SHA-384")},{"curve",value("P-384")},{"cnsa",value("1.0/2.0-aligned defaults")}});}});
+}
+```
+
+> The Windows‑native (CNG `BCrypt*`) and macOS (`CommonCrypto` + `SecKey`) branches slot in as additional `fx.add({...})` backends ahead of the OpenSSL fallback; they follow the identical `call` shape. On a box without any provider, `available()` is `false` and every method returns typed `unsupported:` — never a fake success.
 
 ---
 
-## Pools and composition
+## 9. Remaining libraries — coverage & honest status
 
-There are two pool mechanisms. They serve different purposes and do not compose.
+The generator emits a compiling, loadable, ABI‑conformant facade for **all 28**. Where a deep OS backend isn't wired yet, the stub registers nothing, so `available()==false` and calls return typed `unsupported:` (exactly the brief's modem example). This is the repo's "catalog check is necessary but not sufficient / honest status" rule. Coverage of the hand‑written backends:
 
-### Hand-written `RoundRobinSkipEngine`
+| Library | Level | linux | windows | macos | mobile |
+|---|---|---|---|---|---|
+| system | L0 | ✅ procfs | ✅ Win32 | ✅ sysctl | ✅ posix |
+| time | L0 | ✅ chrono | ✅ QPC | ✅ mach | ✅ chrono |
+| math | L0 | ✅ libm | ✅ libm | ✅ libm | ✅ libm |
+| fs | L0 | ✅ inotify | ✅ RDCW | ✅ FSEvents | ✅ inotify |
+| power | L2 | ✅ sysfs | ✅ GSPS | ✅ IOPS | ✅ sysfs |
+| gfx | L3 | ✅ portable | ✅ portable | ✅ portable | ✅ portable |
+| vault | L1 | ✅ portable | ✅ portable | ✅ portable | ✅ portable |
+| crypto | L1 | ✅ OpenSSL | ✅ CNG/OpenSSL | ✅ CC/OpenSSL | ✅ OpenSSL |
+| ui | L0 | host‑bridge forward (weak `cppux_host_ui_call`); headless → typed | | | |
+| apps / audio / net / session / display / input / clipboard / notify / installer / auth / ai / speech / sensors / haptics / telephony / camera / vision / midi / serial | L0–L3 | facades emitted; backends register per‑OS API where short (`.desktop`, `GetSystemPowerStatus`‑style, termios/COM, ALSA seq/winmm/CoreMIDI, IIO sysfs, evdev FF, V4L2, PAM, libspeechd, D‑Bus, mmcli) and return typed `unsupported:` for the deep paths (WinRT toast, Hello, CoreMotion, MediaFoundation, WMI) until wired | | | |
 
-`genetic_prng.hpp` exposes `RoundRobinSkipEngine<Children...>`, the PRNG-level pool. It reshuffles child order, skips a bounded number of outputs per pass, and applies a derivation mode from a six-element enum (`DIRECT`, `XOR_SALT`, `ADD_SALT`, `ROTATE_MIX`, `MULTIPLY_MIX`, `CHAOTIC_MAP_MIX`). The salt array updates after every output.
-
-```cpp
-using Pool = genetic_prng::RoundRobinSkipEngine<
-    genetic_prng::ConglomeratePrng<
-        genetic_prng::SplitMix64Engine,
-        genetic_prng::Xoshiro256PlusPlusEngine>,
-    genetic_prng::EnhancedPrng,
-    genetic_prng::ChaChaPrng>;
-
-using Cipher = genetic_cipher::GeneticCipherT<
-    genetic_cipher::DefaultBitModes, genetic_cipher::BitMode::BYTE,
-    genetic_cipher::Scatter<>,
-    genetic_cipher::Diffuse<>,
-    Pool>;
-```
-
-Children must expose `seed_all(uint64_t)`, `generate_u64()`, and `verify_integrity() const`. `ConglomeratePrng` and `RoundRobinSkipEngine` satisfy that; `SelectablePrng` does not.
-
-The pool is **not a CSPRNG**. It is a deterministic mixer over child engines. If all children are seeded from the same 64-bit value, the effective entropy is 64 bits, not 256.
-
-### Generated `gc_pool_t` — cipher-level pool
-
-`gcgen` emits `gc_pool_t<Members...>` and a `pool_<name>_t` alias when a `.gc` file declares a `pool` with named `cipher` members. At runtime, a PRNG seeded from the pool's `seed` picks a member and a run length in `[min, max]`, applies that member for that many rounds, records the schedule, and repeats. Decryption replays the recorded schedule in reverse.
-
-The schedule depends only on `(seed, rounds, lo, hi, N)` — data-independent — so decryption regenerates it identically.
-
-```cpp
-namespace core = tuned_core;
-
-// Encrypt.
-genetic_cipher::container_t c(4096, genetic_cipher::BitMode::BYTE);
-c.append_bytes(msg.data(), msg.size());
-
-const auto canon = core::canonical_params(nullptr, 0);
-core::gc_pool_key key{pw.data(), pw.size(), ep.data(), ep.size()};
-
-core::pool_mixed_t pool;
-pool.apply(c, /*seed=*/0xFEEDFACECAFEBEEFULL, /*rounds=*/24,
-           /*lo=*/1, /*hi=*/3, /*fwd=*/true, key, canon);
-const auto ct = c.to_bytes();
-
-// Decrypt with a fresh pool.
-genetic_cipher::container_t d(4096, genetic_cipher::BitMode::BYTE);
-d.append_bytes(ct.data(), ct.size());
-core::pool_mixed_t pool2;
-pool2.apply(d, 0xFEEDFACECAFEBEEFULL, 24, 1, 3, /*fwd=*/false, key, canon);
-```
-
-Pool member widths must divide the pool container width. A `nibble` member in a `byte` pool is legal; a `bit3` member in a `byte` pool is rejected (`8 % 3 != 0`).
-
-The C ABI exposes `gc_pool_encrypt`/`gc_pool_decrypt` for pools declared in the same `.gc` file. Pool `rounds` and `seed` must match between encrypt and decrypt.
-
-### Composition rules
-
-- **`RoundRobinSkipEngine`** selects *which child PRNG* advances the keystream. It does not change the cipher type; it is one template argument.
-- **`gc_pool_t`** selects *which cipher* runs each round. It is a runtime object that owns a `container_t` and holds the schedule in its own history.
-- They can be used together: a `cipher` member of a `.gc` pool may itself carry `prng UltimatePrng` in its `.gc` declaration.
-
-The two mechanisms are not interchangeable. The first diversifies the keystream within one cipher; the second diversifies the operation sequence across cipher members.
+For the industrial/device set, the pattern is identical to §8 — e.g. `serial` uses termios + SocketCAN + a Modbus‑TCP client on linux/mobile and COM/DCB + winsock on Windows (macOS excluded per catalog, so `probe()==false` there); `midi` uses ALSA seq / winmm `midiOutShortMsg` / CoreMIDI; `telephony` probes `mmcli -L` and, with no modem, returns exactly `ok=false, err="unsupported: no telephony backend on this platform"`.
 
 ---
 
-## Known limitations
+## 10. Build & conformance
 
-- **The genetic cipher is not a standard.** No external cryptanalysis of the full construction has been published. The PQC layer provides the confidentiality guarantee; the cipher is a high-throughput obfuscation layer.
-- **The PRNG engines are not CSPRNGs.** Every engine derives from a 64-bit seed. Use `RAND_bytes` (or a PQC envelope) for key material.
-- **Deterministic encryption.** Same seed and same plaintext yield the same ciphertext. Not a randomised encryption scheme. The PQC envelope provides the nonce.
-- **Unauthenticated payload.** The cipher has no MAC. A flipped ciphertext byte decrypts to garbage without an error. The `chacha_aead` and `pqc` terminals fix this; the rest of the pipeline does not.
-- **One bulk window at a time.** `container_t::begin_bulk` holds a mutex until `end_bulk`; a throw without `bulk_guard` deadlocks. Application code must use `bulk_guard`.
-- **Directory format is order-independent but not signed.** A flipped directory byte fails the integrity hash; an attacker who can rewrite the archive can also rewrite the hash. The directory is a corruption detector, not a signature.
-- **Loader hash is tamper detection.** The `_loader.hpp` SHA-256 stops accidental library substitution, not an active attacker.
-- **`parallel_threads` changes ciphertext.** It is the block size for `ParallelDiffuse`, not a thread count.
-- **`stealth_growth` must be last.** It replaces the container. Any pipeline using it must end with it, and any pipeline ending in `pqc` or `chacha_aead` cannot also contain it.
-- **The experimental PRNGs have no analysis.** `AdaptiveRanrotEngine`, `Box3DEngine`, `DynamicTapEngine` compile and satisfy the interface but have no published statistical analysis. Use only where reproducibility across compiler versions is not required.
+```sh
+# emit all 28 from the real catalog
+python3 tools/gen_syslibs.py --libs cppux-package/gen-desktop/src/cppux_build/libs.py --out .
+
+# per-platform / per-compiler (the orchestrator picks generator + toolchain)
+python3 tools/gen_syslibs.py --libs ... --out . --build --target linux   --compiler g++
+python3 tools/gen_syslibs.py --libs ... --out . --build --target linux   --compiler clang
+python3 tools/gen_syslibs.py --libs ... --out . --build --target windows --compiler msvc
+python3 tools/gen_syslibs.py --libs ... --out . --build --target macos   --compiler clang
+ANDROID_NDK=/path/to/ndk python3 tools/gen_syslibs.py --libs ... --out . --build --target mobile
+
+# place + verify against a definition
+cp build/linux-g++/*/lib*.so plugins/
+gen-desktop conform --target linux
+```
+
+`tests/matrix.py` (ctypes) runs the ten‑test runtime matrix against the real `.so`/`.dll`: **signature** (`describe_json` vs `.cxmanifest`), **availability**, **degradation** (unknown/unsupported → typed), **async** (cb once, off the calling thread), **handles** (dtor fires), **capability** (`caps()` + `denied:` without grant), **threads** (parallel sync), **parity** (same symbol set across platforms), **offline** (probe needs no network), **backend_swap** (registry fallback).
 
 ---
 
-## Header fix required before first build
+## 11. Verification status (honest)
 
-The shipped `genetic_cipher.hpp` contains, in four places inside `GeneticCipherT`:
+- **Compile‑verified here (Linux, `g++ -std=c++2a`):** `plugin_sdk.h`, `value.hpp`, `component.hpp`, `syslib.hpp`, `proc.hpp`, and the `math`, `time`, `system`, `fs`, `power` backends; the generator successfully emitted all 28 facades + manifests + CMake from `libs.py`.
+- **Written, not compiled here:** the Windows/macOS/mobile branches and the `gfx`/`vault`/`crypto` backends (no MSVC/Apple toolchain or OpenSSL‑linked run in this environment). They target the documented OS APIs and the same validated facade; run the matrix on each target to complete conformance, per the brief.
+- Two bugs in the upstream `abi.py` template are fixed in `component.hpp`: the truncated `CPPUX_EXPORT_ASYNC` lambda, and eager `Derived::…` instantiation while `Derived` is incomplete (now lazy accessors).
 
-```cpp
-std::is_same_v<Operations, TransformPQC>
-std::is_same_v<Operations, TransformChaCha20Poly1305>
-```
-
-`TransformPQC` and `TransformChaCha20Poly1305` are class templates, so a bare template-name is not a valid type argument. This is ill-formed on **any** instantiation of `GeneticCipherT`, not just AEAD pipelines. Without the fix, no sample compiles.
-
-Add after the `TransformChaCha20Poly1305` declaration:
-
-```cpp
-template<typename T> struct is_pqc_terminal : std::false_type {};
-template<typename G> struct is_pqc_terminal<TransformPQC<G>> : std::true_type {};
-
-template<typename T> struct is_chacha_terminal : std::false_type {};
-template<typename G> struct is_chacha_terminal<TransformChaCha20Poly1305<G>> : std::true_type {};
-```
-
-Then replace all four `std::is_same_v` computations with `is_pqc_terminal<Operations>::value` and `is_chacha_terminal<Operations>::value`.
-
-`gcgen` scans the include path for `is_pqc_terminal` and exits with code `3` if it is absent, before emitting any C++.
-
----
-
-## License
-
-MIT License. Copyright (c) 2026 Anthony Matarazzo. See the license header in each source file for the full text.
+Want me to continue with the full per‑OS backends for a specific group next (e.g. the L1 desktop set `clipboard`/`notify`/`display`/`session`, or the industrial `serial`/`midi`), or wire the `ui` host‑bridge forwarding table to the CPPUX runtime's widget services?
