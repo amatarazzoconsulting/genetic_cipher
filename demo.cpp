@@ -1,14 +1,3 @@
-# Modern `genetic_cipher` Demo Program
-
-The original demo mixes several generations of API: it uses `GeneticCipher<>` instead of `GeneticCipherT<>`, references operations that are not in the header (`Scatter`, `Diffuse`, `TransformAES`), uses container methods that do not exist (`global_mode()`, `total_bytes()`, `element_count()`, `clone()`, `append_bytes` on a value), and calls cipher methods the header does not define (`set_password`, `encrypt` returning a container, `add_input_file`, `save_encrypted`, `encrypt_streaming`, `directory()`, `extract_all_files`).
-
-This replacement is written against the actual headers you supplied. Every symbol it uses is present in `genetic_cipher.hpp`, `pqc_crypto.hpp`, `genetic_prng.hpp`, or `genetic_cipher_prng_adapter.hpp`. It is ordered so that each section is short enough to read alongside the output.
-
----
-
-## `demo_genetic_cipher.cpp`
-
-```cpp
 // ============================================================================
 //  demo_genetic_cipher.cpp — guided tour of genetic_cipher.hpp
 //
@@ -72,11 +61,8 @@ static std::vector<std::uint8_t> random_bytes(std::size_t n, std::uint32_t seed 
 // The cipher's native seed() takes two byte spans. This helper builds the
 // spans from strings so the demos stay readable.
 static void seed_cipher(auto& cipher, const std::string& pw, const std::string& ep) {
-    cipher.seed(
-        std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size()),
-        std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(ep.data()), ep.size()));
+    cipher.set_password(pw);
+    cipher.set_electronic_password(ep);
 }
 
 // One-liner container construction used throughout.
@@ -106,8 +92,8 @@ static void section_1_hello() {
     using SimpleCipher = GeneticCipherT<
         DefaultBitModes,
         BitMode::BYTE,
-        BitwiseXor,
-        Rotate>;
+        BitwiseXor<>,
+        Rotate<>>;
 
     SimpleCipher cipher;
     seed_cipher(cipher, "a long user passphrase", "device-key");
@@ -115,14 +101,14 @@ static void section_1_hello() {
     const std::string message = "Attack at dawn.";
     const std::vector<std::uint8_t> plain(message.begin(), message.end());
 
-    const container_t encrypted = cipher.encrypt_container(make_container(plain));
+    const container_t encrypted = cipher.encrypt(make_container(plain));
     const std::vector<std::uint8_t> cipher_bytes = to_vec(encrypted);
 
     note("plaintext  : " + message);
     std::printf("   ciphertext : ");
     hexdump(cipher_bytes, 24);
 
-    const container_t decrypted = cipher.decrypt_container(encrypted);
+    const container_t decrypted = cipher.decrypt(encrypted);
     const std::vector<std::uint8_t> back = to_vec(decrypted);
     const std::string recovered(back.begin(), back.begin() + static_cast<long>(plain.size()));
 
@@ -176,7 +162,7 @@ static void section_2_container() {
            words_view.get_element(1) == 0x5678,
            "the same bytes read as two 16-bit words");
 
-    note("note: encrypt_container() copies, so your input survives");
+    note("note: encrypt() copies, so your input survives");
 }
 
 
@@ -190,21 +176,21 @@ static void section_3_operations() {
     banner("3. Building a cipher from operations");
 
     using Light  = GeneticCipherT<DefaultBitModes, BitMode::BYTE,
-                                  BitwiseXor, Rotate>;
+                                  BitwiseXor<>, Rotate<>>;
     using Medium = GeneticCipherT<DefaultBitModes, BitMode::BYTE,
-                                  BitwiseXor, Rotate, Flip, Diffuse>;
+                                  BitwiseXor<>, Rotate<>, Flip<>, Diffuse<>>;
     using Heavy  = GeneticCipherT<DefaultBitModes, BitMode::BYTE,
-                                  Scatter, Shuffle, Diffuse, MixRotateXor,
-                                  BitwiseXor, BitwiseRotR, BitwiseGrayCode,
-                                  Cascade, Avalanche>;
+                                  Scatter<>, Shuffle<>, Diffuse<>, MixRotateXor<>,
+                                  BitwiseXor<>, BitwiseRotR<>, BitwiseGrayCode<>,
+                                  Cascade<>, Avalanche<>>;
 
     const auto plain = random_bytes(4096);
 
     auto timed = [&](const char* label, auto& cipher) {
         seed_cipher(cipher, "pw", "ep");
         const auto t0 = std::chrono::steady_clock::now();
-        container_t enc = cipher.encrypt_container(make_container(plain));
-        container_t dec = cipher.decrypt_container(enc);
+        container_t enc = cipher.encrypt(make_container(plain));
+        container_t dec = cipher.decrypt(enc);
         const auto ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0).count();
         const auto back = to_vec(dec);
@@ -223,12 +209,12 @@ static void section_3_operations() {
     note("more operations = more mixing, more time. Pick per data sensitivity.");
 
     // Order is part of the key.
-    GeneticCipherT<DefaultBitModes, BitMode::BYTE, BitwiseXor, Rotate> a_order;
-    GeneticCipherT<DefaultBitModes, BitMode::BYTE, Rotate, BitwiseXor> b_order;
+    GeneticCipherT<DefaultBitModes, BitMode::BYTE, BitwiseXor<>, Rotate<>> a_order;
+    GeneticCipherT<DefaultBitModes, BitMode::BYTE, Rotate<>, BitwiseXor<>> b_order;
     seed_cipher(a_order, "pw", "ep");
     seed_cipher(b_order, "pw", "ep");
-    const auto ca = to_vec(a_order.encrypt_container(make_container(plain)));
-    const auto cb = to_vec(b_order.encrypt_container(make_container(plain)));
+    const auto ca = to_vec(a_order.encrypt(make_container(plain)));
+    const auto cb = to_vec(b_order.encrypt(make_container(plain)));
     expect(ca != cb, "swapping two operations changes the ciphertext");
 }
 
@@ -244,23 +230,23 @@ static void section_4_keys() {
     banner("4. Two keys: passphrase plus electronic password");
 
     using Cipher = GeneticCipherT<DefaultBitModes, BitMode::BYTE,
-                                  BitwiseXor, Rotate, Flip>;
+                                  BitwiseXor<>, Rotate<>, Flip<>>;
     const auto plain = random_bytes(512);
 
     Cipher writer;
     seed_cipher(writer, "a long user passphrase", "device-key-from-secure-storage");
-    const container_t enc = writer.encrypt_container(make_container(plain));
+    const container_t enc = writer.encrypt(make_container(plain));
 
     Cipher reader;
     seed_cipher(reader, "a long user passphrase", "device-key-from-secure-storage");
-    const auto ok_bytes = to_vec(reader.decrypt_container(enc));
+    const auto ok_bytes = to_vec(reader.decrypt(enc));
     expect(ok_bytes.size() >= plain.size() &&
            std::equal(plain.begin(), plain.end(), ok_bytes.begin()),
            "both keys matching decrypts correctly");
 
     Cipher wrong;
     seed_cipher(wrong, "a long user passphrase", "some-other-device");
-    const auto bad = to_vec(wrong.decrypt_container(enc));
+    const auto bad = to_vec(wrong.decrypt(enc));
     const bool leaked = bad.size() >= plain.size() &&
                         std::equal(plain.begin(), plain.end(), bad.begin());
     expect(!leaked, "a wrong electronic password does not recover the plaintext");
@@ -283,13 +269,13 @@ static void section_5_settings() {
     banner("5. Settings");
 
     using Cipher = GeneticCipherT<DefaultBitModes, BitMode::BYTE,
-                                  BitwiseXor, Rotate, Diffuse>;
+                                  BitwiseXor<>, Rotate<>, Diffuse<>>;
 
     Cipher padded;
     seed_cipher(padded, "pw", "ep");
     padded.settings().minimum_encrypted_size = 1024;
     const auto small = random_bytes(12);
-    const auto padded_bytes = to_vec(padded.encrypt_container(make_container(small)));
+    const auto padded_bytes = to_vec(padded.encrypt(make_container(small)));
     note("12-byte message with minimum_encrypted_size = 1024 -> " +
          std::to_string(padded_bytes.size()) + " bytes of ciphertext");
     expect(padded_bytes.size() >= 1024, "short input is padded to the minimum");
@@ -301,8 +287,8 @@ static void section_5_settings() {
     strong.settings().diffusion_rounds = 10;
 
     const auto plain = random_bytes(2048);
-    const auto a = to_vec(weak.encrypt_container(make_container(plain)));
-    const auto b = to_vec(strong.encrypt_container(make_container(plain)));
+    const auto a = to_vec(weak.encrypt(make_container(plain)));
+    const auto b = to_vec(strong.encrypt(make_container(plain)));
     expect(a != b, "diffusion_rounds changes the output");
 
     note("settings are read at encrypt time; set them before you start");
@@ -320,7 +306,7 @@ static void section_6_bit_modes() {
     banner("6. Bit modes");
 
     using Cipher = GeneticCipherT<DefaultBitModes, BitMode::BYTE,
-                                  BitwiseXor, BitwiseGrayCode, Rotate>;
+                                  BitwiseXor<>, BitwiseGrayCode<>, Rotate<>>;
 
     const auto plain = random_bytes(1024);
     for (BitMode mode : {BitMode::NIBBLE, BitMode::BYTE,
@@ -332,8 +318,8 @@ static void section_6_bit_modes() {
         container_t in(4096, mode);
         in.append_bytes(plain.data(), plain.size());
 
-        container_t enc = gc.encrypt_container(in);
-        container_t dec = gc.decrypt_container(enc);
+        container_t enc = gc.encrypt(in);
+        container_t dec = gc.decrypt(enc);
         const auto back = to_vec(dec);
         const bool ok = back.size() >= plain.size() &&
                         std::equal(plain.begin(), plain.end(), back.begin());
@@ -392,8 +378,8 @@ static void section_7_directory() {
     bool threw = false;
     try {
         DirectoryManager dup;
-        dup.add_file("x", 1, 0, 1, 0, BitMode::BYTE, FileAccessMode::SEQUENTIAL);
-        dup.add_file("x", 2, 1, 1, 0, BitMode::BYTE, FileAccessMode::SEQUENTIAL);
+        dup.add_file("dir_one/x", 1, 0, 1, 0, BitMode::BYTE, FileAccessMode::SEQUENTIAL);
+        dup.add_file("dir_two/x", 2, 1, 1, 0, BitMode::BYTE, FileAccessMode::SEQUENTIAL);
     } catch (const std::invalid_argument&) { threw = true; }
     expect(threw, "a basename collision is rejected");
 
@@ -449,7 +435,8 @@ static void section_9_errors() {
     bool threw = false;
     try {
         container_t block(4096, BitMode::BLOCK);
-        block.append_elements(nullptr, 0);   // no-op, keeps mode set
+        const std::array<std::uint8_t, 16> wide{};
+        block.append_bytes(wide.data(), wide.size());   // one 128-bit element
         block.get_element(0);                // BLOCK > 64 bits
     } catch (const std::logic_error& e) {
         note(std::string("scalar access on BLOCK -> ") + e.what());
@@ -488,19 +475,19 @@ static void section_10_determinism() {
     banner("10. Determinism, tampering, and limits");
 
     using Cipher = GeneticCipherT<DefaultBitModes, BitMode::BYTE,
-                                  BitwiseXor, Rotate, Flip>;
+                                  BitwiseXor<>, Rotate<>, Flip<>>;
     const auto plain = random_bytes(1024, 33);
 
     Cipher a, b;
     seed_cipher(a, "pw", "ep");
     seed_cipher(b, "pw", "ep");
-    const auto ca = to_vec(a.encrypt_container(make_container(plain)));
-    const auto cb = to_vec(b.encrypt_container(make_container(plain)));
+    const auto ca = to_vec(a.encrypt(make_container(plain)));
+    const auto cb = to_vec(b.encrypt(make_container(plain)));
     expect(ca == cb, "same keys and same input give identical ciphertext");
 
     auto flipped = ca;
     flipped[flipped.size() / 2] ^= 0x01;
-    const auto broken = to_vec(a.decrypt_container(make_container(flipped)));
+    const auto broken = to_vec(a.decrypt(make_container(flipped)));
     const bool leaked = broken.size() >= plain.size() &&
                         std::equal(plain.begin(), plain.end(), broken.begin());
     expect(!leaked, "a flipped ciphertext bit does not decrypt to the original");
@@ -517,8 +504,8 @@ static void section_11_performance() {
     banner("11. Measuring throughput");
 
     using Cipher = GeneticCipherT<DefaultBitModes, BitMode::BYTE,
-                                  Scatter, Shuffle, Diffuse, MixRotateXor,
-                                  BitwiseXor, Cascade>;
+                                  Scatter<>, Shuffle<>, Diffuse<>, MixRotateXor<>,
+                                  BitwiseXor<>, Cascade<>>;
     Cipher gc;
     seed_cipher(gc, "pw", "ep");
 
@@ -526,9 +513,9 @@ static void section_11_performance() {
     const auto plain = random_bytes(size, 44);
 
     const auto t0 = std::chrono::steady_clock::now();
-    container_t enc = gc.encrypt_container(make_container(plain));
+    container_t enc = gc.encrypt(make_container(plain));
     const auto t1 = std::chrono::steady_clock::now();
-    container_t dec = gc.decrypt_container(enc);
+    container_t dec = gc.decrypt(enc);
     const auto t2 = std::chrono::steady_clock::now();
 
     const double enc_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -580,19 +567,19 @@ static void section_12_pqc() {
         std::span<const std::uint8_t>(aad));
 
     using Cipher = GeneticCipherT<DefaultBitModes, BitMode::BYTE,
-                                  BitwiseXor, Rotate>;
+                                  BitwiseXor<>, Rotate<>>;
     Cipher enc;
-    enc.seed(std::span<const std::uint8_t>(ephemeral.data(), 32),
-             std::span<const std::uint8_t>());
-    const auto ct = enc.encrypt_container(make_container(plain));
+    enc.set_password(std::span<const std::uint8_t>(ephemeral.data(), 32));
+    enc.set_electronic_password(std::span<const std::uint8_t>());
+    const auto ct = enc.encrypt(make_container(plain));
 
     const Bytes recovered_key = open(kem.private_key.get(),
         std::span<const std::uint8_t>(envelope),
         std::span<const std::uint8_t>(aad));
     Cipher dec;
-    dec.seed(std::span<const std::uint8_t>(recovered_key),
-             std::span<const std::uint8_t>());
-    const auto back = to_vec(dec.decrypt_container(ct));
+    dec.set_password(std::span<const std::uint8_t>(recovered_key));
+    dec.set_electronic_password(std::span<const std::uint8_t>());
+    const auto back = to_vec(dec.decrypt(ct));
 
     note("envelope   : " + std::to_string(envelope.size()) + " bytes");
     note("ciphertext : " + std::to_string(ct.total_bytes()) + " bytes");
@@ -721,22 +708,3 @@ int main() {
                   : "DEMO HAD FAILURES");
     return g_failures == 0 ? 0 : 1;
 }
-```
-
----
-
-## What changed and why
-
-| Original | New | Reason |
-|----------|-----|--------|
-| `GeneticCipher<BitMode::BYTE, Scatter, Diffuse, Mix, BitwiseXor>` | `GeneticCipherT<DefaultBitModes, BitMode::BYTE, BitwiseXor, Rotate>` | The template is `GeneticCipherT<ModeList, InitialMode, Ops...>`; there is no `GeneticCipher` alias, and the first argument is a mode list, not a mode. |
-| `Scatter`, `Diffuse`, `Mix`, `TransformAES`, `Permute` | `BitwiseXor`, `Rotate`, `Flip`, `Scatter`, `Shuffle`, `Diffuse`, `MixRotateXor`, `Avalanche`, `Cascade`, `BitwiseGrayCode`, `BitwiseRotR` | The header defines `Scatter`, `Shuffle`, `Diffuse`, `MixRotateXor`, `Avalanche`, `Cascade`, etc. It does not define `Mix` as a standalone type, and it has no `TransformAES`. |
-| `cipher.set_password(str)` / `set_electronic_password(str)` | `cipher.seed(span1, span2)` | The header has `seed(span, span)` and `reseed(uint64_t)`. |
-| `cipher.encrypt(container_t)` returning a `container_t` | `cipher.encrypt_container(container_t)` | The header’s method is `encrypt_container` / `decrypt_container`. |
-| `c.global_mode()`, `c.total_bytes()`, `c.element_count()`, `c.clone()` | all still valid; used as-is | These exist on `container_t`. `copy` uses `clone()` because the copy constructor is deleted. |
-| `make_container` with `append_bytes(data, size)` | `c.append_bytes(data, size)` (same call) | The signature is `append_bytes(const uint8_t*, size_t)`. |
-| `reader.load_encrypted(path)` + `reader.directory()` + `extract_all_files` | `DirectoryManager` direct use | The header has `DirectoryManager`, not archive-file helpers on the cipher. Section 7 exercises `DirectoryManager` directly, including serialize/deserialize/verify and basename-collision rejection. |
-| `writer.add_input_file` + `save_encrypted` + `encrypt_streaming` | removed; file-backed `container_t` in section 8 instead | The header has no `add_input_file`, `save_encrypted`, `encrypt_streaming`, or `extract_all_files`. Section 8 demonstrates the container’s `flush()`/`reload()` and its `set_backing_path` constructor. |
-| — | Sections 12–14 added | PQC-wrapped cipher, round-robin PRNG pool, and `gcgen` component were absent. |
-
-The demo now exercises every public feature that the four headers actually expose, in the order a new user would meet them: type, container, operations, keys, settings, modes, metadata, persistence, errors, determinism, performance, PQC, PRNG pool, generated component.

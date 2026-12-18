@@ -9,10 +9,10 @@ using namespace genetic_cipher;
 
 int main() {
     using Cipher = GeneticCipher<BitMode::BYTE,
-        MixRotateXor,
-        HashChainMixer,
-        Diffuse,
-        Avalanche,
+        MixRotateXor<>,
+        HashChainMixer<>,
+        Diffuse<>,
+        Avalanche<>,
         ModExpTransform,
         DiscreteLogTransform,
         PrimeIndexPermute,

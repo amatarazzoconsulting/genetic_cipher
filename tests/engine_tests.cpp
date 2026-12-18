@@ -47,7 +47,7 @@ template<class Op> void changes_input(const char* name) {
           std::string(name) + " changes byte-mode input");
 }
 int main() {
-    GeneticCipher<BitMode::WORD16, BitwiseXor> word_mode_cipher;
+    GeneticCipher<BitMode::WORD16, BitwiseXor<>> word_mode_cipher;
     check(word_mode_cipher.settings().bit_mode == BitMode::WORD16 &&
           word_mode_cipher.data().global_mode() == BitMode::WORD16,
           "template bit mode initializes cipher settings and data");
@@ -59,60 +59,60 @@ int main() {
           explicitly_configured.data().global_mode() == BitMode::WORD32,
           "explicit settings override the template bit mode");
 
-    roundtrips<Scatter>("Scatter");
-    roundtrips<Shuffle>("Shuffle");
-    roundtrips<Diffuse>("Diffuse");
-    roundtrips<Mix>("Mix");
-    roundtrips<Permute>("Permute");
-    roundtrips<Rotate>("Rotate");
-    roundtrips<Flip>("Flip");
-    roundtrips<Swap>("Swap");
-    roundtrips<BitwiseNot>("BitwiseNot");
-    roundtrips<BitwiseRotL>("BitwiseRotL");
-    roundtrips<BitwiseRotR>("BitwiseRotR");
-    roundtrips<BitwiseReverse>("BitwiseReverse");
-    roundtrips<BitwiseSwapNibbles>("BitwiseSwapNibbles");
-    roundtrips<BitwiseGrayCode>("BitwiseGrayCode");
-    roundtrips<BitwiseXor>("BitwiseXor");
-    roundtrips<BitwiseAnd>("BitwiseAnd");
-    roundtrips<BitwiseOr>("BitwiseOr");
-    roundtrips<BufferBitwiseTransform>("BufferBitwiseTransform");
-    roundtrips<RadixDictionaryTransform>("RadixDictionaryTransform");
-    changes_input<BufferBitwiseTransform>("BufferBitwiseTransform");
-    changes_input<RadixDictionaryTransform>("RadixDictionaryTransform");
-    roundtrips<ArithmeticNegate>("ArithmeticNegate");
-    roundtrips<ArithmeticAdd>("ArithmeticAdd");
-    roundtrips<ArithmeticSub>("ArithmeticSub");
-    roundtrips<ArithmeticMul>("ArithmeticMul");
-    roundtrips<ArithmeticDiv>("ArithmeticDiv");
-    roundtrips<ByteSwap>("ByteSwap");
-    roundtrips<ByteReverse>("ByteReverse");
-    roundtrips<ByteRotate>("ByteRotate");
-    roundtrips<WordSwap>("WordSwap");
-    roundtrips<WordMix>("WordMix");
-    roundtrips<TransformXorShift>("TransformXorShift");
-    roundtrips<TransformChaCha>("TransformChaCha");
+    roundtrips<Scatter<>>("Scatter");
+    roundtrips<Shuffle<>>("Shuffle");
+    roundtrips<Diffuse<>>("Diffuse");
+    roundtrips<Mix<>>("Mix");
+    roundtrips<Permute<>>("Permute");
+    roundtrips<Rotate<>>("Rotate");
+    roundtrips<Flip<>>("Flip");
+    roundtrips<Swap<>>("Swap");
+    roundtrips<BitwiseNot<>>("BitwiseNot");
+    roundtrips<BitwiseRotL<>>("BitwiseRotL");
+    roundtrips<BitwiseRotR<>>("BitwiseRotR");
+    roundtrips<BitwiseReverse<>>("BitwiseReverse");
+    roundtrips<BitwiseSwapNibbles<>>("BitwiseSwapNibbles");
+    roundtrips<BitwiseGrayCode<>>("BitwiseGrayCode");
+    roundtrips<BitwiseXor<>>("BitwiseXor");
+    roundtrips<BitwiseAnd<>>("BitwiseAnd");
+    roundtrips<BitwiseOr<>>("BitwiseOr");
+    roundtrips<BufferBitwiseTransform<>>("BufferBitwiseTransform");
+    roundtrips<RadixDictionaryTransform<>>("RadixDictionaryTransform");
+    changes_input<BufferBitwiseTransform<>>("BufferBitwiseTransform");
+    changes_input<RadixDictionaryTransform<>>("RadixDictionaryTransform");
+    roundtrips<ArithmeticNegate<>>("ArithmeticNegate");
+    roundtrips<ArithmeticAdd<>>("ArithmeticAdd");
+    roundtrips<ArithmeticSub<>>("ArithmeticSub");
+    roundtrips<ArithmeticMul<>>("ArithmeticMul");
+    roundtrips<ArithmeticDiv<>>("ArithmeticDiv");
+    roundtrips<ByteSwap<>>("ByteSwap");
+    roundtrips<ByteReverse<>>("ByteReverse");
+    roundtrips<ByteRotate<>>("ByteRotate");
+    roundtrips<WordSwap<>>("WordSwap");
+    roundtrips<WordMix<>>("WordMix");
+    roundtrips<TransformXorShift<>>("TransformXorShift");
+    roundtrips<TransformChaCha<>>("TransformChaCha");
     roundtrips<TransformAES>("TransformAES");
     roundtrips<PushMode>("PushMode");
     roundtrips<PopMode>("PopMode");
     roundtrips<SwitchMode>("SwitchMode");
     roundtrips<ModeCycle>("ModeCycle");
     roundtrips<ModeFeedback>("ModeFeedback");
-    roundtrips<ChunkPermute>("ChunkPermute");
-    roundtrips<ChunkCascade>("ChunkCascade");
-    roundtrips<Cascade>("Cascade");
-    roundtrips<Spiral>("Spiral");
-    roundtrips<Interleave>("Interleave");
-    roundtrips<Entangle>("Entangle");
-    roundtrips<Avalanche>("Avalanche");
-    roundtrips<FractalPermute>("FractalPermute");
-    roundtrips<ChaosInject>("ChaosInject");
-    roundtrips<BufferMixer>("BufferMixer");
-    roundtrips<DualBlockWeave>("DualBlockWeave");
-    roundtrips<InstructionCascade>("InstructionCascade");
-    roundtrips<StateMachineMix>("StateMachineMix");
-    roundtrips<LoopFusion>("LoopFusion");
-    roundtrips<BlockResonance>("BlockResonance");
+    roundtrips<ChunkPermute<>>("ChunkPermute");
+    roundtrips<ChunkCascade<>>("ChunkCascade");
+    roundtrips<Cascade<>>("Cascade");
+    roundtrips<Spiral<>>("Spiral");
+    roundtrips<Interleave<>>("Interleave");
+    roundtrips<Entangle<>>("Entangle");
+    roundtrips<Avalanche<>>("Avalanche");
+    roundtrips<FractalPermute<>>("FractalPermute");
+    roundtrips<ChaosInject<>>("ChaosInject");
+    roundtrips<BufferMixer<>>("BufferMixer");
+    roundtrips<DualBlockWeave<>>("DualBlockWeave");
+    roundtrips<InstructionCascade<>>("InstructionCascade");
+    roundtrips<StateMachineMix<>>("StateMachineMix");
+    roundtrips<LoopFusion<>>("LoopFusion");
+    roundtrips<BlockResonance<>>("BlockResonance");
     roundtrips<ParallelScatter>("ParallelScatter");
     roundtrips<ParallelShuffle>("ParallelShuffle");
     roundtrips<ParallelDiffuse>("ParallelDiffuse");
@@ -138,10 +138,10 @@ int main() {
             elements[i] = (uint64_t(i) * 0x9E3779B97F4A7C15ULL) & mask;
         input.append_elements(elements.data(), elements.size());
         using NestedBuffer = GeneticCipher<BitMode::BYTE,
-            PushMode, BufferBitwiseTransform,
-            PushMode, RadixDictionaryTransform,
-            SwitchMode, ModeCycle, ModeFeedback, BufferBitwiseTransform,
-            PopMode, RadixDictionaryTransform, PopMode>;
+            PushMode, BufferBitwiseTransform<>,
+            PushMode, RadixDictionaryTransform<>,
+            SwitchMode, ModeCycle, ModeFeedback, BufferBitwiseTransform<>,
+            PopMode, RadixDictionaryTransform<>, PopMode>;
         NestedBuffer enc, dec;
         configure(enc); configure(dec);
         const auto encrypted = enc.encrypt(input);
@@ -154,7 +154,7 @@ int main() {
     for (auto mode : {BitMode::BIT_1, BitMode::BIT_2, BitMode::BIT_3,
          BitMode::NIBBLE, BitMode::BIT_5, BitMode::BIT_6, BitMode::BYTE,
          BitMode::WORD16, BitMode::WORD32, BitMode::WORD64}) {
-        GeneticCipher<BitMode::BYTE, CircleTransform, Scatter, Diffuse, BitwiseXor> enc, dec;
+        GeneticCipher<BitMode::BYTE, CircleTransform, Scatter<>, Diffuse<>, BitwiseXor<>> enc, dec;
         configure(enc, 128); configure(dec, 128);
         container_t input(4096, mode);
         uint64_t value = 1;
@@ -174,7 +174,7 @@ int main() {
             // Multiple nodes exercise operations across container boundaries.
             for (size_t j = 0; j < n; j += 17)
                 input.append_bytes(bytes.data() + j, std::min(size_t(17), n-j));
-            using C = GeneticCipher<BitMode::BYTE, SquareTransform, CircleTransform, Scatter, Diffuse, BitwiseXor>;
+            using C = GeneticCipher<BitMode::BYTE, SquareTransform, CircleTransform, Scatter<>, Diffuse<>, BitwiseXor<>>;
             C enc, dec;
             configure(enc); configure(dec);
             auto ciphertext = enc.encrypt(input);
@@ -182,7 +182,7 @@ int main() {
             check(enc.encrypt(input).to_bytes() == ciphertext.to_bytes(), "repeated calls are deterministic");
         }
     }
-    GeneticCipher<BitMode::BYTE, Scatter> empty;
+    GeneticCipher<BitMode::BYTE, Scatter<>> empty;
     configure(empty);
     try { empty.encrypt(); check(false, "empty encryption rejected"); }
     catch (const std::runtime_error&) { check(true, "empty encryption rejected"); }

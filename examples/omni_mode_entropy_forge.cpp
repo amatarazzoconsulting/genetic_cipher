@@ -3,24 +3,24 @@
 namespace {
 
 using OmniModeEntropyForge = genetic_cipher::GeneticCipher<genetic_cipher::BitMode::BIT_1,
-    genetic_cipher::BitwiseNot,
+    genetic_cipher::BitwiseNot<>,
     genetic_cipher::PushMode,
-    genetic_cipher::BitwiseRotR,
+    genetic_cipher::BitwiseRotR<>,
     genetic_cipher::PushMode,
-    genetic_cipher::ArithmeticSub,
+    genetic_cipher::ArithmeticSub<>,
     genetic_cipher::PushMode,
     genetic_cipher::SpiralTransform,
     genetic_cipher::PushMode,
     genetic_cipher::NoisePink,
     genetic_cipher::PushMode,
-    genetic_cipher::BitwiseOr,
-    genetic_cipher::TransformXorShift,
+    genetic_cipher::BitwiseOr<>,
+    genetic_cipher::TransformXorShift<>,
     genetic_cipher::PopMode,
     genetic_cipher::PopMode,
     genetic_cipher::PopMode,
     genetic_cipher::PopMode,
     genetic_cipher::PopMode,
-    genetic_cipher::Avalanche,
+    genetic_cipher::Avalanche<>,
     genetic_cipher::NoiseStructured>;
 
 } // namespace

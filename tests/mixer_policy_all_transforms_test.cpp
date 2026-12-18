@@ -29,15 +29,15 @@ void check(const char* label) {
 using Custom = std::tuple<MixerXor, MixerAdd, MixerRotate, MixerMultiply>;
 
 int main() {
-    check<BitMode::BIT_1, Avalanche<>>("Avalanche default BIT_1");
-    check<BitMode::BYTE, Avalanche<MixerXor, MixerAdd, MixerRotate>>("Avalanche custom BYTE");
-    check<BitMode::WORD32, ChaosInject<>>("ChaosInject default WORD32");
-    check<BitMode::WORD64, ChaosInject<MixerMultiply, MixerXor>>("ChaosInject custom WORD64");
-    check<BitMode::BIT_3, InstructionCascade<>>("InstructionCascade default BIT_3");
-    check<BitMode::WORD16, InstructionCascade<MixerRotate, MixerAdd, MixerXor>>("InstructionCascade custom WORD16");
-    check<BitMode::BYTE, BufferMixer<MixerXor, MixerAdd>>("BufferMixer custom BYTE");
-    check<BitMode::BYTE, DualBlockWeave<MixerXor, MixerRotate>>("DualBlockWeave custom BYTE");
-    check<BitMode::BYTE, StateMachineMix<MixerXor, MixerAdd>>("StateMachineMix custom BYTE");
-    check<BitMode::BYTE, LoopFusion<MixerXor, MixerMultiply>>("LoopFusion custom BYTE");
-    check<BitMode::BYTE, BlockResonance<MixerXor, MixerRotate>>("BlockResonance custom BYTE");
+    check<BitMode::BIT_1, Avalanche<>>("Avalanche<> default BIT_1");
+    check<BitMode::BYTE, Avalanche<MixerXor, MixerAdd, MixerRotate>>("Avalanche<> custom BYTE");
+    check<BitMode::WORD32, ChaosInject<>>("ChaosInject<> default WORD32");
+    check<BitMode::WORD64, ChaosInject<MixerMultiply, MixerXor>>("ChaosInject<> custom WORD64");
+    check<BitMode::BIT_3, InstructionCascade<>>("InstructionCascade<> default BIT_3");
+    check<BitMode::WORD16, InstructionCascade<MixerRotate, MixerAdd, MixerXor>>("InstructionCascade<> custom WORD16");
+    check<BitMode::BYTE, BufferMixer<MixerXor, MixerAdd>>("BufferMixer<> custom BYTE");
+    check<BitMode::BYTE, DualBlockWeave<MixerXor, MixerRotate>>("DualBlockWeave<> custom BYTE");
+    check<BitMode::BYTE, StateMachineMix<MixerXor, MixerAdd>>("StateMachineMix<> custom BYTE");
+    check<BitMode::BYTE, LoopFusion<MixerXor, MixerMultiply>>("LoopFusion<> custom BYTE");
+    check<BitMode::BYTE, BlockResonance<MixerXor, MixerRotate>>("BlockResonance<> custom BYTE");
 }

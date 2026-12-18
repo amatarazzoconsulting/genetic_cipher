@@ -92,7 +92,7 @@ int main() {
         try { bad.encrypt(p); check(false); } catch(const std::invalid_argument&) { check(true); }
     }
     using Nested = GeneticCipher<BitMode::BYTE, PushMode, PolygonTransform, PushMode, TriangleTransform,
-        SwitchMode, ModeCycle, Diffuse, ModeFeedback, PopMode, BitwiseXor, PopMode>;
+        SwitchMode, ModeCycle, Diffuse<>, ModeFeedback, PopMode, BitwiseXor<>, PopMode>;
     Nested writer,reader; configure(writer); configure(reader);
     for(int repeat=0;repeat<3;++repeat) {
         auto enc=writer.encrypt(p); check(reader.decrypt(enc).to_bytes()==p.to_bytes());
@@ -106,9 +106,9 @@ int main() {
     GeneticCipher<BitMode::BYTE,PopMode,PopMode,PushMode,PopMode> underflow;
     configure(underflow); check(underflow.decrypt(underflow.encrypt(p)).to_bytes()==p.to_bytes());
 
-    using WrappedShapes = GeneticCipher<BitMode::BYTE, PushMode, SquareTransform, Scatter, PopMode,
-        PushMode, CircleTransform, Shuffle, PopMode, PushMode, TriangleTransform,
-        Diffuse, PopMode>;
+    using WrappedShapes = GeneticCipher<BitMode::BYTE, PushMode, SquareTransform, Scatter<>, PopMode,
+        PushMode, CircleTransform, Shuffle<>, PopMode, PushMode, TriangleTransform,
+        Diffuse<>, PopMode>;
     WrappedShapes shape_writer, shape_reader;
     configure(shape_writer); configure(shape_reader);
     const auto wrapped = shape_writer.encrypt(p);
@@ -128,7 +128,7 @@ int main() {
                       BitMode::BIT_5, BitMode::BIT_6, BitMode::BYTE, BitMode::WORD16,
                       BitMode::WORD32, BitMode::WORD64}) {
         auto source = packed_bytes(plain_bytes, mode);
-        GeneticCipher<BitMode::BYTE, TransformChaCha, SquareTransform> enc, dec;
+        GeneticCipher<BitMode::BYTE, TransformChaCha<>, SquareTransform> enc, dec;
         configure(enc); configure(dec);
         const auto cipher = enc.encrypt(source);
         check(dec.decrypt(cipher).to_elements() == source.to_elements());

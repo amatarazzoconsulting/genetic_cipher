@@ -440,16 +440,17 @@ private:
         for (const auto& [name, entry] : m_files) names.push_back(name);
         std::sort(names.begin(), names.end());
 
+        // Hash every serialized byte of every entry, not a hand-picked subset.
+        // The previous field-by-field hash skipped original_path, encrypted_size,
+        // stored mode, access mode, timestamp, chunk_count, chunk_map and
+        // metadata, so tampering with those fields left the directory "valid".
         uint64_t hash = 0x9e3779b97f4a7c15ULL;
         for (const auto& name : names) {
-            const auto& entry = m_files.at(name);
-            for (char c : name) {
-                hash = (hash ^ static_cast<uint64_t>(c)) * 0x9e3779b97f4a7c15ULL;
+            const std::vector<uint8_t> entry_bytes = m_files.at(name).serialize();
+            for (uint8_t byte : entry_bytes) {
+                hash = (hash ^ static_cast<uint64_t>(byte)) * 0x9e3779b97f4a7c15ULL;
                 hash = std::rotl(hash, 13);
             }
-            hash = (hash ^ entry.original_size)    * 0x9e3779b97f4a7c15ULL;
-            hash = (hash ^ entry.encrypted_offset) * 0x9e3779b97f4a7c15ULL;
-            hash = (hash ^ entry.hash)             * 0x9e3779b97f4a7c15ULL;
             hash = std::rotl(hash, 17);
         }
         return hash;
@@ -8696,8 +8697,7 @@ public:
         // Pad BEFORE the operations run. Padding afterwards would change the
         // element count between encryption and decryption, and every
         // length-aware operation would invert against the wrong geometry.
-        if constexpr (chacha_aead_count != 0)
-            pad_to_minimum_size(target);
+        pad_to_minimum_size(target);
 
         encrypt_ops(target, std::make_index_sequence<stage_count>{});
 

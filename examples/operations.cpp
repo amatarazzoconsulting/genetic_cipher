@@ -12,15 +12,15 @@ namespace {
 
 using BufferDemo = genetic_cipher::GeneticCipher<genetic_cipher::BitMode::BYTE,
     genetic_cipher::PushMode,
-    genetic_cipher::BufferBitwiseTransform,
+    genetic_cipher::BufferBitwiseTransform<>,
     genetic_cipher::PushMode,
-    genetic_cipher::RadixDictionaryTransform,
+    genetic_cipher::RadixDictionaryTransform<>,
     genetic_cipher::SwitchMode,
     genetic_cipher::ModeCycle,
     genetic_cipher::ModeFeedback,
-    genetic_cipher::BufferBitwiseTransform,
+    genetic_cipher::BufferBitwiseTransform<>,
     genetic_cipher::PopMode,
-    genetic_cipher::RadixDictionaryTransform,
+    genetic_cipher::RadixDictionaryTransform<>,
     genetic_cipher::PopMode>;
 
 void configure(BufferDemo& cipher, genetic_cipher::BitMode mode) {

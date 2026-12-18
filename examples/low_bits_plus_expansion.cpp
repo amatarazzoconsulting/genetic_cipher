@@ -14,15 +14,15 @@ namespace {
 
 using LowBitDemo = genetic_cipher::GeneticCipher<genetic_cipher::BitMode::BIT_1,
     genetic_cipher::PushMode,
-    genetic_cipher::BufferBitwiseTransform,
+    genetic_cipher::BufferBitwiseTransform<>,
     genetic_cipher::PushMode,
-    genetic_cipher::RadixDictionaryTransform,
+    genetic_cipher::RadixDictionaryTransform<>,
     genetic_cipher::SwitchMode,
     genetic_cipher::ModeCycle,
     genetic_cipher::ModeFeedback,
-    genetic_cipher::BufferBitwiseTransform,
+    genetic_cipher::BufferBitwiseTransform<>,
     genetic_cipher::PopMode,
-    genetic_cipher::RadixDictionaryTransform,
+    genetic_cipher::RadixDictionaryTransform<>,
     genetic_cipher::PopMode>;
 
 struct Passage {

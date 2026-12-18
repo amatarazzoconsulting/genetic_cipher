@@ -13,10 +13,14 @@
 #include <openssl/kdf.h>
 #include <openssl/core_names.h>
 #include <openssl/x509.h>
+#include <openssl/pem.h>
+#include <openssl/pkcs12.h>
+#include <openssl/buffer.h>
 #include <openssl/rand.h>
 #include <openssl/err.h>
 
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -24,6 +28,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 
@@ -40,6 +45,8 @@ using PKey = std::unique_ptr<EVP_PKEY, PKeyDeleter>;
 using PKeyCtx = std::unique_ptr<EVP_PKEY_CTX, PKeyCtxDeleter>;
 using MdCtx = std::unique_ptr<EVP_MD_CTX, MdCtxDeleter>;
 using KdfCtx = std::unique_ptr<EVP_KDF_CTX, KdfCtxDeleter>;
+struct BioDeleter { void operator()(BIO* p) const noexcept { BIO_free(p); } };
+using Bio = std::unique_ptr<BIO, BioDeleter>;
 
 inline std::string openssl_error(const char* what) {
     unsigned long e = ERR_get_error();
@@ -91,6 +98,98 @@ inline PKey import_public_key_der(View der) {
     const unsigned char* cursor = der.data();
     EVP_PKEY* key = d2i_PUBKEY(nullptr, &cursor, static_cast<long>(der.size()));
     require(key != nullptr && cursor == der.data() + der.size(), "Public-key DER import failed");
+    return PKey(key);
+}
+
+inline std::string export_public_key_pem(EVP_PKEY* key) {
+    if (!key) throw std::invalid_argument("Missing public key");
+    Bio bio(BIO_new(BIO_s_mem()));
+    require(bool(bio), "Public-key PEM buffer allocation failed");
+    require(PEM_write_bio_PUBKEY(bio.get(), key) == 1, "Public-key PEM export failed");
+    BUF_MEM* memory = nullptr;
+    BIO_get_mem_ptr(bio.get(), &memory);
+    require(memory != nullptr, "Public-key PEM buffer unavailable");
+    return std::string(memory->data, memory->length);
+}
+inline PKey import_public_key_pem(std::string_view pem) {
+    if (pem.empty() || pem.size() > static_cast<std::size_t>(INT_MAX))
+        throw std::invalid_argument("Invalid public-key PEM size");
+    Bio bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+    require(bool(bio), "Public-key PEM buffer allocation failed");
+    EVP_PKEY* key = PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr);
+    require(key != nullptr, "Public-key PEM import failed");
+    return PKey(key);
+}
+
+inline void validate_private_export(EVP_PKEY* key, std::string_view password) {
+    if (!key) throw std::invalid_argument("Missing private key");
+    if (password.empty() || password.size() > static_cast<std::size_t>(INT_MAX))
+        throw std::invalid_argument("Private-key export requires a non-empty passphrase");
+}
+
+inline Bytes encrypted_private_key_der(EVP_PKEY* key, std::string_view password) {
+    validate_private_export(key, password);
+    using P8Info = std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)>;
+    using X509Sig = std::unique_ptr<X509_SIG, decltype(&X509_SIG_free)>;
+    P8Info info(EVP_PKEY2PKCS8(key), PKCS8_PRIV_KEY_INFO_free);
+    require(bool(info), "Private-key PKCS#8 conversion failed");
+    X509Sig encrypted(PKCS8_encrypt(
+        -1, EVP_aes_256_cbc(), password.data(), static_cast<int>(password.size()),
+        nullptr, 0, 200000, info.get()), X509_SIG_free);
+    require(bool(encrypted), "Private-key encryption failed");
+    const int length = i2d_X509_SIG(encrypted.get(), nullptr);
+    require(length > 0, "Private-key DER sizing failed");
+    Bytes der(static_cast<std::size_t>(length));
+    unsigned char* cursor = der.data();
+    require(i2d_X509_SIG(encrypted.get(), &cursor) == length, "Private-key DER encoding failed");
+    return der;
+}
+inline std::string export_private_key_pem(EVP_PKEY* key, std::string_view password) {
+    const Bytes der = encrypted_private_key_der(key, password);
+    Bio bio(BIO_new(BIO_s_mem()));
+    require(bool(bio), "Private-key PEM buffer allocation failed");
+    require(PEM_write_bio(bio.get(), "ENCRYPTED PRIVATE KEY", nullptr,
+                          der.data(), static_cast<long>(der.size())) > 0,
+            "Encrypted private-key PEM export failed");
+    BUF_MEM* memory = nullptr;
+    BIO_get_mem_ptr(bio.get(), &memory);
+    require(memory != nullptr, "Private-key PEM buffer unavailable");
+    return std::string(memory->data, memory->length);
+}
+inline Bytes export_private_key_der(EVP_PKEY* key, std::string_view password) {
+    return encrypted_private_key_der(key, password);
+}
+inline PKey import_private_key_der(View der, std::string_view password) {
+    if (der.empty() || der.size() > static_cast<std::size_t>(LONG_MAX))
+        throw std::invalid_argument("Invalid private-key DER size");
+    if (password.empty() || password.size() > static_cast<std::size_t>(INT_MAX))
+        throw std::invalid_argument("Private-key import requires a non-empty passphrase");
+    const unsigned char* cursor = der.data();
+    X509_SIG* raw_encrypted = d2i_X509_SIG(nullptr, &cursor, static_cast<long>(der.size()));
+    if (!raw_encrypted || cursor != der.data() + der.size()) {
+        X509_SIG_free(raw_encrypted);
+        throw std::runtime_error(openssl_error("Encrypted private-key DER import failed"));
+    }
+    std::unique_ptr<X509_SIG, decltype(&X509_SIG_free)> encrypted(raw_encrypted, X509_SIG_free);
+    PKCS8_PRIV_KEY_INFO* raw_info = PKCS8_decrypt(
+        encrypted.get(), password.data(), static_cast<int>(password.size()));
+    require(raw_info != nullptr, "Encrypted private-key DER decryption failed");
+    std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)>
+        info(raw_info, PKCS8_PRIV_KEY_INFO_free);
+    EVP_PKEY* key = EVP_PKCS82PKEY(info.get());
+    require(key != nullptr, "Private-key DER import failed");
+    return PKey(key);
+}
+inline PKey import_private_key_pem(std::string_view pem, std::string_view password) {
+    if (pem.empty() || pem.size() > static_cast<std::size_t>(INT_MAX))
+        throw std::invalid_argument("Invalid private-key PEM size");
+    if (password.empty() || password.size() > static_cast<std::size_t>(INT_MAX))
+        throw std::invalid_argument("Private-key import requires a non-empty passphrase");
+    Bio bio(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+    require(bool(bio), "Private-key PEM buffer allocation failed");
+    std::string passphrase(password);
+    EVP_PKEY* key = PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, passphrase.data());
+    require(key != nullptr, "Encrypted private-key PEM import failed");
     return PKey(key);
 }
 

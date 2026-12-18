@@ -27,8 +27,8 @@ as a secure cipher:
 ```cpp
 using SimpleCipher = genetic_cipher::GeneticCipher<
     genetic_cipher::BitMode::BYTE,
-    genetic_cipher::Scatter,
-    genetic_cipher::Diffuse>;
+    genetic_cipher::Scatter<>,
+    genetic_cipher::Diffuse<>>;
 
 genetic_cipher::EncryptionSettings settings;
 settings.bit_mode = genetic_cipher::BitMode::BYTE;
@@ -98,9 +98,9 @@ Noise tags apply reproducible bit flips driven by the operation keystream:
 using NoisyDemo = genetic_cipher::GeneticCipher<
     genetic_cipher::BitMode::BYTE,
     genetic_cipher::NoiseWhite,
-    genetic_cipher::Scatter,
+    genetic_cipher::Scatter<>,
     genetic_cipher::NoiseAdaptive,
-    genetic_cipher::Diffuse>;
+    genetic_cipher::Diffuse<>>;
 
 genetic_cipher::EncryptionSettings settings;
 settings.bit_mode = genetic_cipher::BitMode::BYTE;
@@ -134,10 +134,10 @@ using NestedShapeDemo = genetic_cipher::GeneticCipher<
     genetic_cipher::PushMode,
     genetic_cipher::SquareTransform,
     genetic_cipher::NoiseWhite,
-    genetic_cipher::Scatter,
+    genetic_cipher::Scatter<>,
     genetic_cipher::PushMode,
     genetic_cipher::NestedSubdivide,
-    genetic_cipher::Diffuse,
+    genetic_cipher::Diffuse<>,
     genetic_cipher::PopMode,
     genetic_cipher::SpiralTransform,
     genetic_cipher::PopMode>;
