@@ -3,11 +3,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org)
 [![C++](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://isocpp.org)
-[![C ABI](https://img.shields.io/badge/C%20ABI-v2-orange.svg)](#the-c-abi-and-the-build-chain)
-[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20WASM-lightgrey.svg)](#component-types)
-[![Toolchains](https://img.shields.io/badge/toolchains-gcc%20%7C%20clang%20%7C%20MSVC%20%7C%20em++-green.svg)](#the-c-abi-and-the-build-chain)
+[![C ABI](https://img.shields.io/badge/C%20ABI-v2-orange.svg)](#12-the-c-abi-in-detail)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20WASM-lightgrey.svg)](#3-component-types)
+[![Toolchains](https://img.shields.io/badge/toolchains-gcc%20%7C%20clang%20%7C%20MSVC%20%7C%20em++-green.svg)](#13-the-build-chain-in-detail)
 [![OpenSSL](https://img.shields.io/badge/OpenSSL-3.5%2B-red.svg)](https://www.openssl.org)
-[![Lint](https://img.shields.io/badge/check-gcgen%20--lint-brightgreen.svg)](#lint)
+[![Lint](https://img.shields.io/badge/check-gcgen%20--lint-brightgreen.svg)](#114-lint)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
 ---
@@ -28,14 +28,35 @@ component sources, writes a machine-readable build description, and optionally
 drives the compiler. The same definition builds for Linux, macOS, Windows, and
 WebAssembly, across one or more CPU architectures.
 
-### The C ABI and the build chain
+### 1.1 Why a factory, not a library
+
+The `genetic_cipher` library is a large, templated C++20 surface: `GeneticCipherT`,
+`container_t`, `DirectoryManager`, dozens of operation tags, grain stores, mixer
+packs, mode stacks, shape transforms, and a post-quantum layer. Wiring a specific
+pipeline by hand means getting three different declaration forms right (templates
+like `Scatter<G>`, plain structs like `PushMode`, and `ShapeTransform` subclasses
+like `SquareTransform`), and a wrong form is either a compile error or a silent
+no-op in both directions. gcgen removes that class of error: the YAML registry is
+an allow-list, an unknown operation is rejected before any C++ is emitted, and the
+correct template form is generated for you.
+
+The factory model also means a component is a **self-contained unit**. One YAML
+file produces the cipher type, a C ABI, a hash-pinned loader, Python bindings, a
+throughput harness, optional front-ends, and the build settings — so a component
+can be handed to another team, another language, or another build system without
+the C++ headers.
+
+### 1.2 The C boundary
 
 The mixing core is C++20, but every component's **boundary is C**. Each compiled
 component exports a stable `extern "C"` ABI (version 2), a public C header for
 callers, and `ctypes` Python bindings. This is deliberate: a C boundary is the
 lowest common denominator for FFI, so the same `.so` / `.dll` / `.dylib` / `.wasm`
 is consumable from C, C++, Python, Rust, Go, or any runtime that can call a C
-function, without a C++ ABI dependency.
+function, without a C++ ABI dependency. You do not need a C++20 compiler to *use* a
+component — only to *build* one.
+
+### 1.3 The build chain
 
 gcgen is a build orchestrator, not a compiler. It selects and drives:
 
@@ -58,29 +79,47 @@ all live in the YAML `toolchain:` section — not on the command line.
 fallback), a C++20 compiler (g++ ≥ 10, clang++ ≥ 12, MSVC 19.29+, or `em++`), and
 OpenSSL 3.5+.
 
+### 1.4 The three layers underneath
+
+| Layer | Header | Role |
+|---|---|---|
+| PQC / AEAD | `pqc_crypto.hpp` | ML-KEM-1024, ML-DSA-87, HKDF-SHA384, AES-256-GCM, ChaCha20-Poly1305. The only authenticated confidentiality. |
+| Mixing cipher | `genetic_cipher.hpp` | `GeneticCipherT`, `container_t`, `DirectoryManager` (the fileapi), and the operation catalogue. |
+| PRNG | `genetic_prng.hpp` + adapter | Engines and the `SelectablePrng` adapter. |
+
 ---
 
-## 2. Sample section
+## 2. Quick sample
 
-A minimal, complete component:
+A minimal, complete component. Save as `hello.yaml`:
 
 ```yaml
-# hello.yaml
 component:
   name: hello
   version: 1.0.0
   prng: CryptographicPRNG
+  description: |
+    A minimal byte-wide component with an authenticated terminal.
+
+abi:
+  prefix: gc
+  visibility: default
+
+settings:
+  diffusion_rounds: 10
+  minimum_encrypted_size: 0
 
 pipeline:
   width: byte
   ops: [shuffle, diffuse, avalanche, chacha_aead]
 
 outputs:
-  types: [shared, c_header, python]
+  dir: build
+  types: [shared, static, c_header, python, tests]
 ```
 
 ```bash
-# One-time header hotfix (see §9.4); without it builds exit 3.
+# One-time header hotfix (see §11.5); without it builds exit 3.
 python tools/gcgen.py --fix-header genetic_cipher.hpp
 
 # Emit sources + build description (no compilation).
@@ -104,23 +143,79 @@ build/hello/linux-x86_64/
 ├── hello_loader.hpp         # hash-pinned loader
 ├── hello.h                  # public C header
 ├── hello.py                 # ctypes bindings
-├── libhello.so              # the compiled component
+├── hello_tests.cpp          # harness
+├── libhello.so              # the compiled shared component
+├── libhello.a               # the PIC static archive
 ├── component.json           # machine-readable build description
 └── CMakeLists.txt           # equivalent CMake build
 ```
 
-Call it from Python:
+### 2.1 Use it from C++ (the generated loader)
+
+The generated loader verifies the library's hash pins, loads it into memory, and
+exposes a small RAII `cipher` object with the library's own verbs.
+
+```cpp
+// demo.cpp
+#include "hello_loader.hpp"
+#include <iostream>
+#include <vector>
+
+int main() {
+    gc_loader_hello::component comp;      // loads libhello.so, checks hash pins
+    auto c = comp.make_cipher();
+    c.set_password("PASSWORD").set_electronic_password("ELECTRONIC");
+
+    std::vector<uint8_t> msg{'h','e','l','l','o'};
+    auto ct = c.encrypt(msg);
+    auto pt = c.decrypt(ct);
+
+    std::cout << "round trip: " << (pt == msg ? "ok" : "FAIL") << "\n";
+    std::cout << "width " << comp.width_bits()
+              << " bits, stages " << comp.stage_count() << "\n";
+    return pt == msg ? 0 : 1;
+}
+```
+
+```bash
+g++ -std=c++20 demo.cpp \
+    -I build/hello/linux-x86_64 -I build/hello/linux-x86_64/include \
+    -ldl -lcrypto -o demo
+./demo
+```
+
+### 2.2 Use it from Python (raw ctypes)
+
+The generated `hello.py` wraps this with hash verification; raw `ctypes` shows the
+ABI directly and is guaranteed to match the exported surface.
 
 ```python
 import ctypes as C
+
 lib = C.CDLL("./build/hello/linux-x86_64/libhello.so")
+lib.gc_cipher_create.restype = C.c_void_p
+lib.gc_set_password.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
+lib.gc_set_electronic_password.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
+lib.gc_encrypt.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t,
+                           C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)]
+lib.gc_decrypt.argtypes = lib.gc_encrypt.argtypes
+
 h = lib.gc_cipher_create()
 lib.gc_set_password(h, b"PASSWORD", 8)
 lib.gc_set_electronic_password(h, b"ELECTRONIC", 10)
-n = C.c_size_t()
-lib.gc_encrypt(h, b"hello", 5, None, 0, C.byref(n))     # size query
-buf = C.create_string_buffer(n.value)
-lib.gc_encrypt(h, b"hello", 5, buf, n.value, C.byref(n))
+
+def crypt(fn, data):
+    n = C.c_size_t()
+    fn(h, data, len(data), None, 0, C.byref(n))     # size query
+    buf = C.create_string_buffer(n.value)
+    rc = fn(h, data, len(data), buf, n.value, C.byref(n))
+    assert rc == 0, lib.gc_last_error()
+    return buf.raw[:n.value]
+
+ct = crypt(lib.gc_encrypt, b"hello")
+pt = crypt(lib.gc_decrypt, ct)
+print("round trip:", "ok" if pt == b"hello" else "FAIL")
+lib.gc_cipher_destroy(h)
 ```
 
 ---
@@ -131,145 +226,524 @@ Every output lands in `build/<component>/<platform>-<arch>/`. macOS with several
 architectures collapses to one `macos-universal/` directory. Platform labels are
 `linux`, `macos`, `windows`, and `wasm`. The `core/ext/component/loader` sources,
 `include/`, `component.json`, and `CMakeLists.txt` are always emitted; the types
-below add artifacts.
+below add artifacts. Each sample below is a complete, runnable definition.
 
 ### 3.1 `shared`
+
 The dynamic component: `lib<name>.so`, `lib<name>.dylib`, `<name>.dll`, or
 `<name>.wasm`. This is the primary product — a self-contained cipher library with
 the C ABI, your extensions, and the process chains compiled in. Enable it for any
-component you intend to load at runtime.
+component you intend to load at runtime. It is the fusion vehicle for combining
+other components (§10): because it is a single linked image, everything it links
+is compiled together into one artifact.
 
 ```yaml
-outputs: {types: [shared]}
+component: {name: shared_demo, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, chacha_aead]
+outputs:
+  types: [shared, c_header, python]
 ```
 
+Use from C++ with the loader (§2.1) or from Python with ctypes (§2.2). The shared
+library is what `dlopen`/`LoadLibrary`/the loader consume.
+
 ### 3.2 `static`
+
 A static archive, `lib<name>.a` or `<name>.lib`, compiled **`-fPIC`** so it can be
-fused into a shared library later (see §8). Use it when another component or
-application will link this one statically into a combined binary.
+fused into a shared library later. Use it when another component or application
+will link this one statically into a combined binary. The archive is a single
+object, so linking it pulls in the whole component.
 
 ```yaml
-outputs: {types: [static, c_header]}
+component: {name: static_demo, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: sd}
+pipeline:
+  width: byte
+  ops: [shuffle, mix, arith_mul]
+outputs:
+  types: [static, c_header]
+```
+
+Use from C++ by linking the archive and including the public header:
+
+```cpp
+#include "static_demo.h"
+// link: g++ app.cpp build/static_demo/linux-x86_64/libstatic_demo.a -lcrypto -pthread
+int main() {
+    void* h = sd_cipher_create();
+    sd_set_password(h, (const uint8_t*)"PW", 2);
+    // ... sd_encrypt / sd_decrypt ...
+    sd_cipher_destroy(h);
+}
 ```
 
 ### 3.3 `c_header`
+
 The public C header `<name>.h`: the ABI contract for *callers*. It declares every
 exported function with C linkage and the return-code enum. Ship it beside the
 library so consumers can compile against a stable surface without the C++ headers.
+This is the file to distribute to C/C++ consumers; it has no dependency on the
+library's internals.
 
 ```yaml
-outputs: {types: [shared, c_header]}
+component: {name: header_demo, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [shared, c_header]
 ```
 
+The header declares, for prefix `gc`: `gc_abi_version`, `gc_component_name`,
+`gc_component_version`, `gc_prng_name`, `gc_width_bits`, `gc_stage_count`,
+`gc_last_error`, `gc_params_schema`, `gc_cipher_create/destroy`,
+`gc_set_password/set_electronic_password/set_seed/set_param`,
+`gc_encrypt/decrypt`, the pool functions, `gc_ext_count/ext_name`, `gc_set_sink`,
+`gc_feed`, `gc_chain_count/chain_name/chain_run`, and each declared routine.
+
 ### 3.4 `python`
+
 `ctypes` bindings `<name>.py`, requiring no build step. They are hash-pinned to the
 library (and retargeted to `abi.prefix`), so a mismatched or tampered library is
-rejected at load. The fastest way to exercise a component from a script.
+rejected at load. The fastest way to exercise a component from a script. The
+bindings mirror the C ABI; for the extended surface (chains, sink, feed) you can
+drop to raw ctypes as in §4.
 
 ```yaml
-outputs: {types: [shared, python]}
+component: {name: py_demo, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, chacha_aead]
+outputs:
+  types: [shared, python]
 ```
 
 ### 3.5 `tests`
+
 A round-trip / throughput harness `<name>_tests.cpp`. Built and run with
 `--run-tests`; it writes `<name>_stats.jsonl`. Use it in CI to prove the pipeline
-encrypts and decrypts symmetrically at the declared widths.
+encrypts and decrypts symmetrically at the declared widths. The harness sets any
+`required` params to dummy values so it can exercise the full surface.
 
 ```yaml
-outputs: {types: [shared, tests]}
+component: {name: tests_demo, version: 1.0.0, prng: CryptographicPRNG}
+params:
+  - {name: aad, kind: bytes, default: demo}
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, avalanche, chacha_aead]
+outputs:
+  types: [shared, tests]
+```
+
+```bash
+python tools/gcgen.py --input tests_demo.yaml --include . --build --run-tests
+cat build/tests_demo/linux-x86_64/tests_demo_stats.jsonl
 ```
 
 ### 3.6 `console`
+
 A command-line front-end `<name>_console.cpp` for encrypting/decrypting from a
 shell, driven by the same credentials and parameters as the ABI. Handy for manual
-verification and scripting.
+verification and scripting. Credentials come from `GC_PASSWORD`, `GC_ELECTRONIC`,
+`GC_SEED`.
 
 ```yaml
-outputs: {types: [shared, console]}
+component: {name: console_demo, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [shared, console]
+```
+
+```bash
+GC_PASSWORD=PW GC_ELECTRONIC=EL ./build/console_demo/linux-x86_64/console_demo_console \
+    encrypt plain.txt cipher.bin
 ```
 
 ### 3.7 `fileproc`
+
 A file/directory/bundle processor `<name>_files.cpp` built on the library's
 fileapi (`DirectoryManager`). It encrypts or decrypts files, directories, and
-single-file bundles, preserving the archive metadata the library maintains.
+single-file bundles, preserving the archive metadata the library maintains
+(filename, size, offsets, hash, timestamps, chunk map).
 
 ```yaml
-outputs: {types: [shared, fileproc]}
+component: {name: files_demo, version: 1.0.0, prng: CryptographicPRNG}
+settings: {container_chunk_size: 8192}
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, chacha_aead]
+outputs:
+  types: [shared, fileproc]
+```
+
+```bash
+./files_demo_files encrypt ./inbox --out ./encrypted --recursive
+./files_demo_files bundle ./inbox --out archive.gcb
+./files_demo_files unbundle archive.gcb --out ./restored
 ```
 
 ### 3.8 `socket`
+
 The encrypted-socket component `<name>_socket.hpp` plus a two-program demo
 `<name>_socket_demo.cpp`. It provides a handshake, per-direction keys, and
-encrypt-then-MAC framing. **Required by `socket` process-chain stages.** See the
-capstone in §7.
+encrypt-then-MAC framing. **Required by `socket` process-chain stages.** The demo
+runs an echo server and a client; both compile the same socket header and talk
+through the pipeline.
 
 ```yaml
-outputs: {types: [shared, socket]}
+component: {name: socket_demo, version: 1.0.0, prng: CryptographicPRNG}
+settings: {key_derivation_rounds: 100000}
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, chacha_aead]
+outputs:
+  types: [shared, socket]
+```
+
+```bash
+GC_PASSWORD=PW GC_ELECTRONIC=EL ./socket_demo_socket_demo server 9000 --once &
+GC_PASSWORD=PW GC_ELECTRONIC=EL ./socket_demo_socket_demo client 127.0.0.1 9000 "hello"
 ```
 
 ### 3.9 `app`
+
 A real application `<name>_app.cpp` from your `application:` `main()`, compiled
 with `core::` and `ext::` in scope and your extension blocks included. Use it to
-ship a multi-platform program built on the component, not just a library.
+ship a multi-platform program built on the component, not just a library. The
+application links the same toolchain settings and can call `core::transform`,
+build containers, and use the fileapi directly.
 
 ```yaml
-outputs: {types: [app]}
+component: {name: app_demo, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [app]
 application:
-  name: hello_app
+  name: app_demo_node
   cpp: |
-    int main() { return 0; }
+    #include <iostream>
+    int main() {
+        core::creds k;
+        k.pw.assign({'P','W'});
+        core::bytes msg{'h','i'};
+        auto ct = core::transform(k, msg, true);
+        auto pt = core::transform(k, ct, false);
+        std::cout << "round trip: " << (pt == msg ? "ok" : "FAIL") << "\n";
+        return 0;
+    }
 ```
 
 ### 3.10 `cmake`
+
 The CMake build description. Always written; listing it is explicit intent. Each
 generated directory is a self-contained CMake project, so several components can
-be combined with `add_subdirectory` (§8).
+be combined with `add_subdirectory` (§10). The CMake project finds OpenSSL and
+Threads and builds the same targets gcgen would.
+
+```yaml
+component: {name: cmake_demo, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [shared, static, cmake]
+```
+
+```bash
+cmake -S build/cmake_demo/linux-x86_64 -B out/cmake_demo
+cmake --build out/cmake_demo
+```
 
 ### 3.11 `pkgconfig`
+
 `<name>.pc` metadata for `pkg-config`, so autotools/meson consumers can discover
 the include path and link flags.
 
 ```yaml
-outputs: {types: [shared, c_header, pkgconfig]}
+component: {name: pc_demo, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [shared, c_header, pkgconfig]
+```
+
+```bash
+export PKG_CONFIG_PATH=build/pc_demo/linux-x86_64
+g++ app.cpp $(pkg-config --cflags --libs pc_demo) -o app
 ```
 
 ### 3.12 `sealed`
+
 The library sealed and hash-pinned for a specific loader: `<lib>.gcs` plus a
 tailored loader. gcgen compiles a tiny sealer from the repo's own `gc_libseal.hpp`,
 seals the built library, and rewrites the loader/bindings with the real SHAKE256
 pins. The blob only opens with the key from `sealed.key_env`. Requires `shared`.
-See §9.3.
+See §11.4.
 
 ```yaml
+component: {name: sealed_demo, version: 1.0.0, prng: CryptographicPRNG}
+settings: {seed_bytes: 64, key_derivation_rounds: 200000}
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, avalanche, chacha_aead]
 outputs:
   types: [shared, sealed]
   sealed: {key_env: GC_LIBRARY_KEY, keep_plain: false}
 ```
 
+```bash
+export GC_LIBRARY_KEY="a-long-random-secret"
+python tools/gcgen.py --input sealed_demo.yaml --include . --build
+```
+
 ---
 
-## 4. The YAML format: sections and options
+## 4. Using components from C++ and Python
+
+This section is the consumption reference. The component exports a C ABI; you can
+reach it four ways: the generated C++ loader, the public C header with dynamic
+loading, static linking, and Python ctypes.
+
+### 4.1 The C ABI surface (prefix `gc` shown; substitute `abi.prefix`)
+
+Return codes: `GC_OK=0`, `GC_TOO_SMALL=1`, `GC_EMPTY=-1`, `GC_FAIL=-2`, `GC_ARG=-3`.
+Buffer functions use the **two-call size query**: call with `out=NULL, cap=0` to
+learn `*n` (returns `GC_TOO_SMALL`), allocate, call again.
+
+| Function | Signature (C) |
+|---|---|
+| create / destroy | `void* gc_cipher_create(void)` / `void gc_cipher_destroy(void*)` |
+| keying | `int gc_set_password(void*, const uint8_t*, size_t)` (and `_electronic_password`, `_seed`) |
+| params | `int gc_set_param(void*, const char*, const uint8_t*, size_t)` |
+| pipeline | `int gc_encrypt(void*, const uint8_t*, size_t, uint8_t*, size_t, size_t*)` (and `_decrypt`) |
+| pools | `uint64_t gc_pool_count(void)`, `const char* gc_pool_name(uint64_t)`, `uint64_t gc_pool_members(uint64_t)`, `int gc_pool_encrypt(void*, uint64_t which, uint64_t rounds, uint64_t seed, const uint8_t*, size_t, uint8_t*, size_t, size_t*)` (and `_decrypt`) |
+| extensions | `uint64_t gc_ext_count(void*)`, `const char* gc_ext_name(void*, uint64_t)` |
+| sink | `int gc_set_sink(void*, void(*)(void*, const uint8_t*, size_t), void*)` |
+| generalized input | `int gc_feed(void*, const uint8_t*, size_t)` |
+| chains | `uint64_t gc_chain_count(void)`, `const char* gc_chain_name(uint64_t)`, `int gc_chain_run(void*, uint64_t, const uint8_t*, size_t, uint8_t*, size_t, size_t*)` |
+| routines | `int gc_<routine>(void*, const uint8_t*, size_t, uint8_t*, size_t, size_t*)` |
+
+### 4.2 C++ via the generated loader (core encrypt/decrypt/pools)
+
+The loader (`<name>_loader.hpp`) is the simplest C++ path. It hash-pins the
+library, memory-loads it, and wraps the v2 core surface.
+
+```cpp
+#include "hello_loader.hpp"
+#include <iostream>
+
+int main() {
+    gc_loader_hello::component comp;
+    std::cout << "params schema: " << comp.params_schema() << "\n";
+    for (uint64_t i = 0; i < comp.pool_count(); ++i)
+        std::cout << "pool " << i << ": " << comp.pool_name(i)
+                  << " (" << comp.pool_members(i) << " members)\n";
+
+    auto c = comp.make_cipher();
+    c.set_password("PW").set_electronic_password("EL").set_seed("seed");
+    std::vector<uint8_t> msg{'h','e','l','l','o'};
+    auto ct = c.encrypt(msg);
+    auto pt = c.decrypt(ct);
+
+    // Pools are a separate API: (which, rounds, seed, data).
+    if (comp.pool_count() > 0) {
+        auto pct = c.pool_encrypt(0, 3, 42, msg);
+        auto ppt = c.pool_decrypt(0, 3, 42, pct);
+        std::cout << "pool round trip: " << (ppt == msg ? "ok" : "FAIL") << "\n";
+    }
+    return pt == msg ? 0 : 1;
+}
+```
+
+### 4.3 C++ via the public C header + dynamic loading (chains, sink, feed, routines)
+
+The loader predates the extended surface; for chains/sink/feed/routines, load the
+library and resolve the C symbols. This works on every platform.
+
+```cpp
+#include "hello.h"
+#include <dlfcn.h>
+#include <iostream>
+#include <vector>
+
+int main() {
+    void* lib = dlopen("./build/hello/linux-x86_64/libhello.so", RTLD_NOW);
+    auto create  = (void*(*)(void))dlsym(lib, "gc_cipher_create");
+    auto destroy = (void(*)(void*))dlsym(lib, "gc_cipher_destroy");
+    auto setpw   = (int(*)(void*, const uint8_t*, size_t))dlsym(lib, "gc_set_password");
+    auto feed    = (int(*)(void*, const uint8_t*, size_t))dlsym(lib, "gc_feed");
+    auto chainct = (uint64_t(*)(void))dlsym(lib, "gc_chain_count");
+    auto chainrun= (int(*)(void*, uint64_t, const uint8_t*, size_t,
+                           uint8_t*, size_t, size_t*))dlsym(lib, "gc_chain_run");
+
+    void* h = create();
+    setpw(h, (const uint8_t*)"PW", 2);
+
+    // Register a sink the callback chain stage can invoke.
+    // (callback signature: void(void* user, const uint8_t* p, size_t n))
+    // ... gc_set_sink(h, my_cb, user) ...
+
+    // Feed generalized input into input-bound chains.
+    uint8_t event[4] = {1,2,3,4};
+    feed(h, event, 4);
+
+    // Run a chain directly with the two-call pattern.
+    if (chainct() > 0) {
+        size_t n = 0;
+        chainrun(h, 0, event, 4, nullptr, 0, &n);
+        std::vector<uint8_t> out(n);
+        chainrun(h, 0, event, 4, out.data(), out.size(), &n);
+        std::cout << "chain produced " << n << " bytes\n";
+    }
+    destroy(h);
+    dlclose(lib);
+}
+```
+
+On Windows use `LoadLibraryA`/`GetProcAddress`; the signatures are identical.
+
+### 4.4 C++ via static linking (combined applications)
+
+Link the PIC archive and include the public header; no dynamic loading needed.
+
+```cpp
+#include "static_demo.h"
+#include <vector>
+#include <cstring>
+// g++ app.cpp build/static_demo/linux-x86_64/libstatic_demo.a -lcrypto -pthread
+int main() {
+    void* h = sd_cipher_create();
+    sd_set_password(h, (const uint8_t*)"PW", 2);
+    const uint8_t msg[] = "hello";
+    size_t n = 0;
+    sd_encrypt(h, msg, 5, nullptr, 0, &n);
+    std::vector<uint8_t> ct(n);
+    sd_encrypt(h, msg, 5, ct.data(), ct.size(), &n);
+    sd_cipher_destroy(h);
+}
+```
+
+### 4.5 Python: pools, chains, sink, feed, routines (raw ctypes)
+
+```python
+import ctypes as C
+
+lib = C.CDLL("./build/system/macos-universal/libsystem.dylib")
+P = "sys"   # abi.prefix
+
+def sym(name, restype, argtypes):
+    f = getattr(lib, f"{P}_{name}")
+    f.restype = restype; f.argtypes = argtypes
+    return f
+
+create  = sym("cipher_create", C.c_void_p, [])
+destroy = sym("cipher_destroy", None, [C.c_void_p])
+setpw   = sym("set_password", C.c_int, [C.c_void_p, C.c_void_p, C.c_size_t])
+setep   = sym("set_electronic_password", C.c_int, [C.c_void_p, C.c_void_p, C.c_size_t])
+setparam= sym("set_param", C.c_int, [C.c_void_p, C.c_char_p, C.c_void_p, C.c_size_t])
+encrypt = sym("encrypt", C.c_int, [C.c_void_p, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)])
+poolenc = sym("pool_encrypt", C.c_int, [C.c_void_p, C.c_uint64, C.c_uint64, C.c_uint64, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)])
+pooldec = sym("pool_decrypt", C.c_int, poolenc.argtypes)
+chainrun= sym("chain_run", C.c_int, [C.c_void_p, C.c_uint64, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)])
+setsink = sym("set_sink", C.c_int, [C.c_void_p, C.c_void_p, C.c_void_p])
+feed    = sym("feed", C.c_int, [C.c_void_p, C.c_void_p, C.c_size_t])
+lasterr = sym("last_error", C.c_char_p, [])
+
+h = create()
+setpw(h, b"PASSWORD", 8); setep(h, b"ELECTRONIC", 10)
+# session is a required u64 param: pass 8 little-endian bytes.
+setparam(h, b"session", (7).to_bytes(8, "little"), 8)
+
+def two_call(fn, data, *pre):
+    n = C.c_size_t()
+    fn(h, *pre, data, len(data), None, 0, C.byref(n))
+    buf = C.create_string_buffer(n.value)
+    rc = fn(h, *pre, data, len(data), buf, n.value, C.byref(n))
+    assert rc == 0, lasterr()
+    return buf.raw[:n.value]
+
+ct = two_call(encrypt, b"hello")                 # pipeline
+pct = two_call(poolenc, b"hello", 0, 3, 42)      # pool 0, 3 rounds, seed 42
+ppt = two_call(pooldec, pct, 0, 3, 42)
+assert ppt == b"hello"
+
+# A sink callback for the callback chain stage.
+SINK = C.CFUNCTYPE(None, C.c_void_p, C.c_void_p, C.c_size_t)
+received = []
+@SINK
+def on_data(user, p, n):
+    received.append(C.string_at(p, n))
+setsink(h, C.cast(on_data, C.c_void_p), None)
+
+feed(h, b"event-bytes")                          # generalized input
+out = two_call(chainrun, b"payload", 0)          # run chain 0
+print("sink got", len(received), "frames; chain out", len(out), "bytes")
+destroy(h)
+```
+
+---
+
+## 5. The YAML format: sections and options
 
 The parser accepts PyYAML or the built-in subset loader (nested maps/lists, flow
 `[..]`/`{..}`, block scalars `|`/`>`, quotes, comments). **Tabs are rejected.**
+Every sample in this section is a complete definition.
 
-### 4.1 `component:`
+### 5.1 `component:`
+
 | Option | Type | Default | Meaning |
 |---|---|---|---|
-| `name` | identifier | `component` | Namespaces, file names, library names derive from it. |
+| `name` | identifier | `component` | Namespaces (`<name>_core`, `<name>_ext`), file names, library names derive from it. Must be a valid C identifier. |
 | `version` | semver | `1.0.0` | Reported by `<p>_component_version`. |
-| `prng` | enum | `CryptographicPRNG` | See §5.3. |
-| `description` | block string | — | Copied verbatim into every output as the header comment. |
+| `prng` | enum | `CryptographicPRNG` | See §7. |
+| `description` | block string | — | Wrapped as a `/* … */` comment, copied into every output. |
 
-### 4.2 `abi:`
+```yaml
+component:
+  name: identity_demo
+  version: 2.3.1
+  prng: CryptographicPRNG
+  description: |
+    Demonstrates component identity and the description comment.
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [shared, c_header]
+```
+
+### 5.2 `abi:`
+
 | Option | Type | Default | Meaning |
 |---|---|---|---|
-| `prefix` | identifier | `gc` | Prefix for every exported symbol. **Distinct per component when combining libraries.** |
+| `prefix` | identifier | `gc` | Prefix for every exported symbol. **Distinct per component when combining libraries.** Loader/bindings retargeted to match. |
 | `visibility` | `default`/`hidden` | `default` | `hidden` adds `-fvisibility=hidden`; only `GC_EXPORT` symbols stay visible. |
 | `version` | int | `2` | Checked against the pinned ABI; mismatch warns. |
 | `public_header` | bool | — | Informational; the `c_header` output type emits the header. |
 
-### 4.3 `settings:`
+```yaml
+component: {name: abi_demo, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: ad, visibility: hidden}
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [shared, c_header]
+```
+
+With `prefix: ad`, every symbol is `ad_encrypt`, `ad_cipher_create`, etc. Use this
+when two components share a binary (§10) so their surfaces do not collide.
+
+### 5.3 `settings:`
+
 A flat map validated against the live `EncryptionSettings` table. Booleans accept
 `yes/no/true/false/1/0`; integers accept `0x…`; reals must be non-negative.
 
@@ -281,88 +755,215 @@ A flat map validated against the live `EncryptionSettings` table. Booleans accep
 | `noise_level` | real | 0.1 | live |
 | `enable_rotation` / `enable_flip` | bool | true | live |
 | `minimum_encrypted_size` | int | 4096 | live |
-| `shape_coverage` | real | 95.0 | live |
+| `shape_coverage` | real | 95.0 | live (`shape_distribution.coverage_percentage`) |
 | `shape_subdivision` | real | 80.0 | live |
 | `shape_min_size` | int | 8 | live (≥2) |
 | `shape_max_size` | int | 1024 | live (≥min) |
 | `shape_recursive` | bool | true | live |
 | `shape_depth` | int | 3 | live |
-| `key_derivation_rounds` | int | 10000 | live (≥1) |
-| `seed_bytes` | int | 0 | live; 0=auto, else power of two in [16, 1 MiB] |
-| `container_chunk_size` | int | 4096 | container |
+| `key_derivation_rounds` | int | 10000 | live (≥1); password stretch on the wide-seed path |
+| `seed_bytes` | int | 0 | live; 0=auto, else power of two in [16, 1 MiB]; opts into SHAKE256 wide-seed |
+| `container_chunk_size` | int | 4096 | container (used to build the `container_t`) |
 | `chunk_size`, `file_access_mode`, `parallel_threads`, `window_size`, `stream_buffer_size`, `read_buffer_size`, `preserve_timestamps`, `enable_avalanche_boost`, `delete_input_after_encryption`, `enable_3d_shapes`, `enable_adaptive_shapes`, `enable_adaptive_noise`, `enable_white_noise`, `enable_pink_noise`, `enable_brown_noise`, `enable_gaussian_noise`, `enable_impulse_noise`, `enable_quantum_noise` | various | — | **ignored** on the component path (accepted, warned, commented out). |
 
-*Effect:* **live** = written and read by the header; **container** = used to build
-the `container_t`; **ignored** = present but never read on this path.
+*Effect:* **live** = written into `EncryptionSettings` and read by the header;
+**container** = used by generated code to construct the container; **ignored** =
+present in the struct but never read on this path.
 
-### 4.4 `params:`
 ```yaml
-params:
-  - {name: aad, kind: bytes, default: vault-v2}
-  - {name: rounds, kind: u64, required: true}
+component: {name: settings_demo, version: 1.0.0, prng: CryptographicPRNG}
+settings:
+  diffusion_rounds: 16
+  shuffle_passes: 3
+  noise_level: 0.2
+  minimum_encrypted_size: 0
+  shape_coverage: 90.0
+  shape_subdivision: 80.0
+  shape_depth: 4
+  seed_bytes: 64
+  key_derivation_rounds: 200000
+  container_chunk_size: 8192
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, avalanche, chacha_aead]
+outputs:
+  types: [shared, tests]
 ```
-`kind` ∈ `u64, u32, bool, text, bytes`. `required` or `default`. Parameters
-serialize to a canonical TLV in declaration order and fold into the API seed. A
-param named **`aad`** (`bytes`/`text`) becomes the AEAD associated data when the
-pipeline ends in `chacha_aead`.
 
-### 4.5 `toolchain:`
+### 5.4 `params:`
+
 ```yaml
+component: {name: params_demo, version: 1.0.0, prng: CryptographicPRNG}
+params:
+  - {name: aad, kind: bytes, default: params-v1}
+  - {name: session, kind: u64, required: true}
+  - {name: label, kind: text, default: "session"}
+  - {name: verbose, kind: bool, default: false}
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [shared, python]
+```
+
+`kind` ∈ `u64, u32, bool, text, bytes`. `required` or `default` (quoted strings are
+unquoted for `text`/`bytes`). Parameters serialize to a canonical TLV in
+declaration order and fold into the API seed, so the same logical inputs always
+produce the same keystream. A param named **`aad`** (`bytes`/`text`) becomes the
+AEAD associated data when the pipeline ends in `chacha_aead`. Set them from C++
+with `set_param(name, bytes)` / `set_param(name, uint64_t)`; from Python with
+`gc_set_param` (§4.5).
+
+### 5.5 `toolchain:`
+
+```yaml
+component: {name: toolchain_demo, version: 1.0.0, prng: CryptographicPRNG}
 toolchain:
   select: clang
   std: c++20
-  opt: 2
+  opt: 3
   arch: [x86_64, arm64]
   compilers:
     gcc: {cxx: g++, ar: ar}
     clang: {cxx: clang++, ar: llvm-ar}
     msvc: {cxx: cl, ar: lib}
-  include: [.]
+    emscripten: {cxx: em++, ar: emar}
+    custom: {cxx: /opt/tc/bin/c++, ar: /opt/tc/bin/ar}
+  include: [., third_party/include]
   libpath: [/opt/local/lib]
   link: [ssl, z]
-  define: [GC_HARDENED=1]
+  define: [GC_HARDENED=1, NDEBUG]
   static_runtime: false
-  compile_flags: [-Wall]
+  compile_flags: [-Wall, -Wextra]
   link_flags: [-Wl,--as-needed]
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  platform: macos
+  types: [shared, static, c_header]
 ```
+
 | Option | Meaning |
 |---|---|
 | `select` | `gcc`/`clang`/`msvc`/`emscripten`/`custom`. |
 | `compilers.<family>.cxx/.ar` | Compiler/archiver overrides (cross-compilers). |
-| `std` / `opt` | Standard; optimization `0/1/2/3/s`. |
-| `arch` | `x86_64 x86 aarch64 arm64 wasm32 native`. Linux: `-m64/-m32/-march=native`; macOS: `-arch` per CPU (multi → universal); MSVC: host-determined; Emscripten: `wasm32` only. |
+| `std` / `opt` | Standard; optimization `0/1/2/3/s` (MSVC maps `2/3`→`/O2`, else `/Od`). |
+| `arch` | `x86_64 x86 aarch64 arm64 wasm32 native`. Linux: `-m64/-m32/-march=native` (aarch64/arm64 need a cross compiler); macOS: `-arch` per CPU (multi → universal); MSVC: host-determined; Emscripten: `wasm32` only. |
 | `include` / `libpath` / `link` / `define` | `-I`/`-L`/`-l`/`-D` (or MSVC equivalents). `crypto` auto-linked. |
 | `static_runtime` | `-static-libgcc -static-libstdc++`. |
-| `compile_flags` / `link_flags` | Raw flags; `link_flags` also injects extra `.obj`/`.o` and whole-archive directives (§8). |
+| `compile_flags` / `link_flags` | Raw flags; `link_flags` also injects extra `.obj`/`.o` and whole-archive directives (§10). |
 
 > `per_platform` is parsed and recorded in `component.json` but not yet merged
 > into effective flags; use a YAML per platform or `--platform`/`--arch` meanwhile.
 
-### 4.6 `outputs:`
+### 5.6 `outputs:`
+
 `dir` (default `build`), `platform` (`auto`/`linux`/`macos`/`windows`), `types`
 (§3), and `sealed: {key_env, keep_plain}`.
 
-### 4.7 `pipeline:`
+```yaml
+component: {name: outputs_demo, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  dir: dist
+  platform: auto
+  types: [shared, static, c_header, python, tests, console, fileproc, socket, app, cmake, pkgconfig]
+application:
+  name: outputs_demo_app
+  cpp: |
+    int main() { return 0; }
+```
+
+### 5.7 `pipeline:`
+
 `width` (keywords `bit1 bit2 bit3 nibble bit5 bit6 byte word16 word32 word64 block`,
 or an integer **1..64 or 128**; 65..127 rejected), `modes` (the `BitModeList`), and
 `ops` (ordered). Op forms: bare name, single-key map (`shuffle: {passes: 4}`), or
 `{op: shuffle, passes: 4}`. Per-op overrides: `grain`, `mixers`, `rounds`,
 `passes`, `level`, `percent`. Settings are global — last writer wins, with a warning.
 
-### 4.8 `ciphers:`
+```yaml
+component: {name: pipeline_demo, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: word16
+  modes: [byte, word16]
+  ops:
+    - scatter: {grain: [standard]}
+    - shuffle: {passes: 4}
+    - diffuse: {rounds: 12}
+    - arith_mul: {grain: [rotated]}
+    - avalanche: {mixers: [xor, add, rotate]}
+    - chacha_aead
+outputs:
+  types: [shared, tests]
+```
+
+### 5.8 `ciphers:`
+
 Named member ciphers, each with its own `settings` (inheriting the component's)
-and `pipeline`. Referenced by pools.
+and `pipeline`. Referenced by pools. Terminal/growth stages are forbidden in
+members.
 
-### 4.9 `pools:`
-See §5.2 for the full scheduling reference.
+```yaml
+component: {name: ciphers_demo, version: 1.0.0, prng: CryptographicPRNG}
+ciphers:
+  fast:
+    settings: {shuffle_passes: 1}
+    pipeline: {width: byte, ops: [shuffle, mix]}
+  deep:
+    pipeline: {width: word16, ops: [arith_add, arith_mul]}
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [shared]
+```
 
-### 4.10 `adapters:`
+### 5.9 `pools:`
+
+See §6 for the full scheduling reference and complete samples.
+
+### 5.10 `adapters:`
+
 Python `BaseAdapter` extensions, applied only when named: `{use: <name>, options:
 {…}}`. Discovery: `--ext-path`, or `extensions/` beside the input/cwd/tool. Unknown
-name is a hard error. Hooks: `configure`, `defaults`, `operations`, `settings`,
-`define`, `validate`, `headers`, `emit`.
+name is a hard error. Hooks: `configure(options)`, `defaults()` (settings/build/
+targets/prng), `operations()`, `settings()`, `define(spec)` (may supply the whole
+pipeline), `validate(spec)`, `headers()`, `emit(spec, out_dir)`.
 
-### 4.11 `extensions:` (C++, the abstract interface)
+```yaml
+component: {name: adapter_demo, version: 1.0.0, prng: CryptographicPRNG}
+adapters:
+  - {use: hardened, options: {level: max}}
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, chacha_aead]
+outputs:
+  types: [shared, sealed]
+  sealed: {key_env: GC_LIBRARY_KEY}
+```
+
+`extensions/hardened.py`:
+
+```python
+from gcgen import BaseAdapter, GcError
+class Hardened(BaseAdapter):
+    name = "hardened"
+    def configure(self, options): self.level = options.get("level", "high")
+    def defaults(self):
+        rounds = "200000" if self.level == "max" else "100000"
+        return {"settings": {"seed_bytes": "64", "key_derivation_rounds": rounds},
+                "build": {"opt": ["3"]}, "targets": ["sealed"]}
+    def validate(self, spec):
+        if spec.prng != "CryptographicPRNG":
+            raise GcError("hardened requires CryptographicPRNG")
+```
+
+### 5.11 `extensions:` (C++, the abstract interface)
+
 Your `cpp` is placed verbatim in `namespace <name>_ext` and compiled into the
 component. It implements the abstract **`IExtension`** interface and is registered
 by a factory (`init:`, default `<name>_create`) returning `IExtension*`.
@@ -383,20 +984,35 @@ by a factory (`init:`, default `<name>_create`) returning `IExtension*`.
 `DirectoryManager` fileapi), `settings()`, `make_container(chunk, mode)`,
 `encrypt/decrypt(bytes)`, and static `read_file/write_file/log`.
 
-### 4.12 `process:` (chains) and the `extends` stage
-Chains compile to `chain_run_<i>`, reachable via `<p>_chain_run`. The generalized
-extension stage is **`extends`** (there is no keyboard-specific source):
-
 ```yaml
-process:
-  chains:
-    - name: ingress
-      stages:
-        - {type: extends, name: tap, apply: input}     # source: extension supplies bytes
-        - {type: buffer, chunk: 4096, width: byte, flush: 64}
-        - {type: pipeline, direction: encrypt}
-        - {type: extends, name: tap, apply: output}    # sink: extension consumes bytes
+component: {name: ext_demo, version: 1.0.0, prng: CryptographicPRNG}
+extensions:
+  - name: counter
+    init: counter_create
+    cpp: |
+      struct Counter : IExtension {
+          ComponentAPI* api_ = nullptr;
+          uint64_t seen_ = 0;
+          const char* ext_name() const override { return "counter"; }
+          void on_attach(ComponentAPI& api) override { api_ = &api; }
+          void on_plain(bytes& d, bool fwd) override { seen_ += d.size(); }  // read-only
+          void on_cipher(const bytes& d, bool fwd) override { /* observe */ }
+      };
+      IExtension* counter_create() { return new Counter; }
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [shared, c_header]
 ```
+
+Inspect extensions at runtime with `gc_ext_count(h)` / `gc_ext_name(h, i)`.
+
+### 5.12 `process:` (chains) and the `extends` stage
+
+Chains compile to `chain_run_<i>`, reachable via `<p>_chain_run`. The generalized
+extension stage is **`extends`** (there is no keyboard-specific source). A
+generalized input entry point `<p>_feed(handle, in, n)` drives input-bound chains.
 
 | Stage | Options | Semantics |
 |---|---|---|
@@ -404,32 +1020,80 @@ process:
 | `stdin` | — | Source; reads all stdin. |
 | `buffer` | `chunk`, `width`, `flush` | Accumulates into a `container_t`; emits/resets at `total_bytes ≥ flush` (0 = every call). |
 | `pipeline` | `direction` | `core::transform`. |
-| `pool` | `pool`, `rounds`, `seed`, `direction` | Runs a named pool. |
+| `pool` | `pool`, `rounds`, `seed`, `direction` | Runs a named pool (`rounds` defaults to the pool's min, `seed` to 0). |
 | `socket` | `host`, `port` | Lazy connect with handle credentials; send. Needs `socket` output. |
 | `file` | `path`, `direction` | Read/write a file. |
 | `stdout` | — | Write to stdout. |
 | `callback` | — | Invoke the sink set by `<p>_set_sink`. |
 
-A generalized input entry point `<p>_feed(handle, in, n)` drives input-bound
-chains.
+```yaml
+component: {name: chain_demo, version: 1.0.0, prng: CryptographicPRNG}
+extensions:
+  - name: tap
+    cpp: |
+      struct Tap : IExtension {
+          const char* ext_name() const override { return "tap"; }
+          void on_input(bytes& in) override {}
+          void on_plain(bytes& d, bool fwd) override {}
+          void on_output(bytes& out) override {}
+      };
+      IExtension* tap_create() { return new Tap; }
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+process:
+  chains:
+    - name: relay
+      stages:
+        - {type: extends, name: tap, apply: input}
+        - {type: buffer, chunk: 4096, width: byte, flush: 64}
+        - {type: pipeline, direction: encrypt}
+        - {type: extends, name: tap, apply: output}
+        - {type: callback}
+routines:
+  - {name: relay_stream, chain: relay, returns: bytes, args: [{name: input, kind: bytes}]}
+outputs:
+  types: [shared, c_header]
+```
 
-### 4.13 `routines:`
+### 5.13 `routines:`
+
 Exported `<prefix>_<name>` bound to a chain; `returns: bytes`, `args` exactly one
-`bytes` input (scalars via `params`).
+`bytes` input (scalars via `params`). The routine has the same shape as `encrypt`,
+so the two-call pattern applies. See the `relay_stream` routine above and its
+Python call in §4.5.
 
-### 4.14 `application:` / `declares:`
+### 5.14 `application:` / `declares:`
+
 `application: {name, cpp}` supplies `main()` for the `app` type. `declares:` is a
 list of verbatim C++ lines injected at global scope into the core header (legacy
 compatibility).
 
+```yaml
+component: {name: app_demo2, version: 1.0.0, prng: CryptographicPRNG}
+declares:
+  - '#include <cstdio>'
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+outputs:
+  types: [app]
+application:
+  name: app_demo2_node
+  cpp: |
+    int main() { std::printf("app built\n"); return 0; }
+```
+
 ---
 
-## 5. Pipelines, pools, scheduling, and PRNG in use
+## 6. Pipelines and pools in use
 
-### 5.1 Pipeline samples
+### 6.1 Pipeline samples (complete definitions)
 
 ```yaml
-# A byte-wide mixing pipeline with an authenticated terminal.
+# byte_width.yaml — byte-wide mixing with an authenticated terminal.
+component: {name: byte_width, version: 1.0.0, prng: CryptographicPRNG}
+settings: {diffusion_rounds: 12, minimum_encrypted_size: 0}
 pipeline:
   width: byte
   ops:
@@ -438,24 +1102,29 @@ pipeline:
     - diffuse: {rounds: 12}
     - avalanche: {mixers: [xor, add, rotate]}
     - chacha_aead
+outputs: {types: [shared, python, tests]}
 ```
 
 ```yaml
-# A 128-bit block pipeline using the wide buffer transform.
+# block_width.yaml — 128-bit block pipeline using the wide buffer transform.
+component: {name: block_width, version: 1.0.0, prng: CryptographicPRNG}
 pipeline:
   width: block
   ops: [buffer_bitwise128, chunk_permute, cascade]
+outputs: {types: [shared, tests]}
 ```
 
 ```yaml
-# Mixed-width mode cycling.
+# mode_cycle.yaml — mixed-width mode cycling.
+component: {name: mode_cycle, version: 1.0.0, prng: CryptographicPRNG}
 pipeline:
   width: word32
   modes: [byte, word16, word32]
   ops: [push_mode, word_mix, mode_cycle, pop_mode]
+outputs: {types: [shared, tests]}
 ```
 
-### 5.2 Pools and pool scheduling
+### 6.2 Pools and pool scheduling
 
 A pool is a **separate generated API** (`<p>_pool_encrypt/decrypt`), not a stage in
 `pipeline_t`. The seed and round count are runtime arguments. Members are named
@@ -463,11 +1132,12 @@ ciphers; a member whose width differs re-views the container (requires
 `max % min == 0`). Terminal/growth stages are forbidden in members.
 
 ```yaml
+# pools.yaml — three pools with distinct scheduling policies.
+component: {name: pools_demo, version: 1.0.0, prng: CryptographicPRNG}
 ciphers:
   fast:  {pipeline: {width: byte,   ops: [shuffle, mix]}}
   deep:  {pipeline: {width: word16, ops: [arith_add, arith_mul]}}
   wide:  {pipeline: {width: word32, ops: [word_mix, cascade]}}
-
 pools:
   ingress:
     selection: weighted_random
@@ -485,8 +1155,13 @@ pools:
   egress:
     selection: sequence
     sequence: [0, 1, 0]
+    rotation: forward
     run: [1, 1]
     members: [deep, wide]
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, chacha_aead]
+outputs: {types: [shared, c_header, python]}
 ```
 
 | Option | Values | Meaning |
@@ -508,14 +1183,28 @@ The schedule depends only on `(seed, rounds, lo, hi, N)` — never on the data o
 key — so decrypt regenerates it and walks it backwards. Each round has its own key
 context, so repeating a member never repeats a keystream.
 
-### 5.3 PRNG selection and use in components
+**Use a pool from C++** (loader): `c.pool_encrypt(which, rounds, seed, data)` /
+`c.pool_decrypt(...)`. **From Python**: `gc_pool_encrypt(h, which, rounds, seed,
+in, n, out, cap, &n)` (§4.5). Discover pools with `gc_pool_count()` /
+`gc_pool_name(i)` / `gc_pool_members(i)`.
+
+---
+
+## 7. PRNG selection and use in components
 
 ```yaml
+# prng.yaml — the CSPRNG with the wide-seed path.
 component:
-  prng: CryptographicPRNG     # the CSPRNG; default
+  name: prng_demo
+  version: 1.0.0
+  prng: CryptographicPRNG
 settings:
-  seed_bytes: 64              # opt into the SHAKE256 wide-seed path
+  seed_bytes: 64
   key_derivation_rounds: 200000
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, avalanche, chacha_aead]
+outputs: {types: [shared, tests]}
 ```
 
 `CryptographicPRNG` is the production choice. `GeneticPrng`, `LegacyGeneticPrng`,
@@ -524,16 +1213,31 @@ CSPRNGs; they are wrapped by `SelectablePrng`. Every operation's PRNG is reseede
 from a token derived from its index and tag identity, so forward and inverse draw
 the same values. `seed_bytes` (0 = auto) and `key_derivation_rounds` control the
 SHAKE256 wide-seed derivation from the electronic password, API seed, and user
-password.
+password. The legacy `seed()` path folds everything into a 64-bit master seed; the
+wide path (`seed_bytes != 0` or `set_seed()` used) derives a power-of-two sized
+master so no 64-bit bottleneck exists between password and state.
 
 ---
 
-## 6. Grain: the Gray-code layer
+## 8. Grain: the Gray-code layer
 
 Grain is a per-position value bijection layered onto **grain-family** operations
 via `GrainStore<GrayCodeStyle::…>`. A `grain:` list selects one or more styles;
 `grain_apply_value` / `grain_inverse_value` apply and undo them per element
-position. Only grain ops accept a grain list. The five styles:
+position. Only grain ops accept a grain list.
+
+```yaml
+# grain.yaml — several grain styles across arithmetic stages.
+component: {name: grain_demo, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: word16
+  ops:
+    - arith_add: {grain: [standard, rotated]}
+    - arith_mul: {grain: [split]}
+    - arith_sub: {grain: [shifted, left]}
+    - chacha_aead
+outputs: {types: [shared, tests]}
+```
 
 **Standard.** The classic reflected Gray code, `x ^ (x >> 1)`. It is a bijection on
 the element width, so adjacent values differ in one bit, and the inverse is the
@@ -564,25 +1268,34 @@ the encoding is not anchored to a fixed bit offset. Like the others it is exactl
 invertible; the inverse un-rotates after the Gray fold. Combining `rotated` with
 `standard` in one `grain:` list gives two decorrelated encodings per position.
 
-```yaml
-pipeline:
-  width: word16
-  ops:
-    - arith_add: {grain: [standard, rotated]}
-    - arith_mul: {grain: [split]}
-```
-
 ---
 
-## 7. The operation catalogue
+## 9. The operation catalogue
 
 Each operation is reversible; the pipeline inverse is the reverse composition.
 Descriptions state family, effect, width floor, and composition rules; the
 authoritative implementation is `genetic_cipher.hpp`. **Mixers change values;
 transforms change positions.** An operation that does both is a design error and
-is split into the two families.
+is split into the two families. Each family below opens with a complete sample
+definition using several of its operations.
 
-### 7.1 Grain-family operations (accept a `grain:` list)
+### 9.1 Grain-family operations (accept a `grain:` list)
+
+```yaml
+# grain_family.yaml
+component: {name: grain_family, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: word16
+  ops:
+    - scatter: {grain: [standard]}
+    - shuffle: {passes: 3, grain: [rotated]}
+    - diffuse: {rounds: 12}
+    - arith_mul: {grain: [split]}
+    - word_mix: {grain: [shifted]}
+    - xorshift
+    - chacha_aead
+outputs: {types: [shared, tests]}
+```
 
 **scatter** (`Scatter`). A positional transform that redistributes element
 positions under PRNG control, spreading localized structure across the container.
@@ -734,7 +1447,16 @@ random long-range coupling between elements.
 divide-and-conquer (fractal) pattern over the container; the inverse replays the
 swaps in reverse. It accepts grain. Use it for multi-scale positional mixing.
 
-### 7.2 Bitwise operations
+### 9.2 Bitwise operations
+
+```yaml
+# bitwise_family.yaml
+component: {name: bitwise_family, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: byte
+  ops: [not, rotl, gray, xor, swap_nibbles, reverse, chacha_aead]
+outputs: {types: [shared, tests]}
+```
 
 **not** (`BitwiseNot`). Bitwise complement of each element at the width. An
 involution and the simplest value disturbance; use it to flip all bits between
@@ -766,7 +1488,20 @@ operations to remain reversible.
 **or** (`BitwiseOr`). Bitwise OR with a PRNG-derived mask, the complement of `and`.
 Like `and`, it is used in combination within a reversible schedule.
 
-### 7.3 Mixer packs (accept a `mixers:` list: `xor add rotate multiply`)
+### 9.3 Mixer packs (accept a `mixers:` list: `xor add rotate multiply`)
+
+```yaml
+# mixer_packs.yaml
+component: {name: mixer_packs, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: byte
+  ops:
+    - avalanche: {mixers: [xor, add, rotate]}
+    - dual_block_weave: {mixers: [xor, multiply]}
+    - instruction_cascade: {mixers: [add, rotate]}
+    - chacha_aead
+outputs: {types: [shared, tests]}
+```
 
 **avalanche** (`Avalanche`). A four-state `mix64` feedback generator produces a
 per-element keystream that is XORed into the value, with the selected mixer chain
@@ -802,7 +1537,17 @@ throughput-oriented pack that reduces passes over the container.
 resonant feedback schedule keyed by the PRNG, spreading influence across the block.
 A block-local diffusion pack.
 
-### 7.4 Mode operations
+### 9.4 Mode operations
+
+```yaml
+# mode_family.yaml
+component: {name: mode_family, version: 1.0.0, prng: CryptographicPRNG}
+pipeline:
+  width: word32
+  modes: [byte, word16, word32, word64]
+  ops: [push_mode, word_mix, switch_mode, mode_cycle, mode_feedback, pop_mode]
+outputs: {types: [shared, tests]}
+```
 
 **push_mode** (`PushMode`). Pushes a PRNG-selected mode from the `ModeList` onto the
 mode stack and XORs the data in lanes of that mode's width. The inverse pops and
@@ -820,7 +1565,22 @@ resulting mode's lanes; the inverse rotates back. Cycles which mode is active.
 **mode_feedback** (`ModeFeedback`). Replaces the top mode with a keystream-derived
 mode and XORs in its lanes. A data-independent feedback that stays reproducible.
 
-### 7.5 Parallel and noise operations
+### 9.5 Parallel and noise operations
+
+```yaml
+# parallel_noise.yaml
+component: {name: parallel_noise, version: 1.0.0, prng: CryptographicPRNG}
+settings: {noise_level: 0.15}
+pipeline:
+  width: byte
+  ops:
+    - parallel_shuffle
+    - parallel_diffuse
+    - noise_white: {level: 0.1}
+    - noise_pink: {level: 0.05}
+    - chacha_aead
+outputs: {types: [shared, tests]}
+```
 
 **parallel_scatter** (`ParallelScatter`). The parallel-lane variant of scatter,
 distributing positions across worker lanes. Use it for throughput on large
@@ -883,7 +1643,17 @@ hierarchical positional mixer.
 **strip_band_weave** (`StripBandWeave`). Weaves strip/band regions of the container
 together positionally. A band-interleaving positional mixer.
 
-### 7.6 Shape operations
+### 9.6 Shape operations
+
+```yaml
+# shape_family.yaml
+component: {name: shape_family, version: 1.0.0, prng: CryptographicPRNG}
+settings: {shape_coverage: 90.0, shape_subdivision: 80.0, shape_depth: 4}
+pipeline:
+  width: byte
+  ops: [square, hexagon, spiral_transform, nested_subdivide, chacha_aead]
+outputs: {types: [shared, tests]}
+```
 
 **square** (`SquareTransform`). A shape transform mapping the container onto square
 regions and permuting within them, driven by `shape_coverage`, `shape_subdivision`,
@@ -925,7 +1695,17 @@ structure.
 **stern_brocot** (`SternBrocotPermute`). Permutes via the Stern–Brocot tree ordering
 of rationals. A number-theoretic positional mixer.
 
-### 7.7 Terminal and growth
+### 9.7 Terminal and growth
+
+```yaml
+# terminal_growth.yaml — a growth pipeline (no terminal) and an AEAD pipeline.
+component: {name: terminal_growth, version: 1.0.0, prng: CryptographicPRNG}
+params: [{name: aad, kind: bytes, default: tg-v1}]
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, avalanche, chacha_aead]
+outputs: {types: [shared, tests]}
+```
 
 **chacha_aead** (`TransformChaCha20Poly1305`). The **only authenticated operation**
 in a component pipeline. Must be last, only one, width ≤ 64 and a byte multiple,
@@ -941,7 +1721,7 @@ it runs outside the bulk window.
 
 ---
 
-## 8. Capstone: a complete system-library definition
+## 10. Capstone: a complete system-library definition
 
 A full component exercising multiple ciphers, multiple pools with distinct
 scheduling, a multi-stage pipeline, a socket **adapter** (Python) and socket
@@ -950,7 +1730,7 @@ scheduling, a multi-stage pipeline, a socket **adapter** (Python) and socket
 `extensions/socket_adaptor.py` (the Python base-adapter):
 
 ```python
-from gcgen import BaseAdapter
+from gcgen import BaseAdapter, GcError
 
 class SocketAdaptor(BaseAdapter):
     name = "socket_adaptor"
@@ -962,7 +1742,7 @@ class SocketAdaptor(BaseAdapter):
         }
     def validate(self, spec):
         if spec.prng != "CryptographicPRNG":
-            raise ValueError("socket_adaptor requires CryptographicPRNG")
+            raise GcError("socket_adaptor requires CryptographicPRNG")
 ```
 
 `system.yaml`:
@@ -1006,7 +1786,6 @@ outputs:
   types: [shared, static, socket, c_header, python, tests, sealed]
   sealed: {key_env: GC_LIBRARY_KEY, keep_plain: false}
 
-# The main pipeline: positional -> value -> arithmetic -> authenticated terminal.
 pipeline:
   width: byte
   modes: [byte, word16]
@@ -1018,7 +1797,6 @@ pipeline:
     - avalanche: {mixers: [xor, add, rotate]}
     - chacha_aead
 
-# Named member ciphers at several widths.
 ciphers:
   fast:
     settings: {shuffle_passes: 1}
@@ -1030,7 +1808,6 @@ ciphers:
   blockleaf:
     pipeline: {width: block, ops: [buffer_bitwise128, chunk_permute]}
 
-# Multiple pools, each with a different scheduling policy.
 pools:
   ingress:
     selection: weighted_random
@@ -1052,11 +1829,9 @@ pools:
     run: [1, 1]
     members: [deep, wide]
 
-# The socket adaptor supplies defaults/targets and enforces the CSPRNG.
 adapters:
   - {use: socket_adaptor, options: {}}
 
-# A C++ extension wired through the abstract interface; generalized input/output.
 extensions:
   - name: tap
     init: tap_create
@@ -1072,7 +1847,6 @@ extensions:
       };
       IExtension* tap_create() { return new Tap; }
 
-# Process chains: socket -> buffer -> pool -> pipeline -> socket, with extends taps.
 process:
   chains:
     - name: relay
@@ -1105,56 +1879,242 @@ python tools/gcgen.py --input system.yaml --include . --ext-path extensions --bu
 # → build/system/macos-universal/libsystem.dylib.gcs  (+ socket component, loader, bindings)
 ```
 
+### 10.1 Use the capstone from C++
+
+```cpp
+#include "system_loader.hpp"
+#include <iostream>
+
+int main() {
+    // For a sealed build, the key comes from $GC_LIBRARY_KEY.
+    gc_loader_system::component comp;
+    auto c = comp.make_cipher();
+    c.set_password("PASSWORD").set_electronic_password("ELECTRONIC");
+    c.set_param("session", uint64_t(7));            // required u64 param
+
+    std::vector<uint8_t> msg{'h','e','l','l','o'};
+    auto ct = c.encrypt(msg);
+    auto pt = c.decrypt(ct);
+    std::cout << "pipeline round trip: " << (pt == msg ? "ok" : "FAIL") << "\n";
+
+    // Pool 0 (ingress), 3 rounds, seed 7.
+    auto pct = c.pool_encrypt(0, 3, 7, msg);
+    auto ppt = c.pool_decrypt(0, 3, 7, pct);
+    std::cout << "pool round trip: " << (ppt == msg ? "ok" : "FAIL") << "\n";
+
+    // The relay routine (extended surface) via the C header + dlopen, as in §4.3.
+    return 0;
+}
+```
+
+### 10.2 Use the capstone from Python
+
+The raw-ctypes pattern of §4.5 applies directly with `P = "sys"`: set the required
+`session` param, call `sys_encrypt`/`sys_decrypt`, `sys_pool_encrypt(0, 3, 7, …)`,
+register a sink with `sys_set_sink`, feed generalized input with `sys_feed`, and
+run the relay chain with `sys_chain_run(h, 0, …)` or the exported
+`sys_relay_stream(h, …)` routine.
+
 ---
 
-## 9. Combining, CLI, lint, sealing, migration
+## 11. Combining, CLI, lint, sealing, migration
 
-### 9.1 Combining `.lib` / `.obj` into one library
+### 11.1 Combining `.lib` / `.obj` into one library
+
 Build one component as a PIC `static` archive, then link it into another's
 `shared` library via `toolchain.libpath` + `link`. The result is one combined
 binary containing both. **Give each component a distinct `component.name` and
-`abi.prefix`** so the ABI surfaces do not collide. Inject raw objects or force
-whole-archive fusion through `link_flags`:
+`abi.prefix`** so the ABI surfaces do not collide.
+
+`alpha.yaml` (complete):
 
 ```yaml
-# Linux whole-archive
-toolchain: {link_flags: ["-Wl,--whole-archive","-Lbuild/alpha/linux-x86_64","-la","-Wl,--no-whole-archive"]}
-# macOS
-toolchain: {link_flags: ["-Wl,-force_load,build/alpha/macos-universal/libalpha.a"]}
-# MSVC
-toolchain: {link: [alpha], link_flags: ["/WHOLEARCHIVE:alpha.lib"]}
-# raw object
-toolchain: {link_flags: ["vendor/dsp_kernel.o"]}
+component: {name: alpha, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: alpha}
+toolchain: {select: gcc, arch: [x86_64]}
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, avalanche]
+outputs: {types: [static, c_header]}
 ```
 
-### 9.2 CLI
-`--input`, `--yaml`, `--out`, `--include` (repeatable), `--ext-path` (repeatable),
-`--platform`, `--arch` (repeatable), `--build`, `--run-tests`, `--lint`,
-`--emit-only`, `--log`, `--verbose`, `--list-extensions`, `--fix-header HPP`,
-`--convert GC`, `--print-schema`, `--version`.
+`beta.yaml` (complete; links alpha and wires a reversible bridge):
+
+```yaml
+component: {name: beta, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: beta}
+toolchain:
+  select: gcc
+  arch: [x86_64]
+  include: [build/alpha/linux-x86_64]
+  libpath: [build/alpha/linux-x86_64]
+  link: [alpha]
+pipeline:
+  width: byte
+  ops: [mix, chacha_aead]
+extensions:
+  - name: bridge
+    cpp: |
+      extern "C" {
+          void* alpha_cipher_create(void);
+          void  alpha_cipher_destroy(void*);
+          int   alpha_set_password(void*, const uint8_t*, size_t);
+          int   alpha_set_electronic_password(void*, const uint8_t*, size_t);
+          int   alpha_encrypt(void*, const uint8_t*, size_t, uint8_t*, size_t, size_t*);
+          int   alpha_decrypt(void*, const uint8_t*, size_t, uint8_t*, size_t, size_t*);
+          const char* alpha_last_error(void);
+      }
+      struct Bridge : IExtension {
+          ComponentAPI* api_ = nullptr;
+          const char* ext_name() const override { return "bridge"; }
+          void on_attach(ComponentAPI& api) override { api_ = &api; }
+          static bytes alpha_transform(ComponentAPI& api, const bytes& in, bool fwd) {
+              void* h = alpha_cipher_create();
+              if (!h) throw std::runtime_error("bridge: alpha create failed");
+              auto& k = api.credentials();
+              alpha_set_password(h, k.pw.data(), k.pw.size());
+              alpha_set_electronic_password(h, k.ep.data(), k.ep.size());
+              size_t need = 0;
+              int rc = fwd ? alpha_encrypt(h, in.data(), in.size(), nullptr, 0, &need)
+                           : alpha_decrypt(h, in.data(), in.size(), nullptr, 0, &need);
+              if (rc != 0 && rc != 1) { alpha_cipher_destroy(h); throw std::runtime_error(alpha_last_error()); }
+              bytes out(need); size_t got = 0;
+              rc = fwd ? alpha_encrypt(h, in.data(), in.size(), out.data(), out.size(), &got)
+                       : alpha_decrypt(h, in.data(), in.size(), out.data(), out.size(), &got);
+              alpha_cipher_destroy(h);
+              if (rc != 0) throw std::runtime_error(alpha_last_error());
+              out.resize(got); return out;
+          }
+          void on_plain(bytes& data, bool forward) override {
+              if (api_ && !data.empty()) data = alpha_transform(*api_, data, forward);
+          }
+      };
+      IExtension* bridge_create() { return new Bridge; }
+outputs: {types: [shared, c_header, python]}
+```
+
+```bash
+python tools/gcgen.py --input alpha.yaml --include . --build
+python tools/gcgen.py --input beta.yaml --include . --build
+nm -D --defined-only build/beta/linux-x86_64/libbeta.so | grep -E 'alpha_|beta_'
+```
+
+Inject raw objects or force whole-archive fusion through `link_flags`:
+
+```yaml
+# Linux whole-archive (complete)
+component: {name: fuse_linux, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: fl}
+toolchain:
+  select: gcc
+  link_flags: ["-Wl,--whole-archive","-Lbuild/alpha/linux-x86_64","-la","-Wl,--no-whole-archive"]
+pipeline: {width: byte, ops: [mix, chacha_aead]}
+outputs: {types: [shared]}
+```
+
+```yaml
+# macOS force_load (complete)
+component: {name: fuse_mac, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: fm}
+toolchain:
+  select: clang
+  link_flags: ["-Wl,-force_load,build/alpha/macos-universal/libalpha.a"]
+pipeline: {width: byte, ops: [mix, chacha_aead]}
+outputs: {platform: macos, types: [shared]}
+```
+
+```yaml
+# MSVC whole-archive (complete)
+component: {name: fuse_msvc, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: fw}
+toolchain:
+  select: msvc
+  libpath: [build/alpha/windows-x86_64]
+  link: [alpha]
+  link_flags: ["/WHOLEARCHIVE:alpha.lib"]
+pipeline: {width: byte, ops: [mix, chacha_aead]}
+outputs: {platform: windows, types: [shared]}
+```
+
+```yaml
+# raw object injection (complete)
+component: {name: fuse_obj, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: fo}
+toolchain:
+  select: gcc
+  link: [alpha]
+  libpath: [build/alpha/linux-x86_64]
+  link_flags: ["vendor/dsp_kernel.o"]
+pipeline: {width: byte, ops: [mix, chacha_aead]}
+outputs: {types: [shared]}
+```
+
+**Use the combined library** exactly as in §4: the loader/ctypes reach `beta_*`,
+and the `alpha_*` surface is also present in the same `.so`. From C++ you can call
+both surfaces; from Python, resolve both prefixes.
+
+### 11.2 CLI
+
+| Flag | Meaning |
+|---|---|
+| `--input FILE` | The `cipher.yaml` definition. |
+| `--yaml TEXT` | Inline YAML. |
+| `--out DIR` | Override `outputs.dir`. |
+| `--include DIR` | Header search dir (repeatable). Point at the repo root. |
+| `--ext-path DIR` | Python adapter directory (repeatable). |
+| `--platform NAME` | Override `outputs.platform`. |
+| `--arch NAME` | Override `toolchain.arch` (repeatable). |
+| `--build` | Compile after emitting. |
+| `--run-tests` | Build and run the harness (implies `--build`). |
+| `--lint` | Syntax-check with the toolchain; no binaries; transcript to log. |
+| `--emit-only` | Sources + descriptions only (the default). |
+| `--log FILE` | Append log / lint transcript. |
+| `--verbose` | Echo compiler output. |
+| `--list-extensions` | List discoverable adapters. |
+| `--fix-header HPP` | Apply the `is_pqc_terminal` hotfix. |
+| `--convert GC` | Convert a legacy `.gc` to YAML. |
+| `--print-schema` | Print an annotated example definition. |
+| `--version` | Version. |
 
 **Exit codes:** `0` ok · `1` definition error · `2` usage · `3` header set unusable ·
 `4` component build failed · `5` auxiliary build failed · `6` tests failed ·
 `7` lint errors.
 
-### 9.3 Lint
+### 11.3 Lint
+
 `--lint` emits every source, runs the toolchain's syntax-only mode on each
 translation unit, parses the generated Python bindings, and writes the transcript
-to `--log`. No binaries; exits `7` on failure.
+to `--log`. No binaries; exits `7` on failure. Use it in pre-commit and CI to catch
+definition and extension errors before a full build.
 
-### 9.4 Sealing and the header hotfix
+```bash
+python tools/gcgen.py --input system.yaml --include . --lint --log lint.log --verbose
+```
+
+### 11.4 Sealing and distribution
+
 `sealed` compiles a sealer from the repo's `gc_libseal.hpp`, seals the library, and
 rewrites the loader/bindings with real SHAKE256 pins; the blob opens only with
-`sealed.key_env`. Separately, the shipped header uses
-`std::is_same_v<Operations, TransformPQC>` (a bare template-name, ill-formed); run
-`--fix-header genetic_cipher.hpp` once to insert the `is_pqc_terminal` /
-`is_chacha_terminal` traits. Until then, builds exit `3`.
+`sealed.key_env`. The tailored loader memory-loads the image (memfd on Linux, a
+private temp DLL on Windows, a temp dylib on macOS). Distribution is the sealed
+blob plus the loader header; a downloaded component is tailored for its loader to
+decrypt. `keep_plain: true` retains the unsealed library beside the sealed one for
+debugging.
 
-### 9.5 Migration
+### 11.5 The header hotfix
+
+The shipped header uses `std::is_same_v<Operations, TransformPQC>` (a bare
+template-name, ill-formed) in four places. Run `--fix-header genetic_cipher.hpp`
+once to insert the `is_pqc_terminal` / `is_chacha_terminal` traits and rewrite the
+four sites, idempotently, with a `.bak` backup. Until then, builds exit `3`.
+
+### 11.6 Migration
+
 `python tools/gcgen.py --convert examples/pool_policies.gc > cipher.yaml` preserves
 every legacy option, moving compiler/path/toolchain knobs into `toolchain:`.
 
-### 9.6 Security posture
+### 11.7 Security posture
+
 The mixing operations are reversible data processing, **not** authenticated
 encryption; `chacha_aead` is the only authenticated operation in a component.
 `CryptographicPRNG` is the default; the other engines are experimental, not
@@ -1162,7 +2122,34 @@ CSPRNGs. Sealing is key-gated tamper detection, not a substitute for AEAD.
 
 ---
 
-## 10. Conclusion
+## 12. The C ABI in detail
+
+The ABI is the contract between the compiled component and any caller. It is
+versioned (`gc_abi_version()` returns 2), prefixed (`abi.prefix`), and uses only C
+types so no C++ ABI is required to consume it. Handles are opaque `void*`; the
+component owns all memory. Buffer-returning functions use the two-call size query
+so the caller never guesses a size. Errors are reported through a thread-local
+`gc_last_error()` string and negative return codes. Parameters are validated
+against the declared schema (`gc_params_schema()` returns JSON). The pool, chain,
+and routine surfaces are additive on top of the core encrypt/decrypt surface, so a
+v2 consumer keeps working while newer callers reach the extended features.
+
+## 13. The build chain in detail
+
+gcgen constructs the compiler command from the `toolchain:` section. For gcc/clang
+it emits `-std`, `-O`, `-fPIC`, `-shared`/`-dynamiclib`, the include/define/arch
+flags, the source, `-o`, then the library path/link flags and `-pthread`; for MSVC
+it emits `/std`, `/O2`, `/EHsc`, `/LD`, `/I`, `/D`, `/Fe`, `/link`, `/LIBPATH` and
+`.lib` inputs; for Emscripten it emits `-sSIDE_MODULE=1`. Static builds compile a
+`-fPIC` object then archive it with `ar rcs` (or `lib /OUT`). Executables (tests,
+console, fileproc, socket demo, app) compile against the arranged headers and link
+the same libraries. `--lint` swaps the compile for `-fsyntax-only` / `/Zs`. Every
+command is logged (and echoed with `--verbose`), and the exact compile command is
+recorded in `component.json` so a build is reproducible outside gcgen.
+
+---
+
+## 14. Conclusion
 
 gcgen turns one YAML definition into a family of compiled, linkable, loadable
 cipher components across platforms and architectures, with a stable C ABI, your
