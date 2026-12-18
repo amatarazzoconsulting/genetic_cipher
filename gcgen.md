@@ -1,1946 +1,3558 @@
-# gcgen User Manual
+````markdown
+# gcgen — Production Manual
 
-A complete reference for building cryptographic components from plain-text pipeline descriptions, verified against `gcgen.cpp`, `gcgen_templates.hpp`, and the current `genetic_cipher.hpp` / `genetic_prng.hpp` / `genetic_seed.hpp` headers. This edition preserves all material from the previous manual — including every worked example, the operation catalogue, and the design rationale — and corrects or extends it where the current source differs.
-
----
-
-## Table of Contents
-
-1. [Introduction](#1-introduction)
-2. [Prerequisite: the header fix](#2-prerequisite-the-header-fix)
-3. [Installation and invocation](#3-installation-and-invocation)
-4. [File format reference](#4-file-format-reference)
-5. [Complete operation catalogue](#5-complete-operation-catalogue)
-6. [Mixers and mixer packs](#6-mixers-and-mixer-packs)
-7. [Grain policies and Gray-code styles](#7-grain-policies-and-gray-code-styles)
-8. [The mode stack](#8-the-mode-stack)
-9. [Shape transforms and geometric plugins](#9-shape-transforms-and-geometric-plugins)
-10. [Mathematical plugins](#10-mathematical-plugins)
-11. [Structural transforms and terminal stages](#11-structural-transforms-and-terminal-stages)
-12. [Pools, ciphers, and composition](#12-pools-ciphers-and-composition)
-13. [Settings reference](#13-settings-reference)
-14. [Runtime parameters](#14-runtime-parameters)
-15. [C ABI reference (v2)](#15-c-abi-reference-v2)
-16. [Validation rules](#16-validation-rules)
-17. [PRNG selection](#17-prng-selection)
-18. [Keying, framing, and the wide-seed path](#18-keying-framing-and-the-wide-seed-path)
-19. [Library sealing and the loader](#19-library-sealing-and-the-loader)
-20. [Generated artifacts and build driver](#20-generated-artifacts-and-build-driver)
-21. [Complete worked examples](#21-complete-worked-examples)
-22. [Troubleshooting](#22-troubleshooting)
-23. [Changes from the previous manual](#23-changes-from-the-previous-manual)
+**Component factory for the `genetic_cipher` C++20 library**
+Document version 4.0 · ABI 2 · Applies to `tools/gcgen.py`
 
 ---
 
-## 1. Introduction
+## 0. About this manual
 
-`gcgen` is a compiler that turns a plain-text pipeline description into a compiled cryptographic component. You write a `.gc` file naming operations in order; gcgen emits C++ against `genetic_cipher.hpp`, invokes your compiler, and produces:
+### 0.1 Scope
 
-- a shared library (`.so` / `.dll` / `.dylib`) with a stable C ABI (v2),
-- optionally, a **sealed** library (`.so.gcs`) plus a loader that unseals it in memory,
-- a loader header with pinned hashes and in-memory loading,
-- Python `ctypes` bindings that mirror the C ABI and the seal format,
-- a throughput/negative-test harness,
-- optional console, file/directory, and socket front-ends.
+This manual is the complete production reference for `gcgen`. It documents, in
+order: **bit modes** (element widths), **modes** (the mode stack and its
+operations), **operations** (the full reversible catalogue), and **every option
+and token of the YAML input**. Every token is described and shown in a `.yaml`
+snippet.
 
-### Why use gcgen instead of writing C++ directly
+### 0.2 Snippet convention
 
-The library's operation tags have **three different declaration forms**:
+Snippets are **fragments shown in section context**. They merge into the base
+definition below. A complete, buildable definition always needs `component:`,
+`pipeline:`, and `outputs:`; snippets omit the parts they do not illustrate.
 
-| Form | Examples | Written as |
-|---|---|---|
-| Template | `Scatter<>`, `Diffuse<>`, `Avalanche<>` | `scatter`, `diffuse`, `avalanche` |
-| Plain struct | `PushMode`, `NoiseWhite`, `ParallelScatter` | `push_mode`, `noise_white`, `parallel_scatter` |
-| `ShapeTransform` subclass | `SquareTransform`, `ModExpTransform` | `square`, `modexp` |
+**Base definition** — every snippet in this manual merges into this:
 
-Getting one wrong in hand-written C++ is either a compile error or, worse, a **silent no-op**: an unrecognised tag matches nothing in the dispatch chain and is skipped in *both* directions, so round-trip tests still pass while the operation does nothing. gcgen's registry is an allow-list that refuses unknown names at build time.
+```yaml
+component:
+  name: demo
+  version: 1.0.0
+  prng: CryptographicPRNG
 
-> **The input file is a build script, not data.** Anything in a `declares / cpp` block is compiled verbatim. Trust it as you would a Makefile.
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
 
----
-
-## 2. Prerequisite: the header fix
-
-The shipped `genetic_cipher.hpp` contains, in four places inside `GeneticCipherT`:
-
-```cpp
-std::is_same_v<Operations, TransformPQC>
-std::is_same_v<Operations, TransformChaCha20Poly1305>
+outputs:
+  types: [shared]
 ```
 
-Both `TransformPQC` and `TransformChaCha20Poly1305` are **class templates**, so a bare template-name is not a valid type argument. This is ill-formed on *any* instantiation of `GeneticCipherT`, not just AEAD pipelines. Add after the tag declarations:
+### 0.3 Validation model
 
-```cpp
-template<typename T> struct is_pqc_terminal : std::false_type {};
-template<typename G> struct is_pqc_terminal<TransformPQC<G>> : std::true_type {};
+The parser is an **allow-list**. Unknown sections, keys, operations, grain styles,
+mixers, pool policies, stage types, and output types are hard errors, not silent
+no-ops. Tabs are rejected anywhere. Booleans accept `yes/no/true/false/1/0`;
+integers accept decimal or `0x` hex; reals must be non-negative.
 
-template<typename T> struct is_chacha_terminal : std::false_type {};
-template<typename G> struct is_chacha_terminal<TransformChaCha20Poly1305<G>> : std::true_type {};
-```
-
-Then use `is_pqc_terminal<Operations>::value` and `is_chacha_terminal<Operations>::value` in all four computations. Traits rather than `TransformPQC<>` are used so a custom grain policy is still detected — matching what `GC_IS_OPERATION` already does in the dispatcher.
-
-gcgen enforces this: it scans the include path for `is_pqc_terminal` and `seed_wide` and exits with code `3` if either is absent, before any C++ is emitted. It also checks that `genetic_prng.hpp`, `genetic_cipher_prng_adapter.hpp`, `genetic_cipher_prng_interface.hpp`, and `genetic_seed.hpp` are present, and that `genetic_cipher_prng_interface.hpp` contains `seed_wide`.
-
----
-
-## 3. Installation and invocation
-
-### Build gcgen
-
-```
-g++ -std=c++20 -O2 -I<dir with genetic_seed.hpp, gc_libseal.hpp> gcgen.cpp -o gcgen
-```
-
-### Command line
-
-```
-gcgen --input FILE | --pipeline TEXT
-      [--out DIR] [--include DIR]... [--log FILE] [--verbose]
-      [--platform NAME] [--target NAME]...
-      [--prng NAME]
-      [--encrypt-library] [--lib-key-env VAR] [--keep-plain]
-      [--emit-only] [--run-tests]
-```
-
-| Option | Meaning |
-|---|---|
-| `--input FILE` | `.gc` definition file |
-| `--pipeline TEXT` | Inline definition instead of a file |
-| `--out DIR` | Output root, default `./build` |
-| `--include DIR` | Add an include path (headers + `gc_libseal.hpp`); repeatable |
-| `--log FILE` | Append log; compiler output lands here |
-| `--verbose` | Echo compiler output (and tool messages) to console |
-| `--platform NAME` | Output subdirectory label; defaults to `linux` or `macos` |
-| `--target NAME` | Override the `.gc` `targets` section; repeatable |
-| `--prng NAME` | Override the `.gc` `prng` setting; see §17 |
-| `--encrypt-library` | Seal the built library; key from `$GC_LIBRARY_KEY` |
-| `--lib-key-env VAR` | Environment variable holding the library key (default `GC_LIBRARY_KEY`) |
-| `--keep-plain` | Keep the unsealed library next to the sealed one |
-| `--emit-only` | Write sources, stop before compiling |
-| `--run-tests` | Build and run the harness |
-
-A `build / encrypt-library yes` line in the `.gc` file is equivalent to `--encrypt-library`.
-
-### Exit codes
+### 0.4 Exit codes
 
 | Code | Meaning |
 |---|---|
-| `0` | Success |
-| `1` | Parse or validation error |
-| `2` | Bad command-line argument |
-| `3` | Header/seal check failed (missing `is_pqc_terminal`, `seed_wide`, `gc_libseal.hpp`, or seal key) |
-| `4` | Component build failed |
-| `5` | Auxiliary target build failed |
-| `6` | Harness reported failures |
+| 0 | Success |
+| 1 | Definition error (parse or validation) |
+| 2 | Usage error |
+| 3 | Header set unusable (missing, incomplete, or unfixed) |
+| 4 | Component build failed |
+| 5 | Auxiliary target build failed |
+| 6 | Test harness reported failures |
+| 7 | Lint found errors |
 
-### Output layout
+### 0.5 Authority
 
-```
-build/<component>/<platform>/
-    <c>_core.hpp          aliases, settings, params, pool, stage runners, framing, transform()
-    <c>_component.cpp     C ABI v2
-    <c>_loader.hpp        in-memory load + pinned hash check + seal open
-    <c>.py                ctypes bindings (mirrors the C ABI and the seal format)
-    <c>_tests.cpp         throughput + negative harness
-    <c>_console.cpp       console interface
-    <c>_files.cpp         file/directory processor
-    <c>_socket.hpp        socket library header
-    <c>_socket_demo.cpp   socket demo
-    lib<c>.so | <c>.dll | lib<c>.dylib    (or .so.gcs when sealed)
-    <c>_stats.jsonl       harness stats
-```
-
-### Generated core structure
-
-The emitted `<c>_core.hpp` follows this shape (names from `gcgen.cpp` and `gcgen_templates.hpp`):
-
-- `namespace gc = genetic_cipher;` and `using selected_prng_t = <type>;`
-- the verbatim `declares / cpp` block
-- `namespace <component>_core {`
-  - `base_settings()` and one `<member>_settings()` per cipher
-  - one `using <member>_t = gc::GeneticCipherT<...>;` per cipher
-  - `using pipeline_t = gc::GeneticCipherT<...>;` for the top-level pipeline
-  - `member<I>` template specializations (type, mode, settings)
-  - `kWidthBits`, `kUnitBytes`, `kContainerChunk`, `kHandshakeRounds`, `kHasAead`, `kAadIndex`, `kParamCount`
-  - `kParamName[]`, `kParamKind[]`, `kParamRequired[]`
-  - `params_schema()` (JSON), `default_param(i)`
-  - the core helpers from `kTplCoreHelpers`: `creds`, `set_param`, `canonical_params`, `api_seed`, `apply_keys`, `frame`/`unframe`, `transform`, `gc_pool_t`, `pool_run`
-  - if pools exist: `using pool_<name>_t = gc_pool_t<...>;`
-
-The emitted `<c>_component.cpp` is the C ABI in `namespace core = <component>_core;`, exporting the symbols in §15.
+Operation descriptions state family, effect, width floor, and composition rules.
+The authoritative implementation of every operation is `genetic_cipher.hpp`.
 
 ---
 
-## 4. File format reference
+## 1. Bit modes
 
-### Lexical rules
+### 1.1 The width model
 
-- A required `/* … */` header comment must come first (line 1). It is copied verbatim into every generated file.
-- Sections are indented with **spaces only**. A tab anywhere is rejected with a line number.
-- `#` starts a line comment.
-- `component` rejects `width` and `modes` with a relocation message — they belong in the pipeline.
-- `abi` under `component` is warned and ignored (the ABI is fixed at 2 by the generator).
+An element's **width** is its bit count. Scalar access (`get_element` /
+`set_element` and every scalar transform) works on `uint64_t` and is limited to
+1..64 bits. Storage and the wide accessors work for any width 1..128. Elements
+wider than 64 bits are processed as 64-bit limbs, packed MSB-first, so a 128-bit
+element is byte-for-byte two `WORD64` elements. Widths **65..127 are rejected**.
 
-### Skeleton
+### 1.2 Width tokens
 
-```
-/* required header comment */
+**`bit1`** — One-bit elements. The narrowest mode; rotation-style operations that
+need a non-zero rotation amount are constrained here. Useful for bit-plane
+processing.
 
-component <name>
-    version  <semver>
-    prng     <CryptographicPRNG | GeneticPrng | LegacyGeneticPrng |
-              EnhancedPrng | ChaChaPrng | UltimatePrng>
-    seed_bytes        <integer>    # optional, power of two or 0
-    kdf_rounds        <integer>    # optional, >= 1
-    # or: key_derivation_rounds <integer>
-
-settings
-    <key> <value>
-
-params
-    <name> <kind> [required | default <value>]
-
-build
-    cxx      <g++|clang++|path>
-    std      <c++20>
-    opt      <0|1|2|3|s>
-    include  <dir>          # repeatable
-    libpath  <dir>          # repeatable
-    link     <lib>          # repeatable (crypto auto-added)
-    define   <MACRO>        # repeatable
-    static-runtime <yes|no>
-    encrypt-library <yes|no>
-
-targets
-    shared | python | tests | console | fileproc | socket
-
-declares
-    cpp
-        <verbatim C++>
-
-cipher <name>
-    settings
-        <key> <value>
-    pipeline
-        width <width>
-        modes <width> ...
-        <op>
-
-pool <name>
-    selection <random|round_robin|shuffle_cycle|weighted_random|sequence>
-    rotation <forward|reverse|ping_pong|random_permutation>
-    traversal <select_one_leaf|all_leaves|depth_first|breadth_first>
-    phase <at_leaf>
-    scope <per_message|per_round>
-    run    <min> <max>
-    sequence <zero-based-index> ...
-    weights <positive-weight> ...
-    member <cipher-name> [weight <positive-integer>]  # repeatable
-
-pipeline
-    width <width>
-    modes <width> ...
-    <op>
-        grain  <style> ...
-        mixers <mixer> ...
-        <param> <value>
+```yaml
+pipeline:
+  width: bit1
+  ops: [shuffle, cascade]
 ```
 
-### Width keywords
+**`bit2`** — Two-bit elements. The minimum width for `mix_rotate_xor`, which
+requires a rotation amount in `[1, w-1]`.
 
-| Keyword | Bits | Notes |
-|---|---|---|
-| `bit1` | 1 | |
-| `bit2` | 2 | |
-| `bit3` | 3 | |
-| `nibble` | 4 | |
-| `bit5` | 5 | |
-| `bit6` | 6 | |
-| `byte` | 8 | |
-| `word16` | 16 | |
-| `word32` | 32 | |
-| `word64` | 64 | |
-| `block` | 128 | Routed through `run_on_limbs` |
-
-You may also write any integer `1`–`64` or `128` directly (e.g. `width 13`). Widths `65`–`127` are rejected. The emitter renders named widths as `gc::BitMode::NAME` and everything else as `gc::make_bit_mode(N)`.
-
-### Newer syntax accepted by the current parser
-
-- **`component` accepts `prng <name>`** — selects the keystream engine (see §17).
-- **`component` accepts `seed_bytes` and `kdf_rounds`** (or `key_derivation_rounds`) — see §18.
-- **Per-op parameters** — any `key value` pair under an op is stored in the op's `params` map; the emitter reads `rounds`, `passes`, `level`, and `percent`:
-  ```
-  diffuse
-      rounds 32
-  scatter
-      passes 4
-  noise_adaptive
-      level 0.01
-  stealth_growth
-      percent 35
-  ```
-- **`stealth_growth` accepts `percent`** as a sibling line.
-- **`pool` accepts execution-policy directives** in addition to the legacy `run` and `member` lines. See §12.2 for the complete syntax, values, examples, and limitations. A `seed` line is warned and ignored — the seed is now a runtime argument of `gc_pool_encrypt` / `gc_pool_decrypt`.
-- **`params` accepts `u64`, `u32`, `bool`, `text`, `bytes`** with `required` or `default <value>`.
-
-### Reserved words
-
-`width` and `modes` are reserved at the pipeline's direct-child level. `component` rejects them with a relocation message.
-
-### Declares block
-
-The `declares / cpp` block holds verbatim C++ that is injected **before** `namespace <component>_core {`. Use it for custom mixers, helper functions, or any type the pipeline references by name. Custom mixers are referenced by their bare name (no `gc::` prefix) in `mixers` lists.
-
----
-
-## 5. Complete operation catalogue
-
-Operations are grouped by family, with the declaration form, width constraints, mechanism, and inverse behaviour. The table reflects the **registry in `gcgen.cpp`** exactly; anything not listed is rejected at parse time. Registry floors (`min_bits`, `even_bits`, `grain`, `mixers`) are enforced by the validator.
-
-### 5.1 Core positional and mixing operations
-
-| gcgen name | C++ tag | Form | Width | Mechanism | Inverse |
-|---|---|---|---|---|---|
-| `scatter` | `Scatter<G>` | template | 1–64 | `scatter_passes` full permutations via `generate_permutation` | Inverse permutation, reverse pass order |
-| `shuffle` | `Shuffle<G>` | template | 1–64 | `shuffle_passes` full permutations via internal Fisher-Yates | Inverse Fisher-Yates |
-| `diffuse` | `Diffuse<G>` | template | 1–64 | `diffusion_rounds` forward/backward neighbour feedback with modular add and 1-bit rotate; grain embedded per element | Backward then forward neighbour feedback |
-| `mix` | `Mix<G>` | template | 1–64 | XOR with `generate_u64()` per element; grain embedded | XOR with the same keystream |
-| `mix_rotate_xor` | `MixRotateXor<G>` | template | **2–64** (`min_bits = 2`) | Per element: draw rotation, draw width-limited XOR mask; rotate then XOR | Inverse rotate then XOR |
-| `hash_chain_mixer` | `HashChainMixer<G>` | template | 1–64 | Sequential feedback; each output depends on the previous output. Draws `scatter_seed`, `key`, `chain`; builds a keyed S-box of size `2^bits` (bits < 8) or 256; per element: XOR chain feedback → multiply by odd constant → rotate → S-box low byte | Rebuilds the same tables and walks the chain from the ciphertext |
-| `permute` | `Permute<G>` | template | 1–64 | Block-local permutations, block = `max(2, n/16)` | Inverse block permutations |
-| `rotate` | `Rotate<G>` | template | 1–64 | Whole-vector rotation by a drawn shift; respects `enable_rotation` | Rotation by `n - shift` |
-| `flip` | `Flip<G>` | template | 1–64 | Reverse the vector; respects `enable_flip` | Itself |
-| `swap` | `Swap<G>` | template | 1–64 | Adjacent block exchange, block = `max(1, n/8)` | Itself |
-| `spiral` | `Spiral<G>` | template | 1–64 | XOR with a rotated element at stride `min(7, n-1)` | XOR with the same rotated elements in reverse order |
-| `interleave` | `Interleave<G>` | template | 1–64 | Perfect shuffle of the two halves; requires `n ≥ 3` | Inverse perfect shuffle |
-| `entangle` | `Entangle<G>` | template | 1–64 | `n` drawn pairs; always XOR into the higher index | Reverses pair order, XORs the same values |
-| `fractal_permute` | `FractalPermute<G>` | template | 1–64 | Recursive half-splitting swaps; requires `n ≥ 8` | Inverse recursion |
-| `chunk_permute` | `ChunkPermute<G>` | template | 1–64 | Permutes whole 64-element chunks; the short tail is untouched | Inverse chunk permutation |
-| `chunk_cascade` | `ChunkCascade<G>` | template | 1–64 | 32-element block XOR chain | Unwinds last block first |
-| `cascade` | `Cascade<G>` | template | 1–64 | Running XOR forward | Backward running XOR |
-| `buffer_bitwise` | `BufferBitwiseTransform<G>` | template | 1–64 | Draws an operation index 1–12 per element: complement, rotl, rotr, XOR, add, odd-multiply, bit-reverse, Gray, left-xorshift, right-xorshift, adjacent-bit swap, split-field rotation | Applies the inverse of each drawn operation |
-| `buffer_bitwise128` | `BufferBitwiseTransform128<G>` | template | **128** (`min_bits = 128`) | Treats adjacent limbs as one 128-bit value; operations 1–10 use `modular128_t`. Requires WORD64 with even element count inside `run_on_limbs` | Inverse per operation |
-| `radix_dictionary` | `RadixDictionaryTransform<G>` | template | 1–64 | Stages elements into `RadixDictionaryBuffer`, picks a digit width from {1,2,4,8} filtered by divisibility, builds a per-position substitution dictionary | Inverse dictionary lookup |
-
-### 5.2 Bitwise family
-
-All take a `GrainPolicy` template parameter and use the random grain API.
-
-| gcgen name | C++ tag | Width | Mechanism | Inverse |
-|---|---|---|---|---|
-| `not` | `BitwiseNot<G>` | 1–64 | Complement within width | Itself |
-| `rotl` | `BitwiseRotL<G>` | 2–64 | Per-element drawn rotation left | `BitwiseRotR` with the same draw |
-| `rotr` | `BitwiseRotR<G>` | 2–64 | Per-element drawn rotation right | `BitwiseRotL` with the same draw |
-| `reverse` | `BitwiseReverse<G>` | 1–64 | Bit-order reversal within width | Itself |
-| `swap_nibbles` | `BitwiseSwapNibbles<G>` | 2–64 | ≥ 8 bits: nibble exchange on whole bytes; narrower: rotate by half width with an explicit inverse for odd widths | Inverse rotation |
-| `gray` | `BitwiseGrayCode<G>` | 1–64 | Standard Gray code: `x ^ (x >> 1)` | Reverse Gray code |
-| `xor` | `BitwiseXor<G>` | 1–64 | XOR with drawn key | XOR with the same key |
-| `and` | `BitwiseAnd<G>` | 1–64 | **Multiplication by an odd constant** — a bijection, not logical AND | Multiply by modular inverse |
-| `or` | `BitwiseOr<G>` | 1–64 | **Position-rotated keystream XOR** — not logical OR | XOR with the same rotated keystream |
-
-> **Historical naming.** `and` / `or` are invertible stand-ins. Neither performs the logical operation.
-
-### 5.3 Arithmetic family
-
-All modulo `2^bits`, grain embedded per element. Multipliers are forced odd, which makes them units modulo `2^bits`.
-
-| gcgen name | C++ tag | Width | Mechanism | Inverse |
-|---|---|---|---|---|
-| `arith_negate` | `ArithmeticNegate<G>` | 1–64 | Negate: `(0 - v) & mask` | Itself |
-| `arith_add` | `ArithmeticAdd<G>` | 1–64 | Add a drawn constant | Subtract the same constant |
-| `arith_sub` | `ArithmeticSub<G>` | 1–64 | Subtract a drawn constant | Add it back |
-| `arith_mul` | `ArithmeticMul<G>` | 1–64 | Multiply by an odd constant | Multiply by `mod_inverse_odd(k)` |
-| `arith_div` | `ArithmeticDiv<G>` | 1–64 | Multiply by the odd constant `k` | Multiply by `k⁻¹` |
-
-### 5.4 Byte and word operations
-
-Byte-oriented operations act on the whole bytes of an element and leave any bits above them untouched, so they remain bijections at widths like 9, 12, or 20. The registry encodes these width floors directly:
-
-| gcgen name | C++ tag | Registry floor | Mechanism | Inverse |
-|---|---|---|---|---|
-| `byte_swap` | `ByteSwap<G>` | **`min_bits = 16`** | Swap byte order within each element | Itself |
-| `byte_reverse` | `ByteReverse<G>` | **`min_bits = 8`** | Reverse byte order | Itself |
-| `byte_rotate` | `ByteRotate<G>` | **`min_bits = 16`** | Drawn byte rotation | Inverse rotation, same draw |
-| `word_swap` | `WordSwap<G>` | **`min_bits = 32`, `even_bits = true`** | Swap word halves | Itself |
-| `word_mix` | `WordMix<G>` | **`min_bits = 32`, `even_bits = true`** | Feistel-style half mixing | Inverse Feistel |
-
-### 5.5 Transform family
-
-| gcgen name | C++ tag | Width | Mechanism | Inverse |
-|---|---|---|---|---|
-| `xorshift` | `TransformXorShift<G>` | 1–64 | Masked 13/7/17 xorshift triple | Width-bounded reconstructions |
-| `chacha_legacy` | `TransformChaCha<G>` | 1–64 | Legacy reversible quarter-round mixer; **not RFC 8439 AEAD**. Processes groups of four elements | Inverse quarter-rounds |
-| `sbox` | `TransformSbox<G>` | 1–64 | AES S-box substitution on whole bytes. `TransformAES` is a source-compatibility alias; this is not AES | Inverse S-box |
-| `pqc` | `TransformPQC<G>` | ≤ 64 | ML-KEM-1024 envelope. **Terminal — rejected in components** | Envelope open |
-| `chacha_aead` | `TransformChaCha20Poly1305<G>` | ≤ 64, byte-multiple | Authenticated envelope. **Terminal** | Envelope open |
-
-### 5.6 Parallel family
-
-Plain structs. Despite the name they run **sequentially** — partitioning makes them parallelisable and guarantees the inverse reproduces the same block layout.
-
-| gcgen name | C++ tag | Block size | Mechanism | Inverse |
-|---|---|---|---|---|
-| `parallel_scatter` | `ParallelScatter` | 512 elements | Permute within each block | Inverse permutation per block |
-| `parallel_shuffle` | `ParallelShuffle` | 512 elements | Fisher-Yates within each block | Inverse shuffle per block |
-| `parallel_diffuse` | `ParallelDiffuse` | `ceil(n / parallel_threads)` | Neighbour feedback with rotation `(i % 17) + 1` | Inverse feedback |
-
-> **`parallel_threads` is ciphertext-affecting in the header.** It sets the block size in `apply_parallel_diffuse`, not a thread count. However, in the current `gcgen.cpp` settings table `parallel_threads` is classified `ignored` on the component path and is warned and commented — see §13.3.
-
-### 5.7 Noise family
-
-Plain structs, **self-inverse**. All flip bits chosen purely from the keystream.
-
-| gcgen name | C++ tag | Driver | Mechanism |
-|---|---|---|---|
-| `noise_white` | `NoiseWhite` | `noise_level` | `noise_level × total_bits` random flips |
-| `noise_pink` | `NoisePink` | `noise_level` | Six-pole pink filter; flip when output > 0 |
-| `noise_brown` | `NoiseBrown` | `noise_level` | Integrated white; flip when > 0 |
-| `noise_gaussian` | `NoiseGaussian` | `noise_level` | Flip when `|gaussian| > 1` |
-| `noise_impulse` | `NoiseImpulse` | fixed | Flip with `p = 0.01` per bit |
-| `noise_quantum` | `NoiseQuantum` | fixed | Flip with `p = 0.25` per bit |
-| `noise_adaptive` | `NoiseAdaptive` | `noise_level` + drawn factor | Level scaled by a drawn factor in `[0.5, 1]` |
-| `noise_structured` | `NoiseStructured` | `noise_level` | Nine periodic lattices, period `2^f`, weighted |
-| `noise_chaotic` | `NoiseChaotic` | `noise_level` | Logistic map `x = 3.9x(1-x)`, flip when `x > 0.5` |
-
-> **Width caveat.** `flip_bit` computes `1ULL << bit`, undefined for `bit ≥ 64`. Safe in the shipped design because `run_on_limbs` re-views wide containers as WORD64 first.
-
-### 5.8 Geometric and shape operations
-
-| gcgen name | C++ tag | Form | Minimum elements | Mechanism |
-|---|---|---|---|---|
-| `square` | `SquareTransform` | ShapeTransform | side ≥ 2 | Rows, columns, recursive quadrant subdivision, random lines |
-| `circle` | `CircleTransform` | ShapeTransform | side ≥ 4 | Elliptical rings (y-radius 0.72×), ring rotation, inter-ring pairwise exchange, radial sweeps |
-| `triangle` | `TriangleTransform` | ShapeTransform | side ≥ 2 | `RegularPolygonTransform<3>` — three-way split plus medians |
-| `pentagon` | `PentagonTransform` | ShapeTransform | side ≥ 2 | `RegularPolygonTransform<5>` |
-| `hexagon` | `HexagonTransform` | ShapeTransform | side ≥ 2 | `RegularPolygonTransform<6>` |
-| `octagon` | `OctagonTransform` | ShapeTransform | side ≥ 2 | `RegularPolygonTransform<8>` |
-| `spiral_transform` | `SpiralTransform` | plain struct | 16 | Spiral permutation from keystream |
-| `voronoi_transform` | `VoronoiTransform` | plain struct | 32 | Voronoi-cell permutation |
-| `fractal_transform` | `FractalTransform` | plain struct | 8 | Fractal recursion |
-| `mobius_transform` | `MobiusTransform` | plain struct | — | Möbius permutation plus per-move rotation |
-| `hyperbolic_transform` | `HyperbolicTransform` | plain struct | 8 | Hyperbolic mask schedule |
-| `nested_subdivide` | `NestedSubdivide` | plain struct | — | Recursive XOR-masking of leaf blocks |
-| `strip_band_weave` | `StripBandWeave` | plain struct | 16 | Strip/band permutation plus per-position XOR masks |
-
-Below the minimum element count, the geometric transforms return the identity permutation — a silent no-op that round-trip tests will not catch.
-
-### 5.9 Gray-code family
-
-| gcgen name | C++ tag | Parameters |
-|---|---|---|
-| `multi_gray` | `MultiGrayCode<StyleList, UsePRNG, GrainPolicy>` | `styles …`, `prng yes/no`, `grain …` |
-
-`UsePRNG = true` selects the style from `generate_u64()`; `false` selects by element index. The third parameter is a separate grain stage applied **after** the Gray code, so the inverse undoes grain first.
-
-### 5.10 Mode operations
-
-See §8.
-
-| gcgen name | C++ tag | Effect on the stack |
-|---|---|---|
-| `push_mode` | `PushMode` | Draw a width, push it |
-| `pop_mode` | `PopMode` | Draw a width (for the XOR), pop if depth > 1 |
-| `switch_mode` | `SwitchMode` | Swap the top with a drawn position |
-| `mode_cycle` | `ModeCycle` | Rotate the stack by a drawn amount |
-| `mode_feedback` | `ModeFeedback` | Replace the top with a drawn width |
-
-### 5.11 Structural operations
-
-| gcgen name | C++ tag | Effect |
-|---|---|---|
-| `stealth_growth` | `StealthGrowth<Percentage>` | Headerless expansion — see §11 |
-
----
-
-## 6. Mixers and mixer packs
-
-### 6.1 The mixer contract
-
-```cpp
-struct my_mixer {
-    static uint64_t apply(uint64_t v, size_t bits, uint64_t key);
-    static uint64_t inverse(uint64_t v, size_t bits, uint64_t key);
-};
+```yaml
+pipeline:
+  width: bit2
+  ops: [mix_rotate_xor, shuffle]
 ```
 
-Both must be bijections modulo `2^bits`. `dispatch_mixer` enforces the signature with a `requires` clause at compile time.
+**`bit3`** — Three-bit elements. An odd, non-byte width used to exercise
+width-mask correctness in arithmetic and bitwise stages.
 
-### 6.2 Built-in mixers
-
-| gcgen name | C++ tag | Mechanism | Inverse |
-|---|---|---|---|
-| `xor` | `MixerXor` | XOR with key | XOR with the same key |
-| `add` | `MixerAdd` | Modular add of key | Modular subtract of key |
-| `rotate` | `MixerRotate` | Rotation by `key % bits` | Rotation by `bits - (key % bits)` |
-| `multiply` | `MixerMultiply` | Multiply by odd key | Multiply by modular inverse |
-
-### 6.3 Mixer packs
-
-An **empty** pack (e.g. `avalanche` with no `mixers` line) selects `DefaultMixerTuple = {MixerXor, MixerRotate, MixerAdd, MixerMultiply}`. The emitter omits the template arguments for an empty pack.
-
-| gcgen name | C++ tag | Structure | Ordering note |
-|---|---|---|---|
-| `buffer_mixer` | `BufferMixer<M...>` | 256-element blocks, cross-block feedback into the first block | Forward: mixer chain; inverse: reverse chain |
-| `dual_block_weave` | `DualBlockWeave<M...>` | 128-element Feistel pairs across two blocks | Forward Feistel; inverse Feistel |
-| `instruction_cascade` | `InstructionCascade<M...>` | 3 drawn instructions per element, opcodes 0…11 | Forward: steps then mixer chain; inverse: inverse mixer chain then steps in reverse |
-| `state_machine_mix` | `StateMachineMix<M...>` | LCG-driven state machine, four behaviours | Inverse state machine |
-| `loop_fusion` | `LoopFusion<M...>` | Adjacent-pair Feistel | Inverse Feistel |
-| `block_resonance` | `BlockResonance<M...>` | 64-element blocks sharing a drawn resonance value | Inverse resonance |
-| `avalanche` | `Avalanche<M...>` | Four-word state feedback producing a per-element stream | Forward: stream XOR then mixer; inverse: inverse mixer then XOR |
-| `chaos_inject` | `ChaosInject<M...>` | 3 drawn steps per element, kinds 0…5 | Forward: steps then mixer chain; inverse: inverse mixer chain then steps in reverse |
-
-### 6.4 Scheduling
-
-`apply_mixer_chain` draws a round count in `[1,3]`, then for each round draws a mixer index and a key. Forward applies rounds in order; inverse applies them in reverse with `inverse()`. The schedule is regenerated identically because the stage PRNG was reseeded.
-
-### 6.5 Custom mixers
-
-List your mixer in any pack by bare name (no `gc::` prefix). Built-ins get `gc::` automatically.
-
-```
-declares
-    cpp
-        struct mixer_xsl { /* apply / inverse */ };
-
-pipeline
-    width word32
-    avalanche
-        mixers xor mixer_xsl multiply
+```yaml
+pipeline:
+  width: bit3
+  ops: [arith_add, xorshift]
 ```
 
-The emitter looks up each name in `mixer_names()`: `xor`, `add`, `rotate`, `multiply` become `gc::MixerXor` etc.; anything else is emitted bare.
+**`nibble`** — Four-bit elements. The minimum width for `modexp` and
+`discretelog`. A convenient small width for table-driven and number-theoretic
+stages.
 
----
-
-## 7. Grain policies and Gray-code styles
-
-### 7.1 What grain is
-
-`GrainStore<Styles...>` is a list of Gray-code transforms applied to one element **at the moment it is stored**, inside the transform's own `set_element` call. An empty list means no extra operation.
-
-| Style | Forward | Parameter |
-|---|---|---|
-| `standard` | `x ^ (x >> 1)` | none |
-| `shifted` | `x ^ (x >> k)` | `k ∈ [1, bits-1]` |
-| `left` | `x ^ (x << k)` | `k ∈ [1, bits-1]` |
-| `split` | Independent Standard on each half | none |
-| `rotated` | Rotate, Standard, rotate back | `k ∈ [1, bits-1]` |
-
-### 7.2 Two APIs — do not mix them up
-
-**Random API** — used by the bitwise family and `MultiGrayCode`:
-
-```cpp
-GrainStore<...>::apply(value, bits, prng);
-GrainStore<...>::inverse(value, bits, prng);
+```yaml
+pipeline:
+  width: nibble
+  ops: [modexp, shuffle]
 ```
 
-Style is chosen via `prng.generate_u64()`; parameterised styles draw `k` with `generate_range_u64(1, bits-1)`. Forward and inverse draw in the same order from an identically seeded PRNG, so no state is stored.
+**`bit5`** — Five-bit elements. A non-byte width that verifies partial-byte
+handling in the byte-oriented operations.
 
-**Positional API** — used where no PRNG is at hand (permutations, shapes, diffuse, mix, arithmetic):
-
-```cpp
-GrainStore<...>::apply_at(value, bits, index);
-GrainStore<...>::inverse_at(value, bits, index);
+```yaml
+pipeline:
+  width: bit5
+  ops: [shuffle, diffuse]
 ```
 
-Style and parameter are pure functions of `(index, style, width)`. Zero PRNG consumption.
+**`bit6`** — Six-bit elements. Another non-byte width for mask-correctness
+coverage.
 
-### 7.3 Where grain is applied
-
-`apply_operation<T>` applies a separate positional grain stage after the operation for tagged types — **except** `Diffuse`, `Mix`, and the arithmetic family, which embed grain per element inside their own writes. The inverse mirrors this: grain undone first, then the operation.
-
-For shape permutations with a non-empty policy, values are encoded at their destination moving forward and decoded at their source moving back.
-
-### 7.4 Emitter naming
-
-Each grain list becomes a `using grain_<prefix><index> = gc::GrainStore<...>;` alias. Identical lists produce separate aliases that name the same type.
-
----
-
-## 8. The mode stack
-
-`BitModeList<bitmode::size<N>...>` declares the lane widths the mode operations draw from. `DefaultBitModes` is `{1,2,3,4,8,16,32,64}`.
-
-```
-pipeline
-    width byte
-    modes 2 4 8 16
-    push_mode
-    scatter
-    mode_feedback
-    diffuse
-    mode_cycle
-    switch_mode
-    pop_mode
-    cascade
+```yaml
+pipeline:
+  width: bit6
+  ops: [arith_mul, cascade]
 ```
 
-### 8.1 The wrapper
+**`byte`** — Eight-bit elements. The default and most common width. Required
+minimum for `byte_reverse`; the natural width for file and socket data.
 
-Once `m_mode_stack.size() > 1`, every non-mode operation is wrapped:
-
-```
-reseed(token ^ mode_mask_before); apply_mode_xor
-reseed(token);                    apply_operation
-reseed(token ^ mode_mask_after);  apply_mode_xor
-```
-
-The inverse reverses the wrapper order. `prepare_mode_history` replays only the stack side effects before the inverse pass so decryption knows the stack shape at every stage without running the data transforms.
-
-### 8.2 Width clamping in limb mode
-
-Inside `run_on_limbs` the container is WORD64, so `apply_mode_xor` computes `bits = min(64, lane)`. A `128` entry in `modes` clamps to 64 and behaves identically to the `64` entry. It is legal, but does not give you 128-bit lanes. Mode operations always work on limbs.
-
-### 8.3 Emitter naming
-
-A custom `modes` list becomes `using lanes_t = gc::BitModeList<...>;` once per emitted cipher. The default emits `gc::DefaultBitModes` inline with no alias.
-
----
-
-## 9. Shape transforms and geometric plugins
-
-### 9.1 The base class
-
-```cpp
-class ShapeTransform {
-public:
-    virtual void transform(container_t&, ShapeContext&) = 0;
-    virtual void inverse_transform(container_t&, ShapeContext&) = 0;
-    virtual std::string name() const = 0;
-};
+```yaml
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, chacha_aead]
 ```
 
-`ShapeContext` carries the PRNG, `DistributionParams`, element count, and bit mode. Any subclass can be listed bare in the operations pack — dispatch reaches it through the final `std::is_base_of_v<ShapeTransform, T>` branch.
+**`word16`** — Sixteen-bit elements. Minimum width for `byte_swap` and
+`byte_rotate`. A common member-cipher width for pools that re-view a byte
+container.
 
-### 9.2 Grid-based shapes
+```yaml
+pipeline:
+  width: word16
+  ops: [byte_swap, arith_mul]
+```
 
-`Grid2D` maps the element vector onto a `floor(sqrt(n))`-wide grid, shrinking the height until it fits. **The incomplete tail is never touched.**
+**`word32`** — Thirty-two-bit elements. Minimum width for `word_swap` and
+`word_mix`, both of which also require an even width.
 
-- **`SquareTransform`** — rows, columns, recursive quadrant subdivision, random lines. Needs side ≥ 2.
-- **`CircleTransform`** — elliptical rings (y-radius 0.72×), ring rotation, inter-ring pairwise exchange, radial sweeps. Needs side ≥ 4.
-- **`RegularPolygonTransform<Sides>`** — rasterised polygon, quadrant clipping. `Sides == 3` gets a dedicated three-way split plus medians.
+```yaml
+pipeline:
+  width: word32
+  ops: [word_swap, word_mix]
+```
 
-### 9.3 DistributionParams
+**`word64`** — Sixty-four-bit elements. The widest scalar width. The maximum
+width permitted for a terminal stage.
 
-| Setting | Effect |
+```yaml
+pipeline:
+  width: word64
+  ops: [word_mix, xorshift, chacha_aead]
+```
+
+**`block`** — One-hundred-twenty-eight-bit elements. Storage-and-wide-accessor
+only; required for `buffer_bitwise128`. Terminal stages are not permitted at this
+width.
+
+```yaml
+pipeline:
+  width: block
+  ops: [buffer_bitwise128, chunk_permute]
+```
+
+**Integer width** — Any literal integer `1..64` or `128` may be used instead of a
+keyword. Values `65..127` are rejected by the library and by validation.
+
+```yaml
+pipeline:
+  width: 13
+  ops: [arith_add, shuffle]
+```
+
+### 1.3 The `modes` token
+
+**`modes`** — A pipeline-level list of widths forming the `BitModeList` used by the
+mode operations. Omitted, it defaults to `DefaultBitModes`
+(1, 2, 3, 4, 8, 16, 32, 64). Each entry must be a valid width. The list order and
+size are part of the keystream, so changing them changes ciphertext.
+
+```yaml
+pipeline:
+  width: word32
+  modes: [byte, word16, word32, word64]
+  ops: [push_mode, word_mix, pop_mode]
+```
+
+### 1.4 Width rules
+
+| Rule | Requirement |
 |---|---|
-| `shape_coverage` | Fraction of the grid the shape touches (0–100) |
-| `shape_subdivision` | Fraction of cells subdivided (0–100) |
-| `shape_min_size` | Minimum subdivision block size (must be ≥ 2) |
-| `shape_max_size` | Maximum subdivision block size (must be ≥ `shape_min_size`) |
-| `shape_recursive` | Whether subdivision recurses |
-| `shape_depth` | Recursion depth |
+| General | Width must be 1..64 or 128 |
+| `mix_rotate_xor` | Width ≥ 2 |
+| `byte_reverse` | Width ≥ 8 |
+| `byte_swap`, `byte_rotate` | Width ≥ 16 |
+| `word_swap`, `word_mix` | Width ≥ 32 **and even** |
+| `modexp`, `discretelog` | Width ≥ 4 |
+| `buffer_bitwise128` | Width ≥ 128 |
+| Terminal (`chacha_aead`) | Width ≤ 64 **and** a multiple of 8 |
+| `stealth_growth` | Width a multiple of 8 |
+| Pool member re-view | `max(main, member) % min(main, member) == 0` |
 
-All are validated at parse time. They are read **only** when a `ShapeTransform` subclass is in the pack — setting them alongside no shape plugin is a no-op.
+```yaml
+# A byte container re-viewed as word16 by a pool member (16 % 8 == 0).
+ciphers:
+  wide_member:
+    pipeline: {width: word16, ops: [arith_add, arith_mul]}
+pools:
+  review:
+    members: [wide_member]
+    run: [1, 2]
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+```
 
 ---
 
-## 10. Mathematical plugins
+## 2. Modes
 
-All six are `ShapeTransform` subclasses listed bare. They consume their PRNG draw **even when the width makes them a no-op**, so the keystream stays aligned.
+### 2.1 The mode stack model
 
-| gcgen name | C++ class | Registry floor | Mechanism |
-|---|---|---|---|
-| `modexp` | `ModExpTransform` | **`min_bits = 4`** | Exponentiation in the subgroup `{z ≡ 1 mod 4}`, low two bits preserved |
-| `discretelog` | `DiscreteLogTransform` | **`min_bits = 4`** | The inverse mapping of the above |
-| `prime_index` | `PrimeIndexPermute` | any | Affine `i → a·i + b (mod n)`, `gcd(a,n) = 1` |
-| `prime_cascade` | `PrimeFactorCascade` | any | Per-position odd-prime multiply plus a seed-derived addend |
-| `continued_fraction` | `ContinuedFractionTransform` | any | Adjacent-pair `(x,y) → (a·x+y, x)`, determinant −1 |
-| `stern_brocot` | `SternBrocotPermute` | any | Affine permutation whose multiplier comes from a mediant walk |
+The cipher maintains a **mode stack**. Mode operations push, pop, reorder, or
+replace entries and then XOR the data in **lanes** of the selected mode's width.
+Lane XOR draws a masked PRNG value per lane, so a narrow mode applied to a wide
+element produces several independent lane masks. The mode is drawn from the
+`ModeList` (`modes:`, §1.3). All mode operations are reversible: the inverse
+reproduces the same draws and restores the stack.
 
-The generator tables contain primes that are all ≡ 5 (mod 8), so masking to any width ≥ 4 preserves both the residue and the full order `2^(width−2)`. `log_generator2w` requires base ≡ 5 (mod 8) and target ≡ 1 (mod 4) and throws otherwise.
+### 2.2 Mode operation tokens
+
+**`push_mode`** (`PushMode`) — Draws a mode from the `ModeList`, pushes it onto the
+stack, and XORs the data in lanes of that width. The inverse re-draws the same
+mode, un-XORs, and pops. Use it to open a mixed-width region.
+
+```yaml
+pipeline:
+  width: word32
+  modes: [byte, word16, word32]
+  ops: [push_mode, word_mix, pop_mode]
+```
+
+**`pop_mode`** (`PopMode`) — Draws a mode, XORs in its lanes, and pops the stack
+(guarded so the base mode is never removed). The inverse un-XORs and re-pushes.
+The complement of `push_mode`.
+
+```yaml
+pipeline:
+  width: word32
+  modes: [byte, word16]
+  ops: [push_mode, cascade, pop_mode]
+```
+
+**`switch_mode`** (`SwitchMode`) — Swaps two entries on the stack under PRNG
+control, then XORs in a freshly drawn mode's lanes. Reorders the active schedule
+without changing stack depth.
+
+```yaml
+pipeline:
+  width: word32
+  modes: [byte, word16, word32]
+  ops: [push_mode, push_mode, switch_mode, pop_mode, pop_mode]
+```
+
+**`mode_cycle`** (`ModeCycle`) — Rotates the stack by a PRNG-selected offset and
+XORs in the resulting mode's lanes. The inverse rotates back by the complementary
+offset. Cycles which mode is active.
+
+```yaml
+pipeline:
+  width: word32
+  modes: [byte, word16, word32, word64]
+  ops: [push_mode, mode_cycle, mode_cycle, pop_mode]
+```
+
+**`mode_feedback`** (`ModeFeedback`) — Replaces the top of the stack with a
+keystream-derived mode and XORs in its lanes. Derived from the keystream rather
+than the data, so it stays reproducible on decrypt.
+
+```yaml
+pipeline:
+  width: word32
+  modes: [byte, word16, word32]
+  ops: [push_mode, mode_feedback, pop_mode]
+```
+
+### 2.3 Mode composition guidance
+
+Mode operations are most useful in pairs or balanced groups so the stack returns
+to its base depth by the end of the pipeline. A `push_mode` without a matching
+`pop_mode` is legal but leaves the stack deeper, which affects subsequent mode
+draws. Combine mode operations with a value mixer (`word_mix`, `diffuse`) so lane
+XOR is followed by cross-lane diffusion.
+
+```yaml
+pipeline:
+  width: word64
+  modes: [byte, word16, word32, word64]
+  ops:
+    - push_mode
+    - word_mix
+    - mode_cycle
+    - diffuse
+    - mode_feedback
+    - pop_mode
+    - chacha_aead
+```
 
 ---
 
-## 11. Structural transforms and terminal stages
+## 3. Operations
 
-### 11.1 `stealth_growth`
+### 3.1 Operation entry format
 
-Headerless expansion. Output size is `P + ceil(P × Percentage / 100)`, so `P` is uniquely recoverable from the length by binary search — no length field or marker is stored.
+Each entry gives the YAML token, the C++ tag, the family, the width floor, and
+whether it accepts `grain:` or `mixers:`. **Mixers change values; transforms change
+positions.** Every operation is reversible; the pipeline inverse is the reverse
+composition.
 
-**Place it last in the pack.** On decrypt it then runs first, satisfying its `global_mode() == BYTE` precondition. The integrity check is a keyed corruption detector, not a MAC.
+### 3.2 Operation forms (three tokens)
 
-The `percent` parameter is read from the op's `params` map, defaulting to `25`:
+**Bare name** — An operation with no parameters.
 
+```yaml
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, chacha_aead]
 ```
-stealth_growth
-    percent 35
+
+**Single-key map** — The operation name is the key; its value is a parameter map.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - shuffle: {passes: 4}
+    - chacha_aead
 ```
 
-The emitter renders this as `gc::StealthGrowth<35>` in a `BYTE`-mode stage. `stealth_growth` is rejected in pool member ciphers, requires a byte-multiple width, and must be last.
+**Explicit `op:` map** — The `op` token names the operation; remaining keys are
+parameters. Useful when a parameter is itself named `op`.
 
-### 11.2 Terminal authenticated stages
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - {op: shuffle, passes: 4}
+    - {op: diffuse, rounds: 12}
+    - chacha_aead
+```
 
-`pqc` (`TransformPQC<>`) and `chacha_aead` (`TransformChaCha20Poly1305<>`) are:
+### 3.3 Grain-family operations (accept `grain:`)
 
-- mutually exclusive,
-- may appear only once,
-- must be the final operation,
-- scalar-only (≤ 64 bits),
-- byte-multiple width,
-- **not allowed in pool member ciphers**.
+**`scatter`** (`Scatter`, transform, ≥1) — Redistributes element positions under
+PRNG control, spreading localized structure across the container. Undone by
+regenerating the same placement from the reseeded PRNG. Use early to break
+positional correlation before value mixing.
 
-`pqc` is rejected outright in components: it needs ML-KEM key objects that a component cannot carry. Use `chacha_aead`.
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - scatter: {grain: [standard]}
+    - chacha_aead
+```
+
+**`shuffle`** (`Shuffle`, transform, ≥1) — Permutes elements by a PRNG-generated
+permutation, repeated `shuffle_passes` times or a per-op `passes`. The workhorse
+positional mixer: cheap, fully reversible, identical seed both directions.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - shuffle: {passes: 3}
+    - chacha_aead
+```
+
+**`diffuse`** (`Diffuse`, mixer, ≥1) — Spreads each element's influence across
+neighbors over `diffusion_rounds` or a per-op `rounds`. The primary value-diffusion
+stage; more rounds increase avalanche at proportional cost.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - diffuse: {rounds: 16}
+    - chacha_aead
+```
+
+**`mix`** (`Mix`, mixer, ≥1) — A PRNG-keyed combination of elementary value
+operations per element. The default value-disturbance stage when no specific
+arithmetic or bitwise operation is required.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [shuffle, mix, chacha_aead]
+```
+
+**`mix_rotate_xor`** (`MixRotateXor`, mixer, **≥2**) — Rotates each element by a
+PRNG amount in `[1, w-1]`, then XORs a PRNG mask. The inverse un-XORs then
+un-rotates with the same draws. Rotation by zero is excluded as the identity.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [mix_rotate_xor, shuffle, chacha_aead]
+```
+
+**`hash_chain_mixer`** (`HashChainMixer`, mixer, ≥1) — Chains a hash-derived
+keystream through the elements, feeding each mix from the running chain state.
+Provides sequential dependence so an early change propagates forward.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [hash_chain_mixer, cascade, chacha_aead]
+```
+
+**`permute`** (`Permute`, transform, ≥1) — Applies a single full PRNG permutation
+to the container. Unlike `shuffle` it is one decisive rearrangement rather than
+several lighter passes.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [permute, diffuse, chacha_aead]
+```
+
+**`rotate`** (`Rotate`, transform, ≥1) — Rotates the element sequence by a
+PRNG-selected offset. The positional analogue of a bit rotation: cheap and exactly
+invertible, but purely cyclic.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [rotate, permute, chacha_aead]
+```
+
+**`flip`** (`Flip`, transform, ≥1) — Reverses or mirrors element order under PRNG
+control. An involution-style rearrangement; the inverse restores order from the
+same draw.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [flip, shuffle, chacha_aead]
+```
+
+**`swap`** (`Swap`, transform, ≥1) — Exchanges PRNG-selected element pairs. Sparse
+and local compared to a full permutation; useful for targeted disruption.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [swap, diffuse, chacha_aead]
+```
+
+**`buffer_bitwise`** (`BufferBitwiseTransform`, ≥1) — Applies bitwise mixing across
+the buffered element window, operating on staged bulk values for throughput. Use
+for wide bitwise diffusion in bulk processing.
+
+```yaml
+pipeline:
+  width: word32
+  ops: [buffer_bitwise, word_mix, chacha_aead]
+```
+
+**`buffer_bitwise128`** (`BufferBitwiseTransform128`, **≥128**) — The 128-bit variant,
+operating through the wide accessors rather than the 64-bit bulk window. Required
+for `block`-width bitwise diffusion.
+
+```yaml
+pipeline:
+  width: block
+  ops: [buffer_bitwise128, chunk_permute]
+```
+
+**`radix_dictionary`** (`RadixDictionaryTransform`, ≥1) — Remaps elements through a
+PRNG-derived radix dictionary, substituting values via a reversible table keyed by
+the seed. The table is regenerated identically on decrypt.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [radix_dictionary, shuffle, chacha_aead]
+```
+
+**`arith_negate`** (`ArithmeticNegate`, mixer, ≥1) — Modular negation of each
+element at the element width. An involution up to the width mask.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [arith_negate, shuffle, chacha_aead]
+```
+
+**`arith_add`** (`ArithmeticAdd`, mixer, ≥1) — Adds a PRNG-derived per-element value
+modulo the width; the inverse subtracts the same draw. The basic arithmetic mixer.
+
+```yaml
+pipeline:
+  width: word16
+  ops:
+    - arith_add: {grain: [standard]}
+    - chacha_aead
+```
+
+**`arith_sub`** (`ArithmeticSub`, mixer, ≥1) — Subtracts a PRNG-derived per-element
+value modulo the width; the inverse adds it back. The directional complement of
+`arith_add`.
+
+```yaml
+pipeline:
+  width: word16
+  ops: [arith_sub, arith_add, chacha_aead]
+```
+
+**`arith_mul`** (`ArithmeticMul`, mixer, ≥1) — Multiplies each element by a
+PRNG-derived **odd** factor modulo the width. Oddness guarantees a multiplicative
+inverse, so the inverse multiplies by that inverse. The strongest basic arithmetic
+mixer.
+
+```yaml
+pipeline:
+  width: word16
+  ops:
+    - arith_mul: {grain: [rotated]}
+    - chacha_aead
+```
+
+**`arith_div`** (`ArithmeticDiv`, mixer, ≥1) — Multiplies by the modular inverse of
+a PRNG odd factor, the inverse-structured companion of `arith_mul`. Use to balance
+a multiplication-heavy schedule.
+
+```yaml
+pipeline:
+  width: word16
+  ops: [arith_mul, arith_div, chacha_aead]
+```
+
+**`byte_swap`** (`ByteSwap`, **≥16**) — Reverses the order of whole bytes within each
+element, leaving bits above the whole bytes untouched so it stays a bijection at
+widths like 20.
+
+```yaml
+pipeline:
+  width: word32
+  ops: [byte_swap, word_mix, chacha_aead]
+```
+
+**`byte_reverse`** (`ByteReverse`, **≥8**) — Reverses the bits within each whole byte
+of the element, preserving partial high bits. A per-byte bit mirror.
+
+```yaml
+pipeline:
+  width: word16
+  ops: [byte_reverse, byte_swap, chacha_aead]
+```
+
+**`byte_rotate`** (`ByteRotate`, **≥16**) — Rotates the whole bytes of each element
+by a PRNG amount in `[1, bytes-1]`; the inverse rotates by the complement.
+
+```yaml
+pipeline:
+  width: word32
+  ops: [byte_rotate, byte_swap, chacha_aead]
+```
+
+**`word_swap`** (`WordSwap`, **≥32, even**) — Swaps the low and high halves of each
+element. Requires an even width so the halves are equal.
+
+```yaml
+pipeline:
+  width: word32
+  ops: [word_swap, cascade, chacha_aead]
+```
+
+**`word_mix`** (`WordMix`, **≥32, even**) — Mixes halves: `low ^= high`, then
+`high ^= (low << 1)` masked to the half width. Exactly invertible by reversing the
+two steps.
+
+```yaml
+pipeline:
+  width: word64
+  ops: [word_mix, word_swap, chacha_aead]
+```
+
+**`xorshift`** (`TransformXorShift`, mixer, ≥1) — The masked xorshift triple
+`x ^= x<<13`, `x ^= x>>7`, `x ^= x<<17`, each masked to the width. The inverse undoes
+each shift-XOR in reverse order.
+
+```yaml
+pipeline:
+  width: word32
+  ops: [xorshift, word_mix, chacha_aead]
+```
+
+**`chacha_legacy`** (`TransformChaCha`, mixer, ≥1) — A ChaCha-style quarter-round over
+groups of four elements with the 32/24/16/12 rotation constants, masked to the
+width. A **mixing** transform, not the AEAD terminal.
+
+```yaml
+pipeline:
+  width: word32
+  ops: [chacha_legacy, shuffle, chacha_aead]
+```
+
+**`sbox`** (`TransformSbox`, mixer, ≥1) — Substitutes each whole byte through the AES
+S-box (inverse S-box on decrypt), preserving partial high bits. Non-linear byte
+substitution.
+
+```yaml
+pipeline:
+  width: word16
+  ops: [sbox, byte_swap, chacha_aead]
+```
+
+**`chunk_permute`** (`ChunkPermute`, transform, ≥1) — Permutes full 64-element chunks
+under a PRNG permutation. Only whole chunks participate, so a short trailing chunk
+is never truncated.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [chunk_permute, diffuse, chacha_aead]
+```
+
+**`chunk_cascade`** (`ChunkCascade`, ≥1) — XORs each 32-element chunk with the next;
+the inverse walks chunks in reverse. Coarse sequential diffusion across chunk
+boundaries.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [chunk_cascade, chunk_permute, chacha_aead]
+```
+
+**`cascade`** (`Cascade`, ≥1) — The sequential feed-forward `data[i+1] ^= data[i]`;
+the inverse walks backward. The simplest sequential diffusion stage.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [shuffle, cascade, chacha_aead]
+```
+
+**`spiral`** (`Spiral`, ≥1) — XORs each element with a rotated earlier element at a
+bounded stride (`min(7, n-1)`). A short-range feedback kept reversible by order.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [spiral, cascade, chacha_aead]
+```
+
+**`interleave`** (`Interleave`, transform, ≥1) — Splits the container into halves and
+interleaves them, handling odd lengths; de-interleaves on inverse. Separates
+adjacent elements deterministically.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [interleave, shuffle, chacha_aead]
+```
+
+**`entangle`** (`Entangle`, ≥1) — Draws PRNG index pairs and XORs the higher index
+from the lower; the inverse applies the same pairs in reverse. Sparse long-range
+coupling.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [entangle, diffuse, chacha_aead]
+```
+
+**`fractal_permute`** (`FractalPermute`, transform, ≥1) — Recursively collects and
+applies swaps in a divide-and-conquer pattern; the inverse replays them in reverse.
+Multi-scale positional mixing.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [fractal_permute, shuffle, chacha_aead]
+```
+
+### 3.4 Bitwise operations
+
+**`not`** (`BitwiseNot`) — Bitwise complement at the element width. An involution
+and the simplest value disturbance.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [not, shuffle, chacha_aead]
+```
+
+**`rotl`** (`BitwiseRotL`) — Left bit-rotation within the element width. Reversible
+by the matching right rotation; moves bit positions without losing bits.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [rotl, shuffle, chacha_aead]
+```
+
+**`rotr`** (`BitwiseRotR`) — Right bit-rotation within the width, the inverse
+direction of `rotl`.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [rotr, rotl, chacha_aead]
+```
+
+**`reverse`** (`BitwiseReverse`) — Reverses the bit order of each element. An
+involution that mirrors the bit pattern.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [reverse, shuffle, chacha_aead]
+```
+
+**`swap_nibbles`** (`BitwiseSwapNibbles`) — Exchanges nibbles within each byte. An
+involution at byte granularity.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [swap_nibbles, reverse, chacha_aead]
+```
+
+**`gray`** (`BitwiseGrayCode`) — Applies Gray-code encoding to each element, the
+value-level counterpart of the grain layer. Reversible by the Gray fold.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [gray, shuffle, chacha_aead]
+```
+
+**`xor`** (`BitwiseXor`) — XORs a PRNG-derived per-element mask. An involution with
+the same draw; the basic keyed value disturbance.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [xor, shuffle, chacha_aead]
+```
+
+**`and`** (`BitwiseAnd`) — Bitwise AND with a PRNG-derived mask. Constrained as a
+standalone mixer; provided for schedules that combine it with complementary
+operations to remain reversible.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [and, xor, shuffle, chacha_aead]
+```
+
+**`or`** (`BitwiseOr`) — Bitwise OR with a PRNG-derived mask, the complement of
+`and`. Used in combination within a reversible schedule.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [or, xor, shuffle, chacha_aead]
+```
+
+### 3.5 Mixer packs (accept `mixers:`)
+
+**`avalanche`** (`Avalanche`) — A four-state `mix64` feedback generator produces a
+per-element keystream XORed into the value, with the selected mixer chain applied
+before or after depending on direction. The thorough diffusion pack; use late.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - avalanche: {mixers: [xor, add, rotate]}
+    - chacha_aead
+```
+
+**`chaos_inject`** (`ChaosInject`) — Draws three random steps per element from six
+kinds (XOR, add/sub, rotate, odd-multiply, shift-XOR, field negate/XOR) and applies
+them forward or in reverse. A stochastic, key-scheduled pack.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - chaos_inject: {mixers: [xor, multiply]}
+    - chacha_aead
+```
+
+**`buffer_mixer`** (`BufferMixer`) — Pairs elements across a 256-element block
+offset, mixing one with a rotated feedback of the other plus a PRNG key, with the
+mixer chain around it. A block-scale value coupler.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - buffer_mixer: {mixers: [add, rotate]}
+    - chacha_aead
+```
+
+**`dual_block_weave`** (`DualBlockWeave`) — A Feistel pair across a 128-element block
+plus a PRNG-selected mixer schedule on both halves. Strong cross-half diffusion.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - dual_block_weave: {mixers: [xor, multiply]}
+    - chacha_aead
+```
+
+**`instruction_cascade`** (`InstructionCascade`) — Builds a three-instruction random
+program per element from twelve op kinds and executes it forward or backward. A
+programmatic disturbance pack.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - instruction_cascade: {mixers: [add, rotate, xor]}
+    - chacha_aead
+```
+
+**`state_machine_mix`** (`StateMachineMix`) — Drives element mixing from a small
+PRNG-seeded state machine whose transitions select the per-element operation. The
+state sequence is regenerated on decrypt.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - state_machine_mix: {mixers: [xor, add]}
+    - chacha_aead
+```
+
+**`loop_fusion`** (`LoopFusion`) — Fuses several mixing loops into one pass over the
+bulk window, applying the mixer chain in a combined schedule. Throughput-oriented.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - loop_fusion: {mixers: [xor, rotate]}
+    - chacha_aead
+```
+
+**`block_resonance`** (`BlockResonance`) — Couples elements within a block through a
+resonant feedback schedule keyed by the PRNG. A block-local diffusion pack.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - block_resonance: {mixers: [add, multiply]}
+    - chacha_aead
+```
+
+### 3.6 Mode operations
+
+See §2.2 for `push_mode`, `pop_mode`, `switch_mode`, `mode_cycle`, `mode_feedback`.
+
+```yaml
+pipeline:
+  width: word32
+  modes: [byte, word16, word32]
+  ops: [push_mode, word_mix, mode_cycle, pop_mode, chacha_aead]
+```
+
+### 3.7 Parallel, noise, and geometric plain operations
+
+**`parallel_scatter`** (`ParallelScatter`) — The parallel-lane variant of scatter,
+distributing positions across worker lanes. The lane structure is part of the
+schedule.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [parallel_scatter, diffuse, chacha_aead]
+```
+
+**`parallel_shuffle`** (`ParallelShuffle`) — The parallel-lane shuffle, permuting
+within the lane structure for throughput. The lane count is fixed and reproducible.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [parallel_shuffle, parallel_diffuse, chacha_aead]
+```
+
+**`parallel_diffuse`** (`ParallelDiffuse`) — The parallel-lane diffusion stage. Its
+logical lane count is part of the wire format, so changing it changes ciphertext.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [parallel_shuffle, parallel_diffuse, chacha_aead]
+```
+
+**`noise_white`** (`NoiseWhite`) — Injects white (uniform) noise at `noise_level` or
+a per-op `level`. A flat-spectrum value disturbance.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - noise_white: {level: 0.1}
+    - chacha_aead
+```
+
+**`noise_pink`** (`NoisePink`) — Injects pink (1/f) noise, weighting low frequencies
+more heavily. A correlated disturbance distinct from white noise.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - noise_pink: {level: 0.05}
+    - chacha_aead
+```
+
+**`noise_brown`** (`NoiseBrown`) — Injects brown (1/f²) noise, a random-walk-style
+correlated disturbance with strong low-frequency content.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - noise_brown: {level: 0.05}
+    - chacha_aead
+```
+
+**`noise_gaussian`** (`NoiseGaussian`) — Injects Gaussian-distributed noise using the
+PRNG's Gaussian generator. A statistically shaped disturbance.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - noise_gaussian: {level: 0.08}
+    - chacha_aead
+```
+
+**`noise_impulse`** (`NoiseImpulse`) — Injects sparse impulse noise: occasional large
+perturbations rather than continuous small ones.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - noise_impulse: {level: 0.02}
+    - chacha_aead
+```
+
+**`noise_quantum`** (`NoiseQuantum`) — A quantum-style noise schedule drawing from
+the PRNG's quantized distribution. A discrete-valued disturbance.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - noise_quantum: {level: 0.05}
+    - chacha_aead
+```
+
+**`noise_adaptive`** (`NoiseAdaptive`) — Adapts noise intensity to the data under the
+adaptive-noise settings. A data-responsive disturbance.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - noise_adaptive: {level: 0.1}
+    - chacha_aead
+```
+
+**`noise_structured`** (`NoiseStructured`) — Injects noise with structural pattern
+rather than pure randomness, shaped by the schedule.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - noise_structured: {level: 0.05}
+    - chacha_aead
+```
+
+**`noise_chaotic`** (`NoiseChaotic`) — Injects noise from a chaotic-map-style schedule
+keyed by the PRNG. A deterministic-chaos disturbance.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - noise_chaotic: {level: 0.05}
+    - chacha_aead
+```
+
+**`spiral_transform`** (`SpiralTransform`) — A geometric positional transform
+traversing the container in a spiral ordering.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [spiral_transform, shuffle, chacha_aead]
+```
+
+**`voronoi_transform`** (`VoronoiTransform`) — Partitions the container into
+Voronoi-style regions and permutes within and across them.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [voronoi_transform, diffuse, chacha_aead]
+```
+
+**`fractal_transform`** (`FractalTransform`) — Applies a fractal subdivision ordering
+to positions. Multi-scale positional mixing.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [fractal_transform, shuffle, chacha_aead]
+```
+
+**`mobius_transform`** (`MobiusTransform`) — Applies a Möbius-style mapping to the
+positional layout. A non-orientable positional mixer.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [mobius_transform, cascade, chacha_aead]
+```
+
+**`hyperbolic_transform`** (`HyperbolicTransform`) — Uses a hyperbolic-space-style
+layout mapping. A non-Euclidean positional mixer.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [hyperbolic_transform, shuffle, chacha_aead]
+```
+
+**`nested_subdivide`** (`NestedSubdivide`) — Recursively subdivides regions and
+permutes within the subdivision tree, controlled by the shape-distribution
+settings.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [nested_subdivide, diffuse, chacha_aead]
+```
+
+**`strip_band_weave`** (`StripBandWeave`) — Weaves strip and band regions of the
+container together positionally.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [strip_band_weave, shuffle, chacha_aead]
+```
+
+### 3.8 Shape operations
+
+**`square`** (`SquareTransform`) — Maps the container onto square regions and permutes
+within them, driven by `shape_coverage`, `shape_subdivision`, and the recursion
+settings. The baseline geometric mixer.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [square, shuffle, chacha_aead]
+```
+
+**`circle`** (`CircleTransform`) — The circular-region counterpart of `square`,
+partitioning into circular regions. A radial positional mixer.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [circle, diffuse, chacha_aead]
+```
+
+**`triangle`** (`TriangleTransform`) — Triangular-region subdivision and permutation.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [triangle, shuffle, chacha_aead]
+```
+
+**`pentagon`** (`PentagonTransform`) — Pentagonal-region subdivision and permutation.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [pentagon, cascade, chacha_aead]
+```
+
+**`hexagon`** (`HexagonTransform`) — Hexagonal-region subdivision and permutation, a
+tiling-friendly geometry.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [hexagon, shuffle, chacha_aead]
+```
+
+**`octagon`** (`OctagonTransform`) — Octagonal-region subdivision and permutation.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [octagon, diffuse, chacha_aead]
+```
+
+**`modexp`** (`ModExpTransform`, **≥4**) — Uses modular exponentiation to drive the
+mapping, reversible via the inverse exponent structure at the width.
+
+```yaml
+pipeline:
+  width: nibble
+  ops: [modexp, shuffle]
+```
+
+**`discretelog`** (`DiscreteLogTransform`, **≥4**) — The discrete-logarithm counterpart
+of `modexp`.
+
+```yaml
+pipeline:
+  width: nibble
+  ops: [discretelog, shuffle]
+```
+
+**`prime_index`** (`PrimeIndexPermute`) — Permutes positions indexed by primes,
+selecting prime-indexed elements for rearrangement.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [prime_index, shuffle, chacha_aead]
+```
+
+**`prime_cascade`** (`PrimeFactorCascade`) — Cascades influence according to prime
+factorization of indices.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [prime_cascade, cascade, chacha_aead]
+```
+
+**`continued_fraction`** (`ContinuedFractionTransform`) — Uses continued-fraction
+expansions to drive the mapping, with irrational-rotation structure.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [continued_fraction, shuffle, chacha_aead]
+```
+
+**`stern_brocot`** (`SternBrocotPermute`) — Permutes via the Stern–Brocot tree ordering
+of rationals.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [stern_brocot, diffuse, chacha_aead]
+```
+
+### 3.9 Terminal and growth
+
+**`chacha_aead`** (`TransformChaCha20Poly1305`, terminal) — The **only authenticated
+operation** in a component pipeline. Must be **last**, only one, width ≤ 64 and a
+multiple of 8, and not inside a pool member. A param named `aad` becomes the
+associated data.
+
+```yaml
+params:
+  - {name: aad, kind: bytes, default: demo-v1}
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, avalanche, chacha_aead]
+```
+
+**`stealth_growth`** (`StealthGrowth`, growth) — Grows the container by `percent`
+(default 25). Must be last, byte-multiple width, not in a pool member, and cannot
+coexist with a terminal. Changes the element count, so it runs outside the bulk
+window.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - shuffle
+    - diffuse
+    - stealth_growth: {percent: 25}
+```
+
+**`pqc`** (rejected token) — Recognized but **rejected** in components: it needs
+ML-KEM public/private key objects a component cannot carry. Use `chacha_aead` for
+authentication; use `pqc_crypto.hpp` directly for ML-KEM/ML-DSA.
+
+```yaml
+# INVALID — rejected at validation with exit 1.
+pipeline:
+  width: byte
+  ops: [shuffle, pqc]
+```
+
+### 3.10 Per-operation parameter tokens
+
+**`grain`** — A list of Gray-code styles applied per element position. Accepted only
+on grain-family operations.
+
+```yaml
+pipeline:
+  width: word16
+  ops:
+    - arith_add: {grain: [standard, rotated]}
+    - chacha_aead
+```
+
+**`mixers`** — A list of elementary mixers for a mixer pack. Accepted only on pack
+operations.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - avalanche: {mixers: [xor, add, rotate, multiply]}
+    - chacha_aead
+```
+
+**`rounds`** — Overrides `diffusion_rounds` for a `diffuse` stage. Settings are
+global; the last writer wins and a warning is emitted on conflict.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - diffuse: {rounds: 20}
+    - chacha_aead
+```
+
+**`passes`** — Overrides `scatter_passes` on `scatter` or `shuffle_passes` on
+`shuffle`.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - scatter: {passes: 5}
+    - shuffle: {passes: 4}
+    - chacha_aead
+```
+
+**`level`** — Overrides `noise_level` for a `noise_*` stage.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - noise_white: {level: 0.2}
+    - chacha_aead
+```
+
+**`percent`** — Growth percentage for `stealth_growth`; default 25.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - shuffle
+    - stealth_growth: {percent: 40}
+```
+
+### 3.11 Grain style tokens
+
+**`standard`** (`GrayCodeStyle::Standard`) — The classic reflected Gray code,
+`x ^ (x >> 1)`. A bijection on the element width whose inverse is the prefix-XOR
+fold. The baseline grain encoding.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - arith_add: {grain: [standard]}
+    - chacha_aead
+```
+
+**`shifted`** (`GrayCodeStyle::Shifted`) — Applies the reflected encoding after a
+position-dependent shift, then masks back to the width. Decorrelates the encoding
+from the raw value so identical values at different positions differ.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - arith_mul: {grain: [shifted]}
+    - chacha_aead
+```
+
+**`left`** (`GrayCodeStyle::Left`) — A left-oriented Gray fold: mixing XOR propagates
+from low bits toward high bits. Changes diffusion direction while preserving
+invertibility.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - arith_sub: {grain: [left]}
+    - chacha_aead
+```
+
+**`split`** (`GrayCodeStyle::Split`) — Splits the element into two width-aware fields
+and applies a Gray-style fold to each independently before recombining. Localizes
+diffusion within fields.
+
+```yaml
+pipeline:
+  width: word16
+  ops:
+    - arith_mul: {grain: [split]}
+    - chacha_aead
+```
+
+**`rotated`** (`GrayCodeStyle::Rotated`) — Applies a width-bounded, per-position
+rotation around the Gray fold, moving the diffusion boundary. The inverse
+un-rotates after the fold.
+
+```yaml
+pipeline:
+  width: word16
+  ops:
+    - arith_add: {grain: [standard, rotated]}
+    - chacha_aead
+```
+
+### 3.12 Mixer tokens
+
+**`xor`** (`MixerXor`) — Elementary XOR mixing within a pack's mixer chain.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - avalanche: {mixers: [xor]}
+    - chacha_aead
+```
+
+**`add`** (`MixerAdd`) — Elementary modular addition within a pack's mixer chain.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - avalanche: {mixers: [add]}
+    - chacha_aead
+```
+
+**`rotate`** (`MixerRotate`) — Elementary width-bounded rotation within a pack's
+mixer chain.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - avalanche: {mixers: [rotate]}
+    - chacha_aead
+```
+
+**`multiply`** (`MixerMultiply`) — Elementary odd-factor modular multiplication
+within a pack's mixer chain.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - avalanche: {mixers: [multiply]}
+    - chacha_aead
+```
+
+---
+
+## 4. YAML input tokens
+
+### 4.1 `component:`
+
+**`component`** — The identity section. Required in a complete definition.
+
+```yaml
+component:
+  name: demo
+  version: 1.0.0
+  prng: CryptographicPRNG
+```
+
+**`name`** — A valid C identifier. Namespaces (`<name>_core`, `<name>_ext`), file
+names, and library names derive from it. Must be unique across components linked
+into one binary.
+
+```yaml
+component:
+  name: vault_core
+```
+
+**`version`** — A semver string reported by `<prefix>_component_version()`.
+
+```yaml
+component:
+  name: demo
+  version: 2.3.1
+```
+
+**`prng`** — Selects the PRNG engine. Default `CryptographicPRNG`.
+
+```yaml
+component:
+  name: demo
+  prng: CryptographicPRNG
+```
+
+**`description`** — A block string wrapped as a `/* … */` comment and copied
+verbatim into every emitted file.
+
+```yaml
+component:
+  name: demo
+  description: |
+    Production component for the ingest service.
+    Owner: platform-security.
+```
+
+#### 4.1.1 `prng` values
+
+**`CryptographicPRNG`** — The production CSPRNG and the default. The only engine
+recommended for production keystreams.
+
+```yaml
+component: {name: demo, prng: CryptographicPRNG}
+```
+
+**`GeneticPrng`** — An experimental engine wrapped by `SelectablePrng`. **Not** a
+CSPRNG; for research and comparison only.
+
+```yaml
+component: {name: demo, prng: GeneticPrng}
+```
+
+**`LegacyGeneticPrng`** — The historical engine, retained for reproducing older
+output. Not a CSPRNG.
+
+```yaml
+component: {name: demo, prng: LegacyGeneticPrng}
+```
+
+**`EnhancedPrng`** — An enhanced experimental engine. Not a CSPRNG.
+
+```yaml
+component: {name: demo, prng: EnhancedPrng}
+```
+
+**`ChaChaPrng`** — A ChaCha-based experimental engine. Not certified as a CSPRNG in
+this library.
+
+```yaml
+component: {name: demo, prng: ChaChaPrng}
+```
+
+**`UltimatePrng`** — The maximal experimental engine. Not a CSPRNG.
+
+```yaml
+component: {name: demo, prng: UltimatePrng}
+```
+
+### 4.2 `abi:`
+
+**`abi`** — The export-surface section.
+
+```yaml
+abi:
+  prefix: gc
+  visibility: default
+```
+
+**`prefix`** — An identifier prefixed to every exported symbol. Loader and Python
+bindings are retargeted to match. **Give each component a distinct prefix when
+combining libraries.**
+
+```yaml
+abi:
+  prefix: vault
+```
+
+**`visibility`** — `default` or `hidden`. `hidden` adds `-fvisibility=hidden` on
+gcc/clang so only explicitly exported symbols remain visible.
+
+```yaml
+abi:
+  visibility: hidden
+```
+
+**`version`** — The requested ABI version. Checked against the generator's pinned
+ABI (2); a mismatch warns.
+
+```yaml
+abi:
+  version: 2
+```
+
+**`public_header`** — Informational. The header is emitted by the `c_header`
+**output type**, not by this flag.
+
+```yaml
+abi:
+  public_header: true
+outputs:
+  types: [shared, c_header]
+```
+
+### 4.3 `settings:`
+
+**`settings`** — A flat map of cipher settings validated against the live
+`EncryptionSettings` table. Each key has an effect: **live**, **container**, or
+**ignored**.
+
+```yaml
+settings:
+  diffusion_rounds: 16
+  container_chunk_size: 8192
+```
+
+#### 4.3.1 Live settings
+
+**`scatter_passes`** (int, default 3) — Pass count for `scatter`. Overridable per
+stage with `passes`.
+
+```yaml
+settings:
+  scatter_passes: 5
+```
+
+**`shuffle_passes`** (int, default 2) — Pass count for `shuffle`. Overridable per
+stage with `passes`.
+
+```yaml
+settings:
+  shuffle_passes: 4
+```
+
+**`diffusion_rounds`** (int, default 10) — Round count for `diffuse`. Overridable per
+stage with `rounds`.
+
+```yaml
+settings:
+  diffusion_rounds: 20
+```
+
+**`noise_level`** (real, default 0.1) — Noise intensity for `noise_*` stages.
+Overridable per stage with `level`.
+
+```yaml
+settings:
+  noise_level: 0.15
+```
+
+**`enable_rotation`** (bool, default true) — Enables rotation behavior in the mixing
+operations that consult it.
+
+```yaml
+settings:
+  enable_rotation: true
+```
+
+**`enable_flip`** (bool, default true) — Enables flip behavior in the operations that
+consult it.
+
+```yaml
+settings:
+  enable_flip: false
+```
+
+**`minimum_encrypted_size`** (int, default 4096) — Minimum container size. Set to 0
+for small-message round-trip tests.
+
+```yaml
+settings:
+  minimum_encrypted_size: 0
+```
+
+**`shape_coverage`** (real, default 95.0) — Maps to
+`shape_distribution.coverage_percentage`: the fraction of the container shape
+transforms cover.
+
+```yaml
+settings:
+  shape_coverage: 90.0
+```
+
+**`shape_subdivision`** (real, default 80.0) — Maps to
+`shape_distribution.subdivision_percentage`: the fraction of a region's quadrants
+subdivided.
+
+```yaml
+settings:
+  shape_subdivision: 75.0
+```
+
+**`shape_min_size`** (int, default 8, **≥2**) — Smallest region a shape transform
+subdivides.
+
+```yaml
+settings:
+  shape_min_size: 4
+```
+
+**`shape_max_size`** (int, default 1024, **≥ shape_min_size**) — Largest region a
+shape transform subdivides.
+
+```yaml
+settings:
+  shape_min_size: 4
+  shape_max_size: 512
+```
+
+**`shape_recursive`** (bool, default true) — Whether subdivision recurses.
+
+```yaml
+settings:
+  shape_recursive: true
+```
+
+**`shape_depth`** (int, default 3) — Maximum subdivision recursion depth.
+
+```yaml
+settings:
+  shape_depth: 5
+```
+
+**`key_derivation_rounds`** (int, default 10000, **≥1**) — Password-stretch iterations
+on the wide-seed path. Also accepted at component level as `kdf_rounds` in legacy
+definitions.
+
+```yaml
+settings:
+  key_derivation_rounds: 200000
+```
+
+**`seed_bytes`** (int, default 0) — Dynamic seed width. 0 = auto-sized from the PRNG;
+otherwise a power of two in [16, 1048576]. Non-zero opts into the SHAKE256 wide-seed
+path.
+
+```yaml
+settings:
+  seed_bytes: 64
+```
+
+#### 4.3.2 Container settings
+
+**`container_chunk_size`** (int, default 4096, **≥1**) — Used by generated code to
+construct the `container_t`. Not read from `EncryptionSettings` on this path.
+
+```yaml
+settings:
+  container_chunk_size: 16384
+```
+
+#### 4.3.3 Ignored settings (accepted, warned, commented out)
+
+**`chunk_size`** (int) — Archive/file-path chunking; not used by in-memory component
+calls.
+
+```yaml
+settings:
+  chunk_size: 8192
+```
+
+**`file_access_mode`** (word: `SEQUENTIAL`, `INTERLEAVED`, `RANDOM_CHUNK`,
+`PRIORITY_BASED`) — Archive access ordering; not used on the component path.
+
+```yaml
+settings:
+  file_access_mode: INTERLEAVED
+```
+
+**`parallel_threads`** (int) — Present in the struct but never read on this path.
+
+```yaml
+settings:
+  parallel_threads: 8
+```
+
+**`window_size`** (int) — Present but unread on this path.
+
+```yaml
+settings:
+  window_size: 512
+```
+
+**`stream_buffer_size`** (int) — Streaming buffer size; unread on this path.
+
+```yaml
+settings:
+  stream_buffer_size: 1048576
+```
+
+**`read_buffer_size`** (int) — File read buffer; unread on this path.
+
+```yaml
+settings:
+  read_buffer_size: 65536
+```
+
+**`preserve_timestamps`** (bool) — Archive timestamp preservation; unread here.
+
+```yaml
+settings:
+  preserve_timestamps: true
+```
+
+**`enable_avalanche_boost`** (bool) — Present but unread on this path.
+
+```yaml
+settings:
+  enable_avalanche_boost: true
+```
+
+**`delete_input_after_encryption`** (bool) — File-path behavior; unread here.
+
+```yaml
+settings:
+  delete_input_after_encryption: false
+```
+
+**`enable_3d_shapes`** (bool) — Shape flag not read on the component path.
+
+```yaml
+settings:
+  enable_3d_shapes: false
+```
+
+**`enable_adaptive_shapes`** (bool) — Shape flag not read on the component path.
+
+```yaml
+settings:
+  enable_adaptive_shapes: false
+```
+
+**`enable_adaptive_noise`** (bool) — Noise gate not read on the component path.
+
+```yaml
+settings:
+  enable_adaptive_noise: false
+```
+
+**`enable_white_noise`** (bool) — Noise gate not read on the component path.
+
+```yaml
+settings:
+  enable_white_noise: true
+```
+
+**`enable_pink_noise`** (bool) — Noise gate not read on the component path.
+
+```yaml
+settings:
+  enable_pink_noise: false
+```
+
+**`enable_brown_noise`** (bool) — Noise gate not read on the component path.
+
+```yaml
+settings:
+  enable_brown_noise: false
+```
+
+**`enable_gaussian_noise`** (bool) — Noise gate not read on the component path.
+
+```yaml
+settings:
+  enable_gaussian_noise: false
+```
+
+**`enable_impulse_noise`** (bool) — Noise gate not read on the component path.
+
+```yaml
+settings:
+  enable_impulse_noise: false
+```
+
+**`enable_quantum_noise`** (bool) — Noise gate not read on the component path.
+
+```yaml
+settings:
+  enable_quantum_noise: false
+```
+
+### 4.4 `params:`
+
+**`params`** — A list of named runtime parameters. Serialized to a canonical TLV in
+declaration order and folded into the API seed.
+
+```yaml
+params:
+  - {name: session, kind: u64, required: true}
+```
+
+**`name`** — A valid C identifier. Must be unique within the list. A param named
+`aad` of kind `bytes`/`text` becomes the AEAD associated data when the pipeline ends
+in `chacha_aead`.
+
+```yaml
+params:
+  - {name: aad, kind: bytes, default: demo-v1}
+```
+
+**`kind`** — One of `u64`, `u32`, `bool`, `text`, `bytes`. Determines the wire size
+and validation.
+
+```yaml
+params:
+  - {name: label, kind: text, default: ingest}
+```
+
+**`required`** — If true, the caller must supply the parameter; the canonical TLV
+raises if it is missing.
+
+```yaml
+params:
+  - {name: session, kind: u64, required: true}
+```
+
+**`default`** — The default value when not required. Quoted strings are unquoted for
+`text`/`bytes`.
+
+```yaml
+params:
+  - {name: label, kind: text, default: "ingest"}
+```
+
+#### 4.4.1 `kind` values
+
+**`u64`** — Eight little-endian bytes on the wire.
+
+```yaml
+params:
+  - {name: session, kind: u64, default: 0}
+```
+
+**`u32`** — Four little-endian bytes on the wire.
+
+```yaml
+params:
+  - {name: shard, kind: u32, default: 1}
+```
+
+**`bool`** — One byte, 0 or 1.
+
+```yaml
+params:
+  - {name: verbose, kind: bool, default: false}
+```
+
+**`text`** — UTF-8 bytes; default may be quoted.
+
+```yaml
+params:
+  - {name: label, kind: text, default: "ingest"}
+```
+
+**`bytes`** — Arbitrary bytes; default may be quoted.
+
+```yaml
+params:
+  - {name: aad, kind: bytes, default: "demo-v1"}
+```
+
+### 4.5 `toolchain:`
+
+**`toolchain`** — Compiler options, paths, and toolchain selection. These live here,
+not on the command line.
+
+```yaml
+toolchain:
+  select: gcc
+  std: c++20
+  opt: 2
+```
+
+**`select`** — The toolchain family: `gcc`, `clang`, `msvc`, `emscripten`, `custom`.
+
+```yaml
+toolchain:
+  select: clang
+```
+
+**`compilers`** — A map of family → `{cxx, ar}` overrides. Used for cross-compilers
+and vendor toolchains.
+
+```yaml
+toolchain:
+  select: gcc
+  compilers:
+    gcc: {cxx: aarch64-linux-gnu-g++, ar: aarch64-linux-gnu-ar}
+```
+
+**`cxx`** — The compiler executable or path for a family.
+
+```yaml
+toolchain:
+  compilers:
+    clang: {cxx: /opt/llvm/bin/clang++}
+```
+
+**`ar`** — The archiver for a family (`ar`, `llvm-ar`, `lib`, `emar`).
+
+```yaml
+toolchain:
+  compilers:
+    clang: {cxx: clang++, ar: llvm-ar}
+```
+
+**`std`** — The language standard, default `c++20`.
+
+```yaml
+toolchain:
+  std: c++20
+```
+
+**`opt`** — Optimization level: `0`, `1`, `2`, `3`, `s`. MSVC maps `2`/`3` to `/O2`,
+otherwise `/Od`.
+
+```yaml
+toolchain:
+  opt: 3
+```
+
+**`arch`** — A list of target architectures. Each produces its own output directory
+except on macOS, where several produce one universal binary.
+
+```yaml
+toolchain:
+  arch: [x86_64, arm64]
+```
+
+**`include`** — Extra include directories (`-I` / `/I`).
+
+```yaml
+toolchain:
+  include: [., third_party/include]
+```
+
+**`libpath`** — Library search directories (`-L` / `/LIBPATH`).
+
+```yaml
+toolchain:
+  libpath: [/opt/local/lib]
+```
+
+**`link`** — Libraries to link (`-l` / `.lib`). `crypto` is added automatically.
+
+```yaml
+toolchain:
+  link: [ssl, z]
+```
+
+**`define`** — Preprocessor macros (`-D` / `/D`).
+
+```yaml
+toolchain:
+  define: [GC_HARDENED=1, NDEBUG]
+```
+
+**`static_runtime`** — Boolean; adds `-static-libgcc -static-libstdc++` on gcc/clang.
+
+```yaml
+toolchain:
+  static_runtime: true
+```
+
+**`compile_flags`** — Raw flags appended to compilation.
+
+```yaml
+toolchain:
+  compile_flags: [-Wall, -Wextra, -Wpedantic]
+```
+
+**`link_flags`** — Raw flags appended to the link line. Also the mechanism for
+injecting extra `.obj`/`.o` files and whole-archive directives.
+
+```yaml
+toolchain:
+  link_flags: ["-Wl,--as-needed", "vendor/dsp_kernel.o"]
+```
+
+**`per_platform`** — A map of platform → overrides. **Recorded in `component.json`
+but not yet merged into effective flags.** Use a YAML per platform or
+`--platform`/`--arch` meanwhile.
+
+```yaml
+toolchain:
+  per_platform:
+    windows: {link: [ws2_32]}
+    macos: {arch: [x86_64, arm64]}
+```
+
+#### 4.5.1 `select` values
+
+**`gcc`** — GNU toolchain. `-shared`, `-fPIC`, `-m64/-m32/-march=native`.
+
+```yaml
+toolchain:
+  select: gcc
+  compilers: {gcc: {cxx: g++, ar: ar}}
+```
+
+**`clang`** — LLVM toolchain. `-arch` per CPU; multi-arch macOS yields a universal
+binary.
+
+```yaml
+toolchain:
+  select: clang
+  compilers: {clang: {cxx: clang++, ar: llvm-ar}}
+```
+
+**`msvc`** — Microsoft toolchain. `/LD`, `/Fe`, `/link`, `/LIBPATH`, `.lib` inputs.
+
+```yaml
+toolchain:
+  select: msvc
+  compilers: {msvc: {cxx: cl, ar: lib}}
+```
+
+**`emscripten`** — WebAssembly toolchain. `-sSIDE_MODULE=1`, `wasm32` only, platform
+label `wasm`.
+
+```yaml
+toolchain:
+  select: emscripten
+  arch: [wasm32]
+  compilers: {emscripten: {cxx: em++, ar: emar}}
+```
+
+**`custom`** — Your own compiler/archiver paths.
+
+```yaml
+toolchain:
+  select: custom
+  compilers: {custom: {cxx: /opt/tc/bin/c++, ar: /opt/tc/bin/ar}}
+```
+
+#### 4.5.2 `arch` values
+
+**`x86_64`** — 64-bit x86. `-m64` on gcc/clang Linux; `-arch x86_64` on macOS.
+
+```yaml
+toolchain:
+  arch: [x86_64]
+```
+
+**`x86`** — 32-bit x86. `-m32` on gcc/clang Linux.
+
+```yaml
+toolchain:
+  arch: [x86]
+```
+
+**`aarch64`** — 64-bit ARM (Linux naming). No flag added; point `cxx` at a cross
+compiler.
+
+```yaml
+toolchain:
+  select: gcc
+  arch: [aarch64]
+  compilers: {gcc: {cxx: aarch64-linux-gnu-g++, ar: aarch64-linux-gnu-ar}}
+```
+
+**`arm64`** — 64-bit ARM (Apple naming). `-arch arm64` on macOS.
+
+```yaml
+toolchain:
+  select: clang
+  arch: [arm64]
+outputs:
+  platform: macos
+```
+
+**`wasm32`** — WebAssembly 32-bit. Required and only valid with `emscripten`.
+
+```yaml
+toolchain:
+  select: emscripten
+  arch: [wasm32]
+```
+
+**`native`** — Host-native tuning via `-march=native` on gcc/clang Linux. Not
+portable across machines.
+
+```yaml
+toolchain:
+  arch: [native]
+```
+
+### 4.6 `outputs:`
+
+**`outputs`** — What to manufacture and where.
+
+```yaml
+outputs:
+  dir: build
+  platform: auto
+  types: [shared]
+```
+
+**`dir`** — Output root, default `build`. Overridable with `--out`.
+
+```yaml
+outputs:
+  dir: dist
+```
+
+**`platform`** — `auto`, `linux`, `macos`, `windows`. `auto` uses the host;
+Emscripten forces `wasm`.
+
+```yaml
+outputs:
+  platform: macos
+```
+
+**`types`** — The list of output types (§4.6.2). Default `[shared]`.
+
+```yaml
+outputs:
+  types: [shared, static, c_header, python]
+```
+
+**`sealed`** — Sealing options; requires the `sealed` output type.
+
+```yaml
+outputs:
+  types: [shared, sealed]
+  sealed: {key_env: GC_LIBRARY_KEY, keep_plain: false}
+```
+
+**`key_env`** — Environment variable holding the library key. Default
+`GC_LIBRARY_KEY`.
+
+```yaml
+outputs:
+  sealed: {key_env: MY_LIB_KEY}
+```
+
+**`keep_plain`** — Keep the unsealed library beside the sealed one. Default false.
+
+```yaml
+outputs:
+  sealed: {keep_plain: true}
+```
+
+#### 4.6.1 `platform` values
+
+**`auto`** — Detect the host platform.
+
+```yaml
+outputs: {platform: auto}
+```
+
+**`linux`** — Linux; produces `lib<name>.so`.
+
+```yaml
+outputs: {platform: linux}
+```
+
+**`macos`** — macOS; produces `lib<name>.dylib`, or one universal binary for several
+architectures.
+
+```yaml
+outputs: {platform: macos}
+```
+
+**`windows`** — Windows; produces `<name>.dll` and `<name>.lib`.
+
+```yaml
+outputs: {platform: windows}
+```
+
+#### 4.6.2 `types` values
+
+**`shared`** — The dynamic component. The primary product and the fusion vehicle for
+combining components.
+
+```yaml
+outputs: {types: [shared]}
+```
+
+**`static`** — A PIC static archive (`lib<name>.a` / `<name>.lib`) for linking into
+other binaries.
+
+```yaml
+outputs: {types: [static, c_header]}
+```
+
+**`c_header`** — The public C header `<name>.h` for callers.
+
+```yaml
+outputs: {types: [shared, c_header]}
+```
+
+**`python`** — Hash-pinned `ctypes` bindings `<name>.py`.
+
+```yaml
+outputs: {types: [shared, python]}
+```
+
+**`tests`** — The round-trip/throughput harness; run with `--run-tests`.
+
+```yaml
+outputs: {types: [shared, tests]}
+```
+
+**`console`** — A command-line encrypt/decrypt front-end.
+
+```yaml
+outputs: {types: [shared, console]}
+```
+
+**`fileproc`** — A file/directory/bundle processor built on the fileapi.
+
+```yaml
+outputs: {types: [shared, fileproc]}
+```
+
+**`socket`** — The encrypted-socket component and demo. Required by `socket` chain
+stages.
+
+```yaml
+outputs: {types: [shared, socket]}
+```
+
+**`app`** — An application from `application:` `main()`.
+
+```yaml
+outputs: {types: [app]}
+application:
+  name: demo_app
+  cpp: |
+    int main() { return 0; }
+```
+
+**`cmake`** — The CMake build description (always written; listing is explicit
+intent).
+
+```yaml
+outputs: {types: [shared, cmake]}
+```
+
+**`pkgconfig`** — `<name>.pc` metadata for `pkg-config`.
+
+```yaml
+outputs: {types: [shared, c_header, pkgconfig]}
+```
+
+**`sealed`** — Seal and hash-pin the library for a specific loader. Requires
+`shared`.
+
+```yaml
+outputs:
+  types: [shared, sealed]
+  sealed: {key_env: GC_LIBRARY_KEY}
+```
+
+### 4.7 `pipeline:`
+
+**`pipeline`** — The main cipher. Required in a complete definition.
+
+```yaml
+pipeline:
+  width: byte
+  ops: [shuffle, chacha_aead]
+```
+
+**`width`** — The element width (§1.2). Default `byte`.
+
+```yaml
+pipeline:
+  width: word32
+  ops: [word_mix, chacha_aead]
+```
+
+**`modes`** — The `BitModeList` for mode operations (§1.3).
+
+```yaml
+pipeline:
+  width: word32
+  modes: [byte, word16, word32]
+  ops: [push_mode, word_mix, pop_mode, chacha_aead]
+```
+
+**`ops`** — The ordered operation list. Forms in §3.2; per-op parameters in §3.10.
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - shuffle: {passes: 3}
+    - diffuse: {rounds: 12}
+    - chacha_aead
+```
+
+**`op`** — The explicit operation-name token inside an op map (§3.2).
+
+```yaml
+pipeline:
+  width: byte
+  ops:
+    - {op: shuffle, passes: 4}
+    - chacha_aead
+```
+
+### 4.8 `ciphers:`
+
+**`ciphers`** — A map of named member ciphers. Each becomes a `<name>_t` alias and a
+settings function inheriting the component settings.
+
+```yaml
+ciphers:
+  fast:
+    pipeline: {width: byte, ops: [shuffle, mix]}
+```
+
+**`settings`** (inside a cipher) — Per-cipher setting overrides.
+
+```yaml
+ciphers:
+  fast:
+    settings: {shuffle_passes: 1}
+    pipeline: {width: byte, ops: [shuffle, mix]}
+```
+
+**`pipeline`** (inside a cipher) — The member's pipeline. Terminal and growth stages
+are forbidden in pool members.
+
+```yaml
+ciphers:
+  deep:
+    pipeline: {width: word16, ops: [arith_add, arith_mul]}
+```
+
+### 4.9 `pools:`
+
+**`pools`** — A map of named pools. A pool is a separate generated API
+(`<p>_pool_encrypt/decrypt`), not a pipeline stage.
+
+```yaml
+ciphers:
+  fast: {pipeline: {width: byte, ops: [shuffle, mix]}}
+pools:
+  primary:
+    members: [fast]
+    run: [1, 2]
+```
+
+**`selection`** — The member-selection policy (§4.9.1).
+
+```yaml
+pools:
+  primary:
+    selection: weighted_random
+    members: [fast]
+```
+
+**`rotation`** — The visit-order policy (§4.9.2).
+
+```yaml
+pools:
+  primary:
+    rotation: ping_pong
+    members: [fast]
+```
+
+**`traversal`** — The traversal policy (§4.9.3). Anything other than
+`select_one_leaf` requires `selection: random`.
+
+```yaml
+pools:
+  primary:
+    selection: random
+    traversal: depth_first
+    members: [fast]
+```
+
+**`phase`** — Only `at_leaf` is supported (cipher leaves).
+
+```yaml
+pools:
+  primary:
+    phase: at_leaf
+    members: [fast]
+```
+
+**`scope`** — `per_message` or `per_round` (§4.9.4).
+
+```yaml
+pools:
+  primary:
+    scope: per_round
+    run: [1, 1]
+    members: [fast]
+```
+
+**`run`** — `[min, max]` run-length range, min ≥ 1, max ≥ min.
+
+```yaml
+pools:
+  primary:
+    run: [1, 4]
+    members: [fast]
+```
+
+**`members`** — Cipher names, or `{cipher, weight}` maps. Must reference declared
+ciphers.
+
+```yaml
+pools:
+  primary:
+    members: [{cipher: fast, weight: 1}]
+```
+
+**`cipher`** — The member cipher name inside a member map.
+
+```yaml
+pools:
+  primary:
+    members: [{cipher: fast}]
+```
+
+**`weight`** — A positive `uint32` weight inside a member map.
+
+```yaml
+pools:
+  primary:
+    selection: weighted_random
+    members: [{cipher: fast, weight: 5}]
+```
+
+**`weights`** — An alternative to per-member weights: one positive `uint32` per
+member, in order.
+
+```yaml
+pools:
+  primary:
+    selection: weighted_random
+    members: [fast]
+    weights: [5]
+```
+
+**`sequence`** — Zero-based member indexes for `selection: sequence`.
+
+```yaml
+pools:
+  primary:
+    selection: sequence
+    sequence: [0, 0]
+    members: [fast]
+```
+
+#### 4.9.1 `selection` values
+
+**`random`** — Uniform random member each step.
+
+```yaml
+pools:
+  primary: {selection: random, members: [fast]}
+```
+
+**`round_robin`** — Visit members in rotated order, cycling.
+
+```yaml
+pools:
+  primary: {selection: round_robin, members: [fast]}
+```
+
+**`shuffle_cycle`** — Shuffle the order once, then cycle through it.
+
+```yaml
+pools:
+  primary: {selection: shuffle_cycle, members: [fast]}
+```
+
+**`weighted_random`** — Draw proportional to weights; requires one weight per member.
+
+```yaml
+pools:
+  primary:
+    selection: weighted_random
+    members: [{cipher: fast, weight: 1}]
+```
+
+**`sequence`** — Walk the explicit `sequence` index list.
+
+```yaml
+pools:
+  primary: {selection: sequence, sequence: [0], members: [fast]}
+```
+
+#### 4.9.2 `rotation` values
+
+**`forward`** — Visit in declaration order.
+
+```yaml
+pools:
+  primary: {rotation: forward, members: [fast]}
+```
+
+**`reverse`** — Visit in reverse declaration order.
+
+```yaml
+pools:
+  primary: {rotation: reverse, members: [fast]}
+```
+
+**`ping_pong`** — Forward then back.
+
+```yaml
+pools:
+  primary: {rotation: ping_pong, members: [fast]}
+```
+
+**`random_permutation`** — Shuffle the visit order.
+
+```yaml
+pools:
+  primary: {rotation: random_permutation, members: [fast]}
+```
+
+#### 4.9.3 `traversal` values
+
+**`select_one_leaf`** — Select a single member per step. The default and the only
+value compatible with non-`random` selection.
+
+```yaml
+pools:
+  primary: {traversal: select_one_leaf, members: [fast]}
+```
+
+**`all_leaves`** — Visit all leaves; requires `selection: random`.
+
+```yaml
+pools:
+  primary: {selection: random, traversal: all_leaves, members: [fast]}
+```
+
+**`depth_first`** — Depth-first traversal; requires `selection: random`.
+
+```yaml
+pools:
+  primary: {selection: random, traversal: depth_first, members: [fast]}
+```
+
+**`breadth_first`** — Breadth-first traversal; requires `selection: random`.
+
+```yaml
+pools:
+  primary: {selection: random, traversal: breadth_first, members: [fast]}
+```
+
+#### 4.9.4 `scope` values
+
+**`per_message`** — Draw a run length in `[min,max]` per message.
+
+```yaml
+pools:
+  primary: {scope: per_message, run: [1, 4], members: [fast]}
+```
+
+**`per_round`** — Force a run of 1 each round.
+
+```yaml
+pools:
+  primary: {scope: per_round, run: [1, 1], members: [fast]}
+```
+
+### 4.10 `adapters:`
+
+**`adapters`** — Python `BaseAdapter` extensions, applied only when named here.
+Unknown names are hard errors.
+
+```yaml
+adapters:
+  - {use: hardened, options: {level: max}}
+```
+
+**`use`** — The adapter name. Discovered from `--ext-path`, or `extensions/` beside
+the input, the cwd, or the tool.
+
+```yaml
+adapters:
+  - {use: hardened}
+```
+
+**`options`** — A string map passed to the adapter's `configure(options)`.
+
+```yaml
+adapters:
+  - {use: hardened, options: {level: max, region: eu}}
+```
+
+### 4.11 `extensions:`
+
+**`extensions`** — C++ extensions compiled into the component, implementing the
+abstract `IExtension` interface inside `namespace <name>_ext`.
+
+```yaml
+extensions:
+  - name: tap
+    cpp: |
+      struct Tap : IExtension {
+        const char* ext_name() const override { return "tap"; }
+      };
+      IExtension* tap_create() { return new Tap; }
+```
+
+**`name`** — A valid C identifier; must be unique. Referenced by `extends` chain
+stages.
+
+```yaml
+extensions:
+  - name: counter
+    cpp: |
+      struct Counter : IExtension {
+        const char* ext_name() const override { return "counter"; }
+      };
+      IExtension* counter_create() { return new Counter; }
+```
+
+**`cpp`** — The verbatim C++ block. Must define a class implementing `IExtension` and
+a factory returning `IExtension*`.
+
+```yaml
+extensions:
+  - name: obs
+    cpp: |
+      struct Obs : IExtension {
+        const char* ext_name() const override { return "obs"; }
+        void on_cipher(const bytes& d, bool fwd) override { (void)d; (void)fwd; }
+      };
+      IExtension* obs_create() { return new Obs; }
+```
+
+**`headers`** — Extra header filenames arranged into the output `include/`.
+
+```yaml
+extensions:
+  - name: tap
+    headers: [tap_extra.hpp]
+    cpp: |
+      struct Tap : IExtension {
+        const char* ext_name() const override { return "tap"; }
+      };
+      IExtension* tap_create() { return new Tap; }
+```
+
+**`init`** — The factory function name; defaults to `<name>_create`.
+
+```yaml
+extensions:
+  - name: tap
+    init: make_tap
+    cpp: |
+      struct Tap : IExtension {
+        const char* ext_name() const override { return "tap"; }
+      };
+      IExtension* make_tap() { return new Tap; }
+```
+
+#### 4.11.1 `IExtension` methods
+
+**`ext_name()`** — Pure virtual; returns the extension's name. Used by
+`<p>_ext_name` and by `extends` stage lookup.
+
+```yaml
+extensions:
+  - name: named
+    cpp: |
+      struct Named : IExtension {
+        const char* ext_name() const override { return "named"; }
+      };
+      IExtension* named_create() { return new Named; }
+```
+
+**`on_attach(ComponentAPI&)`** — Called at handle creation. Store the API pointer for
+later hooks.
+
+```yaml
+extensions:
+  - name: attached
+    cpp: |
+      struct Attached : IExtension {
+        ComponentAPI* api_ = nullptr;
+        const char* ext_name() const override { return "attached"; }
+        void on_attach(ComponentAPI& api) override { api_ = &api; }
+      };
+      IExtension* attached_create() { return new Attached; }
+```
+
+**`on_plain(bytes&, bool)`** — Plaintext side: before encrypt, after decrypt. **Must be
+reversible or read-only** for round-trips to survive.
+
+```yaml
+extensions:
+  - name: plainobs
+    cpp: |
+      struct PlainObs : IExtension {
+        const char* ext_name() const override { return "plainobs"; }
+        void on_plain(bytes& d, bool fwd) override { (void)d; (void)fwd; }
+      };
+      IExtension* plainobs_create() { return new PlainObs; }
+```
+
+**`on_cipher(const bytes&, bool)`** — Ciphertext observation; const, so it cannot
+alter the ciphertext.
+
+```yaml
+extensions:
+  - name: ctobs
+    cpp: |
+      struct CtObs : IExtension {
+        const char* ext_name() const override { return "ctobs"; }
+        void on_cipher(const bytes& d, bool fwd) override { (void)d; (void)fwd; }
+      };
+      IExtension* ctobs_create() { return new CtObs; }
+```
+
+**`on_container(container_t&, bool)`** — Container surface, invoked by an `extends`
+stage with `apply: container`.
+
+```yaml
+extensions:
+  - name: cont
+    cpp: |
+      struct Cont : IExtension {
+        const char* ext_name() const override { return "cont"; }
+        void on_container(gc::container_t& d, bool fwd) override { (void)d; (void)fwd; }
+      };
+      IExtension* cont_create() { return new Cont; }
+```
+
+**`on_input(bytes&)`** — Generalized data input, invoked by an `extends` source stage
+with `apply: input`.
+
+```yaml
+extensions:
+  - name: src
+    cpp: |
+      struct Src : IExtension {
+        const char* ext_name() const override { return "src"; }
+        void on_input(bytes& in) override { (void)in; }
+      };
+      IExtension* src_create() { return new Src; }
+```
+
+**`on_output(bytes&)`** — Generalized data output, invoked by an `extends` sink stage
+with `apply: output`.
+
+```yaml
+extensions:
+  - name: sink
+    cpp: |
+      struct Sink : IExtension {
+        const char* ext_name() const override { return "sink"; }
+        void on_output(bytes& out) override { (void)out; }
+      };
+      IExtension* sink_create() { return new Sink; }
+```
+
+**`on_frame(bytes&, bool)`** — Socket frame tap, invoked by a `socket` chain stage.
+
+```yaml
+extensions:
+  - name: frametap
+    cpp: |
+      struct FrameTap : IExtension {
+        const char* ext_name() const override { return "frametap"; }
+        void on_frame(bytes& f, bool outbound) override { (void)f; (void)outbound; }
+      };
+      IExtension* frametap_create() { return new FrameTap; }
+```
+
+**`on_file(const std::string&, bytes&, bool)`** — File tap, invoked by a `file` chain
+stage.
+
+```yaml
+extensions:
+  - name: filetap
+    cpp: |
+      struct FileTap : IExtension {
+        const char* ext_name() const override { return "filetap"; }
+        void on_file(const std::string& p, bytes& d, bool fwd) override {
+          (void)p; (void)d; (void)fwd;
+        }
+      };
+      IExtension* filetap_create() { return new FileTap; }
+```
+
+**`on_event(const char*, const uint8_t*, size_t)`** — Generic event tap.
+
+```yaml
+extensions:
+  - name: evt
+    cpp: |
+      struct Evt : IExtension {
+        const char* ext_name() const override { return "evt"; }
+        void on_event(const char* n, const uint8_t* p, size_t len) override {
+          (void)n; (void)p; (void)len;
+        }
+      };
+      IExtension* evt_create() { return new Evt; }
+```
+
+### 4.12 `process:`
+
+**`process`** — The process-chain section.
+
+```yaml
+process:
+  chains: []
+```
+
+**`chains`** — A list of chains. Each compiles to `chain_run_<i>`, reachable via
+`<p>_chain_run`.
+
+```yaml
+process:
+  chains:
+    - name: passthrough
+      stages:
+        - {type: pipeline, direction: encrypt}
+```
+
+**`name`** (chain) — A valid C identifier; must be unique. Reported by
+`<p>_chain_name`.
+
+```yaml
+process:
+  chains:
+    - name: ingest
+      stages: [{type: stdout}]
+```
+
+**`stages`** — The ordered stage list. Must be non-empty.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages:
+        - {type: buffer, flush: 64}
+        - {type: pipeline, direction: encrypt}
+```
+
+**`type`** — The stage kind (§4.12.1).
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: stdout}]
+```
+
+#### 4.12.1 `type` values
+
+**`extends`** — The generalized extension stage: source, filter, or sink depending on
+`apply` and position.
+
+```yaml
+extensions:
+  - name: tap
+    cpp: |
+      struct Tap : IExtension {
+        const char* ext_name() const override { return "tap"; }
+        void on_input(bytes& in) override { (void)in; }
+      };
+      IExtension* tap_create() { return new Tap; }
+process:
+  chains:
+    - name: c
+      stages:
+        - {type: extends, name: tap, apply: input}
+        - {type: pipeline, direction: encrypt}
+```
+
+**`stdin`** — A source that reads all of standard input. Must be the first stage.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages:
+        - {type: stdin}
+        - {type: pipeline, direction: encrypt}
+        - {type: stdout}
+```
+
+**`buffer`** — Accumulates into a `container_t`; emits and resets when
+`total_bytes ≥ flush`, otherwise produces nothing this call.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages:
+        - {type: buffer, chunk: 4096, width: byte, flush: 256}
+        - {type: pipeline, direction: encrypt}
+```
+
+**`pipeline`** — Runs `core::transform` in the given direction.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: pipeline, direction: decrypt}]
+```
+
+**`pool`** — Runs a named pool.
+
+```yaml
+ciphers:
+  fast: {pipeline: {width: byte, ops: [shuffle, mix]}}
+pools:
+  primary: {members: [fast], run: [1, 2]}
+process:
+  chains:
+    - name: c
+      stages: [{type: pool, pool: primary, rounds: 2, seed: 7, direction: encrypt}]
+```
+
+**`socket`** — Lazily connects using the handle's credentials and sends. Requires the
+`socket` output type.
+
+```yaml
+outputs: {types: [shared, socket]}
+process:
+  chains:
+    - name: c
+      stages:
+        - {type: pipeline, direction: encrypt}
+        - {type: socket, host: 127.0.0.1, port: 9443}
+```
+
+**`file`** — Reads or writes a file.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages:
+        - {type: file, path: inbox.bin, direction: read}
+        - {type: pipeline, direction: decrypt}
+```
+
+**`stdout`** — Writes to standard output and clears the working buffer.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: stdout}]
+```
+
+**`callback`** — Invokes the sink registered with `<p>_set_sink`.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages:
+        - {type: pipeline, direction: encrypt}
+        - {type: callback}
+```
+
+#### 4.12.2 Stage option tokens
+
+**`name`** (extends stage) — The extension to invoke; must reference a declared
+extension.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: extends, name: tap, apply: plain}]
+```
+
+**`apply`** — Which extension surface to invoke: `input`, `plain`, `cipher`,
+`container`, `output`.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: extends, name: tap, apply: container}]
+```
+
+**`chunk`** (buffer) — Container chunk size; defaults to `core::kContainerChunk`.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: buffer, chunk: 8192}]
+```
+
+**`width`** (buffer) — Container element width; defaults to the pipeline width.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: buffer, width: word16}]
+```
+
+**`flush`** (buffer) — Byte threshold for emission; 0 flushes every call.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: buffer, flush: 0}]
+```
+
+**`direction`** (pipeline/pool) — `encrypt` or `decrypt`.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: pipeline, direction: encrypt}]
+```
+
+**`pool`** (pool stage) — The pool name; must reference a declared pool.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: pool, pool: primary}]
+```
+
+**`rounds`** (pool stage) — Round count; defaults to the pool's `run` minimum.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: pool, pool: primary, rounds: 3}]
+```
+
+**`seed`** (pool stage) — Schedule seed; defaults to 0.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: pool, pool: primary, seed: 42}]
+```
+
+**`host`** (socket) — The peer host.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: socket, host: 10.0.0.5, port: 9443}]
+```
+
+**`port`** (socket) — The peer port.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: socket, host: 127.0.0.1, port: 9443}]
+```
+
+**`path`** (file) — The file path.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: file, path: out.bin, direction: write}]
+```
+
+**`direction`** (file) — `read` or `write`.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: file, path: in.bin, direction: read}]
+```
+
+#### 4.12.3 `apply` values
+
+**`input`** — Invoke `on_input`; as the first stage this makes the chain a source.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: extends, name: tap, apply: input}]
+```
+
+**`plain`** — Invoke `on_plain` on the working buffer.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: extends, name: tap, apply: plain}]
+```
+
+**`cipher`** — Invoke `on_cipher` (observation only).
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: extends, name: tap, apply: cipher}]
+```
+
+**`container`** — Build a container, invoke `on_container`, read the bytes back.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: extends, name: tap, apply: container}]
+```
+
+**`output`** — Invoke `on_output`; as the last stage this makes the chain a sink.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: extends, name: tap, apply: output}]
+```
+
+### 4.13 `routines:`
+
+**`routines`** — Exported entry points bound to chains. Each exports
+`<prefix>_<name>` with the same shape as `encrypt`.
+
+```yaml
+process:
+  chains:
+    - name: c
+      stages: [{type: pipeline, direction: encrypt}]
+routines:
+  - {name: stream, chain: c, returns: bytes, args: [{name: input, kind: bytes}]}
+```
+
+**`name`** (routine) — A valid C identifier; becomes the exported symbol suffix.
+
+```yaml
+routines:
+  - {name: ingest_stream, chain: c, returns: bytes, args: [{name: input, kind: bytes}]}
+```
+
+**`chain`** — The chain to bind; must reference a declared chain.
+
+```yaml
+routines:
+  - {name: stream, chain: c, returns: bytes, args: [{name: input, kind: bytes}]}
+```
+
+**`returns`** — Must be `bytes`. Scalar returns are not supported; use `params`.
+
+```yaml
+routines:
+  - {name: stream, chain: c, returns: bytes, args: [{name: input, kind: bytes}]}
+```
+
+**`args`** — Exactly one `bytes` input. Additional scalar inputs travel via
+`params`.
+
+```yaml
+routines:
+  - {name: stream, chain: c, returns: bytes, args: [{name: input, kind: bytes}]}
+```
+
+### 4.14 `application:`
+
+**`application`** — Supplies `main()` for the `app` output type.
+
+```yaml
+outputs: {types: [app]}
+application:
+  name: demo_app
+  cpp: |
+    int main() { return 0; }
+```
+
+**`name`** (application) — The executable name; defaults to `<component>_app`.
+
+```yaml
+application:
+  name: ingest_node
+  cpp: |
+    int main() { return 0; }
+```
+
+**`cpp`** (application) — The `main()` source. `core::` and `ext::` are in scope and
+extension blocks are included.
+
+```yaml
+application:
+  name: demo_app
+  cpp: |
+    #include <cstdio>
+    int main() {
+      core::creds k;
+      core::bytes msg{'h','i'};
+      auto ct = core::transform(k, msg, true);
+      auto pt = core::transform(k, ct, false);
+      std::printf("round trip: %s\n", pt == msg ? "ok" : "FAIL");
+      return 0;
+    }
+```
+
+### 4.15 `declares:`
+
+**`declares`** — A list of verbatim C++ lines injected at global scope into the core
+header, before the core namespace. Legacy compatibility; use for includes that must
+precede the namespace.
+
+```yaml
+declares:
+  - '#include <cstdio>'
+  - '#include <cstdint>'
+```
+
+---
+
+## 5. Production workflows
+
+### 5.1 Emit, lint, build
+
+```bash
+python tools/gcgen.py --fix-header genetic_cipher.hpp        # once
+python tools/gcgen.py --input cipher.yaml --include .        # emit + describe
+python tools/gcgen.py --input cipher.yaml --include . --lint --log lint.log
+python tools/gcgen.py --input cipher.yaml --include . --build --run-tests
+```
+
+### 5.2 Multi-architecture
+
+```bash
+python tools/gcgen.py --input cipher.yaml --include . --platform macos \
+       --arch x86_64 --arch arm64 --build
+# → build/<name>/macos-universal/  (one universal binary)
+```
+
+### 5.3 Sealing
+
+```bash
+export GC_LIBRARY_KEY="a-long-random-secret"
+python tools/gcgen.py --input cipher.yaml --include . --build
+# → <lib>.gcs + tailored, hash-pinned loader
+```
+
+### 5.4 Combining components
+
+Build one component as `static` + `c_header`, then link it into another's `shared`
+library. Give each a distinct `component.name` and `abi.prefix`.
+
+```yaml
+component: {name: beta, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: beta}
+toolchain:
+  select: gcc
+  include: [build/alpha/linux-x86_64]
+  libpath: [build/alpha/linux-x86_64]
+  link: [alpha]
+pipeline:
+  width: byte
+  ops: [mix, chacha_aead]
+outputs: {types: [shared, c_header, python]}
+```
+
+Whole-archive and raw-object injection use `link_flags`:
+
+```yaml
+toolchain:
+  link_flags: ["-Wl,--whole-archive", "-Lbuild/alpha/linux-x86_64", "-la", "-Wl,--no-whole-archive"]
+```
+
+### 5.5 Consuming a component
+
+**C++ (loader):**
 
 ```cpp
-gc::GeneticCipher<gc::BitMode::BYTE,
-    gc::Scatter<>, gc::Diffuse<>, gc::TransformChaCha20Poly1305<>> c;
-std::array<uint8_t,32> key{};
-c.set_chacha20_poly1305_key(key);
-c.set_chacha20_poly1305_aad(aad_bytes);   // must match on decrypt
-```
-
-ChaCha padding happens **before** the operations run; the original count is recorded in the frame; trimming is delayed until every inverse has completed. `decrypt_container` opens the envelope **before** running the inverse pipeline.
-
-PQC requires an ML-KEM-1024 keypair via `set_pqc_keypair` / `set_pqc_public_key` / `set_pqc_private_key`.
-
-> **Neither terminal stage can coexist with `stealth_growth`.** The validator rejects that combination.
-
----
-
-## 12. Pools, ciphers, and composition
-
-### 12.1 Declaring a cipher
-
-```
-cipher drift
-    settings
-        shuffle_passes 4
-    pipeline
-        width nibble
-        modes 1 2 4
-        shuffle
-        mix
-```
-
-A `cipher` is a complete `GeneticCipherT` instantiation. It may override any setting; its pipeline is independent of the top-level pipeline. The emitter produces `using drift_t = gc::GeneticCipherT<...>;` and `drift_settings()`.
-
-### 12.2 Declaring a pool and choosing its execution policy
-
-A pool is a list of named cipher leaves. The original form remains supported and retains its legacy behavior:
-
-```gc
-pool dusk
-    run 2 6
-    member drift
-    member weave
-```
-
-The caller supplies `rounds` and `seed` to `gc_pool_encrypt` / `gc_pool_decrypt`. The generated scheduler derives a deterministic schedule from the pool seed, round count, run bounds, policy values, sequence, and weights. The schedule does not depend on plaintext or ciphertext. Encryption executes the schedule forward; decryption regenerates the same schedule and executes its steps in reverse. Each scheduled application receives a distinct round/member key context.
-
-#### Pool directives
-
-| Directive | Accepted values / form | Behavior |
-|---|---|---|
-| `selection` | `random`, `round_robin`, `shuffle_cycle`, `weighted_random`, `sequence` | Selects a member for each scheduled run. Default: `random`. |
-| `rotation` | `forward`, `reverse`, `ping_pong`, `random_permutation` | Controls the member order used by round-robin, cycle, and all-leaf scheduling. Default: `forward`. |
-| `traversal` | `select_one_leaf`, `all_leaves`, `depth_first`, `breadth_first` | `select_one_leaf` uses the selection policy. The other values visit the flat member list in its scheduled order. Default: `select_one_leaf`. |
-| `phase` | `at_leaf` | The only phase supported by the current flat pool generator. Default: `at_leaf`. |
-| `scope` | `per_message`, `per_round` | `per_message` uses the configured run range; `per_round` schedules one member application per round. Default: `per_message`. |
-| `run` | `run <min> <max>` | Inclusive range for consecutive applications of the selected member. Both values must be positive and `max >= min`. |
-| `sequence` | `sequence <index> [index ...]` | Explicit zero-based member indexes; required with `selection sequence`. |
-| `weights` | `weights <positive-int> [positive-int ...]` | One positive weight per member; required with `selection weighted_random`. |
-| `member` | `member <cipher> [weight <positive-int>]` | Adds a cipher leaf. Optional inline weights must be supplied consistently for every member if using this form. |
-
-Member indexes are zero-based and follow declaration order. The number of weights must equal the number of members. Sequence indexes must be within the member list. The compiler validates these conditions before code generation.
-
-#### Selection examples
-
-Random selection is the default. A round-robin pool visits each member in order, wrapping when it reaches the end:
-
-```gc
-pool rotating
-    selection round_robin
-    rotation forward
-    traversal select_one_leaf
-    scope per_message
-    run 1 2
-    member drift
-    member weave
-    member fold
-```
-
-A weighted pool chooses members proportionally to their positive integer weights:
-
-```gc
-pool weighted
-    selection weighted_random
-    traversal select_one_leaf
-    scope per_message
-    run 1 3
-    member cipher_a weight 1
-    member cipher_b weight 5
-    member cipher_c weight 10
-```
-
-The equivalent separate weight-list form is:
-
-```gc
-pool weighted
-    selection weighted_random
-    weights 1 5 10
-    member cipher_a
-    member cipher_b
-    member cipher_c
-```
-
-An explicit sequence repeatedly follows the listed member indexes:
-
-```gc
-pool ordered
-    selection sequence
-    sequence 2 0 1 1
-    run 1 1
-    member cipher_a
-    member cipher_b
-    member cipher_c
-```
-
-To visit all configured members rather than select one, use an all-leaf traversal. `rotation` determines the visit order:
-
-```gc
-pool reverse_all
-    traversal all_leaves
-    rotation reverse
-    run 1 1
-    member cipher_a
-    member cipher_b
-    member cipher_c
-```
-
-`ping_pong` builds a forward-then-reverse order (without repeating the endpoints); `random_permutation` shuffles the member order deterministically from the supplied seed. `shuffle_cycle` selects from a shuffled cycle. The generated schedule is reproducible when the same pool, seed, rounds, and configuration are used.
-
-#### Compatibility and current limitations
-
-- Existing pool blocks containing only `run` and `member` remain valid. The defaults are `selection random`, `rotation forward`, `traversal select_one_leaf`, `phase at_leaf`, and `scope per_message`.
-- The `.gc` pool representation currently accepts **cipher leaves only**. `member <pool-name>` is not supported; nested pool graphs are not generated.
-- `depth_first` and `breadth_first` are accepted traversal names, but with a flat list of cipher leaves they currently behave as ordered all-leaf traversal. They do not imply recursive tree traversal.
-- `phase on_descent`, `on_return`, and `descent_and_return` are recognized as names but rejected during validation because the generated `.gc` pool has no nested pool nodes. Use `phase at_leaf`.
-- `scope per_chunk` and `continuous` are recognized as names but rejected during validation because the generated C ABI does not persist schedule state across calls. Use `per_message` or `per_round`.
-- All-leaf traversal uses `rotation` to order members. The compiler rejects combining an all-leaf traversal with a non-default `selection` policy.
-- `selection sequence` requires a `sequence` directive. `weights` are valid only with `selection weighted_random`; the weight count must match the member count and every weight must be positive.
-
-These checks are deliberate: unsupported nested traversal and persistent scheduling are rejected rather than silently approximated.
-
-A `seed` line inside a pool block is warned and ignored. The seed is a runtime argument to `gc_pool_encrypt` / `gc_pool_decrypt`, not a compile-time pool property.
-
-### 12.3 Referencing a pool or cipher
-
-Inside `pipeline`, a `pool <name>` or `cipher <name>` line would split the pipeline into stages. **However, the current `gcgen.cpp` does not implement stage splitting**: the parser accepts the line as an operation node, but `pool` and `cipher` are not in the registry, so validation rejects them. Until stage splitting lands, compose via pools and the `gc_pool_*` ABI (§15), not via in-pipeline references.
-
-> **Practical rule.** Declare `cipher` and `pool` blocks, and drive pools through `gc_pool_encrypt` / `gc_pool_decrypt`. Do not put `pool <name>` or `cipher <name>` lines inside a `pipeline` block with the current generator.
-
-### 12.4 Width compatibility
-
-Pool member widths must divide the pool container width. `drift` declares `nibble` inside a `byte` container: `8 % 4 == 0`, so `reinterpret_width` re-views it legally and an RAII guard restores byte width afterwards.
-
-The validator rejects non-divisible pairs:
-
-```
-pool 'dusk' member 'drift': width 3 cannot re-view 8
-    (reinterpret_width requires divisibility)
-```
-
-### 12.5 Nested ciphers do not work as template operations
-
-In the shipped header a `GeneticCipher<...>` in the operation pack matches nothing in `apply_operation_impl` and falls through silently. **Composition lives in the emitted core** — that is what `gc_pool_t` is for. The pool machinery (`gc_pool_t`) is emitted by gcgen as a self-contained template, not by the header.
-
----
-
-## 13. Settings reference
-
-Most `EncryptionSettings` fields are declared and never read. gcgen **warns and emits them as comments** rather than pretending they work. The settings table in `gcgen.cpp` classifies each key as `live`, `container`, or `ignored`.
-
-### 13.1 Live — read by the header on the component path
-
-| Setting | Consumed by | Effect |
-|---|---|---|
-| `scatter_passes` | `Scatter<G>` | Number of full permutations |
-| `shuffle_passes` | `Shuffle<G>` | Number of Fisher-Yates passes |
-| `diffusion_rounds` | `Diffuse<G>` | Number of neighbour-feedback rounds |
-| `noise_level` | `Noise*` tags | Base flip probability |
-| `enable_rotation` | `Rotate<G>` | Whether rotation runs |
-| `enable_flip` | `Flip<G>` | Whether reversal runs |
-| `minimum_encrypted_size` | Terminal AEAD | Padding target |
-| `shape_coverage` | `ShapeTransform` subclasses | Grid coverage fraction (`shape_distribution.coverage_percentage`) |
-| `shape_subdivision` | `ShapeTransform` subclasses | Subdivision fraction (`shape_distribution.subdivision_percentage`) |
-| `shape_min_size` | `ShapeTransform` subclasses | Minimum block size (`shape_distribution.min_subdivision_size`) |
-| `shape_max_size` | `ShapeTransform` subclasses | Maximum block size (`shape_distribution.max_subdivision_size`) |
-| `shape_recursive` | `ShapeTransform` subclasses | Recursion toggle (`shape_distribution.recursive_subdivisions`) |
-| `shape_depth` | `ShapeTransform` subclasses | Recursion depth (`shape_distribution.recursion_depth`) |
-| `key_derivation_rounds` | wide-seed keying | KDF iterations (≥ 1) |
-| `seed_bytes` | wide-seed keying | Seed width; 0 = auto, else power of two 16–1048576 |
-
-### 13.2 Container — used by the generated code to build the container
-
-| Setting | Effect |
-|---|---|
-| `container_chunk_size` | Container chunk size; becomes `kContainerChunk`; defaults to 4096 |
-
-### 13.3 Ignored — accepted but not read; warned and commented
-
-| Setting | Why inert |
-|---|---|
-| `chunk_size` | Archive/file-path only |
-| `file_access_mode` | Archive/file-path only |
-| `parallel_threads` | Not read by the header on the component path |
-| `window_size` | Never read |
-| `stream_buffer_size` | Never read |
-| `read_buffer_size` | Never read |
-| `preserve_timestamps` | Never read |
-| `enable_avalanche_boost` | Never read |
-| `delete_input_after_encryption` | Never read |
-| `enable_3d_shapes` | Never read |
-| `enable_adaptive_shapes` | Never read |
-| `enable_adaptive_noise` | Never read |
-| `enable_white_noise` … `enable_quantum_noise` | The noise **tags** select behaviour, not these flags |
-
-> **Two traps.** `parallel_threads` looks like a performance knob but sets the block size in `apply_parallel_diffuse` in the header — yet the current `gcgen.cpp` table classifies it `ignored` on the component path. Either way, do not rely on it. `container_chunk_size` is `container`, not inert: it becomes `kContainerChunk`.
-
-> **There is no separate "diffuse modifier"** beyond `rounds` and the grain list — the header exposes nothing else for that operation.
-
-### 13.4 Per-op parameters consumed by the emitter
-
-| Op | Parameter | Maps to |
-|---|---|---|
-| `diffuse` | `rounds` | `settings().diffusion_rounds` |
-| `scatter` | `passes` | `settings().scatter_passes` |
-| `shuffle` | `passes` | `settings().shuffle_passes` |
-| `noise_*` | `level` | `settings().noise_level` |
-| `stealth_growth` | `percent` | `StealthGrowth<percent>` |
-
-If two stages set the same global setting to different values, gcgen warns and the last wins. Any other `key value` pair under an op is accepted by the parser but ignored by the emitter.
-
----
-
-## 14. Runtime parameters
-
-The header has no nonce input. A runtime value enters by being folded into the API seed via `api_seed()` — see §18. This is key diversification, not an AEAD nonce — it changes the whole keystream. The decryptor must supply the identical parameter block.
-
-### 14.1 Declaration
-
-```
-params
-    seed   u64 required
-    rounds u64 default 12
-    label  text default ""
-    nonce  u64 default 0
-    aad    bytes default ""
-```
-
-### 14.2 Kinds
-
-| Kind | Size | Notes |
-|---|---|---|
-| `u64` | 8 bytes | |
-| `u32` | 4 bytes | |
-| `bool` | 1 byte | |
-| `text` | variable | UTF-8 |
-| `bytes` | variable | Raw |
-
-### 14.3 Wire format
-
-A TLV blob, little-endian: `[u32 index][u32 len][bytes]`. Missing entries take their default; unknown indices are rejected; missing required entries throw. `canonical_params` re-emits entries in declaration order, so the same logical inputs always produce the same blob.
-
-### 14.4 AAD parameter
-
-If the pipeline contains `chacha_aead`, a parameter named `aad` of kind `bytes` or `text` is special: its value is passed to `set_chacha20_poly1305_aad` inside `apply_keys`. The emitter records `kAadIndex` for this. Declare it at any index; the generator finds it by name.
-
-### 14.5 Socket target note
-
-The `socket` target is emitted as a library header plus a demo executable. Credentials and parameters are supplied through the generated socket API; see §20.3.
-
----
-
-## 15. C ABI reference (v2)
-
-All symbols are `extern "C"`. Windows uses `__declspec(dllexport)`; elsewhere `visibility("default")`.
-
-### 15.1 Object model
-
-Unlike the previous manual's flat `gc_encrypt(pw, ep, in, …)` signatures, the current ABI is **object-based**:
-
-| Symbol | Signature | Notes |
-|---|---|---|
-| `gc_abi_version` | `uint32_t(void)` | Always 2 |
-| `gc_component_name` | `const char*(void)` | |
-| `gc_component_version` | `const char*(void)` | |
-| `gc_prng_name` | `const char*(void)` | Reports the selected PRNG |
-| `gc_width_bits` | `uint64_t(void)` | Element width |
-| `gc_stage_count` | `uint64_t(void)` | `pipeline_t::operation_count` |
-| `gc_params_schema` | `const char*(void)` | JSON schema |
-| `gc_last_error` | `const char*(void)` | Thread-local |
-| `gc_cipher_create` | `void*(void)` | Allocate a cipher object |
-| `gc_cipher_destroy` | `void(void*)` | Zero credentials, free |
-| `gc_set_password` | `int(void*, const uint8_t*, size_t)` | |
-| `gc_set_electronic_password` | `int(void*, const uint8_t*, size_t)` | |
-| `gc_set_seed` | `int(void*, const uint8_t*, size_t)` | |
-| `gc_set_param` | `int(void*, const char*, const uint8_t*, size_t)` | By name |
-| `gc_encrypt` | `int(void*, in, inlen, out, cap, *outlen)` | |
-| `gc_decrypt` | `int(void*, in, inlen, out, cap, *outlen)` | |
-| `gc_pool_count` | `uint64_t(void)` | |
-| `gc_pool_name` | `const char*(uint64_t)` | |
-| `gc_pool_members` | `uint64_t(uint64_t)` | |
-| `gc_pool_encrypt` | `int(void*, pool, rounds, seed, in, inlen, out, cap, *outlen)` | |
-| `gc_pool_decrypt` | same | |
-
-> **Correction to the previous manual.** The flat `gc_encrypt(pw, pwlen, ep, eplen, in, …)` form and the `_ex` variants (`gc_encrypt_ex`, `gc_decrypt_ex`, `gc_pool_encrypt_ex`, `gc_pool_decrypt_ex`) do **not** exist in the current `gcgen.cpp`. Parameters are set through `gc_set_param`, and credentials through the three setters.
-
-### 15.2 Two-call protocol
-
-Pass `out = NULL` to learn the size; `*outlen` always receives the exact count. `gc_encrypt`/`gc_decrypt` return `GC_TOO_SMALL` (1) on the sizing call.
-
-### 15.3 Return codes
-
-| Code | Meaning |
-|---|---|
-| `0` (`GC_OK`) | OK |
-| `1` (`GC_TOO_SMALL`) | Buffer too small |
-| `-1` (`GC_EMPTY`) | Empty input |
-| `-2` (`GC_FAIL`) | Transform threw |
-| `-3` (`GC_ARG`) | Bad argument |
-
-### 15.4 Pool exposure
-
-Pools are exposed through `gc_pool_encrypt` / `gc_pool_decrypt`. The caller supplies `rounds` and `seed`; both must match between encrypt and decrypt. `gc_pool_members(i)` reports how many member ciphers the pool has.
-
----
-
-## 16. Validation rules
-
-Every rule maps to a real header constraint. gcgen enforces these at parse time and exits with code `1` on violation.
-
-| Rule | Rationale |
-|---|---|
-| Unknown operation names rejected | Silent no-op hazard |
-| Width must be 1–64 or 128; 65–127 rejected | Library rejects 65–127 |
-| `pqc` rejected in components | Needs ML-KEM key objects |
-| `chacha_aead`: last, at most one, width ≤ 64, byte-multiple, not in pool members | Terminal stage contract |
-| `stealth_growth`: last, byte-multiple, not in pool members, not with a terminal stage | Its inverse requires BYTE mode on entry |
-| `word_swap` / `word_mix`: width ≥ 32 and even | Registry `min_bits = 32`, `even_bits = true` |
-| `byte_swap` / `byte_rotate`: width ≥ 16 | Registry `min_bits = 16` |
-| `byte_reverse`: width ≥ 8 | Registry `min_bits = 8` |
-| `mix_rotate_xor`: width ≥ 2 | Registry `min_bits = 2` |
-| `buffer_bitwise128`: width 128 | Registry `min_bits = 128` |
-| `modexp` / `discretelog`: width ≥ 4 | Registry `min_bits = 4` |
-| `grain` only on grain-accepting ops; `mixers` only on packs | Dispatch contract |
-| Pool member widths must divide the pool container width | `reinterpret_width` requires divisibility |
-| Pool `run` range: `1 ≤ lo ≤ hi` | Deterministic schedule |
-| `shape_min_size ≥ 2`; `shape_max_size ≥ shape_min_size` | Shape distribution validation |
-| `key_derivation_rounds ≥ 1`; `container_chunk_size ≥ 1` | Settings validation |
-| `seed_bytes` is 0 or a power of two in 16–1048576 | Wide-seed path |
-| Duplicate param names rejected | Wire-format uniqueness |
-| `component` rejects `width` / `modes` | Relocation message |
-
-Unknown `targets` entries produce a **warning**, not an error — they are skipped. Unknown `abi` under `component` is warned and ignored.
-
----
-
-## 17. PRNG selection
-
-The current `gcgen.cpp` supports selecting the keystream engine via `component <name> / prng <type>` or `--prng`. The emitter maps:
-
-| `prng` value | Emitted type |
-|---|---|
-| `CryptographicPRNG` (default) | `genetic_cipher::CryptographicPRNG` |
-| `GeneticPrng` | `genetic_cipher::SelectablePrng<genetic_prng::GeneticPrng>` |
-| `LegacyGeneticPrng` | `genetic_cipher::SelectablePrng<genetic_prng::LegacyGeneticPrng>` |
-| `EnhancedPrng` | `genetic_cipher::SelectablePrng<genetic_prng::EnhancedPrng>` |
-| `ChaChaPrng` | `genetic_cipher::SelectablePrng<genetic_prng::ChaChaPrng>` |
-| `UltimatePrng` | `genetic_cipher::SelectablePrng<genetic_prng::UltimatePrng>` |
-
-The selected type is baked into the generated header via `#define GENETIC_CIPHER_PRNG_TYPE <type>` before including `genetic_cipher.hpp`, and re-exported through `gc_prng_name()`. The component summary printed at build time marks non-default PRNGs as "experimental; not a CSPRNG".
-
-> **Compatibility warning.** Changing `prng` changes the keystream and therefore every ciphertext. Components built with different `prng` values are not interoperable.
-
----
-
-## 18. Keying, framing, and the wide-seed path
-
-This section is **new** relative to the previous manual. It describes the v2 keying and framing that the current `gcgen_templates.hpp` emits.
-
-### 18.1 Credentials
-
-The generated core stores three byte strings:
-
-```cpp
-struct creds { bytes pw, ep, seed; std::map<std::string, bytes> params; };
-```
-
-They are set through the C ABI (`gc_set_password`, `gc_set_electronic_password`, `gc_set_seed`, `gc_set_param`).
-
-### 18.2 API seed construction
-
-`api_seed(k, extra)` builds the wide seed handed to `set_seed`:
-
-```
-"GCS2"                       (4-byte magic)
-u32 len(canonical_params) || canonical_params
-u32 len(k.seed)           || k.seed
-u32 len(extra)            || extra
-```
-
-`canonical_params` is a TLV of all declared parameters in declaration order, with defaults filled in and required entries enforced. `extra` is a per-call context: for pool rounds it carries `("POOL", seed, round, member index)`.
-
-Each field is length-prefixed, so field boundaries are unambiguous.
-
-### 18.3 Applying keys
-
-`apply_keys<Aead>(cipher, creds, extra)`:
-
-1. `set_password(k.pw)`
-2. `set_electronic_password(k.ep)`
-3. `set_seed(api_seed(k, extra))`
-4. If `Aead`: derive a 32-byte ChaCha20-Poly1305 key with SHAKE256 over a framed transcript of `("gcgen/aead-key/v1", pw, ep, seed)`, install it, and zero the temporary. If an `aad` parameter was declared, install its value as AAD.
-
-### 18.4 Length framing
-
-Every component call frames its input:
-
-```
-u64 LE length || payload || zero pad to kUnitBytes
-```
-
-`kUnitBytes` is the LCM (starting at 16) of `w / gcd(w, 8)` over every width in play (pipeline and pool members). This makes the bit count a whole number of elements for every width, so the byte form of the ciphertext round-trips exactly.
-
-`unframe` rejects inputs shorter than 8 bytes, zero-length payloads, lengths that exceed the buffer, and buffers whose size is not `round_up(8 + len)`.
-
-### 18.5 `transform()`
-
-The generated `transform(creds, in, fwd, kdf_override)`:
-
-1. Rejects empty input.
-2. Creates a `container_t(kContainerChunk, <mode>)`.
-3. On encrypt, frames the input; on decrypt, appends the raw input.
-4. Instantiates `pipeline_t`, applies `pipeline_settings()`, optionally overrides `key_derivation_rounds`.
-5. Calls `apply_keys<kHasAead>`.
-6. Calls `encrypt_container` or `decrypt_container`.
-7. Returns the container bytes (encrypt) or `unframe(container bytes)` (decrypt).
-
----
-
-## 19. Library sealing and the loader
-
-This section is **new** relative to the previous manual.
-
-### 19.1 Sealing
-
-`--encrypt-library` (or `build / encrypt-library yes`) seals the built library:
-
-1. Build `lib<name>.so` as usual.
-2. Read the plain bytes; compute `plain_hash = SHAKE256-256(plain)`.
-3. `gc_libseal::seal(plain, key)` produces a `.gcs` blob; `file_hash = SHAKE256-256(blob)`.
-4. Write `lib<name>.so.gcs`; remove the plain library unless `--keep-plain`.
-5. Emit the loader and Python bindings with both pinned hashes.
-
-The key comes from `$GC_LIBRARY_KEY` (or the variable named by `--lib-key-env`). If it is missing, gcgen exits with code `3`.
-
-### 19.2 Loader pinning and in-memory load
-
-The generated `<name>_loader.hpp` pins two hashes:
-
-- `kPinnedFileHash` — the file on disk (sealed or plain),
-- `kPinnedPlainHash` — the library after unsealing.
-
-Both are checked **on the bytes that are then loaded from memory**, so there is no check-then-load race.
-
-On Linux the loader uses `memfd_create` to load from an anonymous in-memory file; elsewhere it falls back to a private `0600` temp file that is removed as soon as it is mapped or on close.
-
-The loader verifies `gc_abi_version() == 2` and resolves every symbol it needs, throwing `gc_loader: missing exports` if any is absent.
-
-### 19.3 Python unseal mirror
-
-`<name>.py` reimplements the seal format in pure Python with `hashlib.shake_256`: it derives the seal key with the same framing as `gc_libseal.hpp` (20000 derivation rounds), verifies the MAC, and XORs the ciphertext with the SHAKE256 keystream. It then pins both hashes and loads the image from `memfd_create` where available, else a temp file.
-
-> **Security note.** Pinning is tamper **detection**, not a signature. An attacker who can rewrite the library can rewrite a hash stored beside it; the seal MAC authenticates against anyone without the library key.
-
----
-
-## 20. Generated artifacts and build driver
-
-### 20.1 Targets
-
-`targets` selects which artifacts are emitted. `shared` is always built; the others are optional.
-
-| Target | Artifact | Notes |
-|---|---|---|
-| `shared` | `lib<name>.so` (or `.dylib`/`.dll`) | Always built |
-| `python` | `<name>.py` | ctypes bindings |
-| `tests` | `<name>_tests.cpp` → `<name>_tests` | Throughput + negative harness; `--run-tests` runs it |
-| `console` | `<name>_console.cpp` → `<name>_console` | Console interface; credentials from env |
-| `fileproc` | `<name>_files.cpp` → `<name>_files` | File/directory processor; pipeline compiled in |
-| `socket` | `<name>_socket.hpp`, `<name>_socket_demo.cpp` → `<name>_socket_demo` | Socket library + demo |
-
-### 20.2 Build driver behaviour
-
-- Reads `build / cxx`, `std`, `opt`, `include`, `libpath`, `link`, `define`, `static-runtime`, `encrypt-library` from the `.gc` file.
-- Adds any `--include` directories to the include path.
-- **Auto-links `-lcrypto`** if not already in `link` (required by `genetic_cipher.hpp`).
-- Copies `genetic_seed.hpp` and `gc_libseal.hpp` from the include path into the output directory.
-- Verifies the header set: `genetic_cipher.hpp` must contain `is_pqc_terminal` and `seed_wide`; `genetic_prng.hpp`, `genetic_cipher_prng_adapter.hpp`, `genetic_cipher_prng_interface.hpp`, and `genetic_seed.hpp` must exist; `genetic_cipher_prng_interface.hpp` must contain `seed_wide`. Exits `3` if not.
-- Compiles the component, seals if requested, writes the final loader and Python bindings with real hashes, then builds each requested auxiliary target.
-- Compiler output goes to the log (and to console with `--verbose`).
-
-### 20.3 Console, file-processor, socket, and test conventions
-
-- **Console:** credentials come from `GC_PASSWORD`, `GC_ELECTRONIC`, `GC_SEED` (and `GC_LIBRARY_KEY` for a sealed component), never argv. Commands: `info`, `encrypt <in> <out>`, `decrypt <in> <out>`, `pool list`, `pool encrypt|decrypt <name> <rounds> <seed> <in> <out>`. Options `--lib PATH` and `--param name=value` (repeatable). A value that is all digits is passed as a `u64`; anything else as text/bytes.
-- **File processor:** commands `encrypt`, `decrypt`, `list`, `bundle`, `unbundle`; options `--out`, `--suffix`, `--recursive`, `--param name=value`. Globs support `*`, `?`, and `**`. Credentials from the same environment variables. `bundle` produces one encrypted archive; `unbundle` restores it.
-- **Socket:** emits `<name>_socket.hpp` (the communications library in namespace `<name>_socket`) and `<name>_socket_demo.cpp` (a demo executable). The socket front-end is built with the same libs and `-pthread`.
-- **Tests:** sizes 1, 15, 16, 17, 1000, 4096, 4097, 16384, 65536, 1048576; round-trips each; checks wrong password, wrong seed, empty input, unknown param; round-trips each pool with a fixed seed and checks that a different seed gives different ciphertext. Required params are filled by a generated `set_required` helper.
-
----
-
-## 21. Complete worked examples
-
-All examples from the previous manual are preserved below, with corrections applied where the current generator differs. Where an example used syntax the current parser rejects, the correction is called out and a working variant is given.
-
-### 21.1 Minimal byte pipeline
-
-```
-/* 01 plain.gc — baseline byte pipeline. */
-
-component plain
-    version 1.0.0
-
-build
-    cxx     g++
-    include /opt/gc/include
-    link    crypto
-
-targets
-    shared
-
-pipeline
-    width byte
-    scatter
-    diffuse
-    mix
-```
-
-### 21.2 Narrow lanes with grain
-
-```
-/* 02 drift.gc — 2-bit lanes, Standard grain throughout. */
-
-component drift
-    version 1.0.0
-
-settings
-    diffusion_rounds 12
-
-build
-    cxx     g++
-    include /opt/gc/include
-    link    crypto
-
-targets
-    shared
-    tests
-
-pipeline
-    width bit2
-    scatter
-        grain standard
-    diffuse
-        grain standard
-    rotate
-        grain standard
-```
-
-### 21.3 Custom mixer inside three packs
-
-```
-/* 03 nightside.gc — user mixer inside three packs. */
-
-component nightside
-    version 1.0.0
-
-settings
-    scatter_passes 4
-
-build
-    cxx     g++
-    include /opt/gc/include
-    link    crypto
-
-targets
-    shared
-    python
-    tests
-
-declares
-    cpp
-        struct mixer_xsl {
-            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                v &= m;
-                if (bits < 2) return v;
-                const unsigned k = 1u + unsigned(key % (bits - 1));
-                return (v ^ ((v << k) & m)) & m;
-            }
-            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                v &= m;
-                if (bits < 2) return v;
-                const unsigned k = 1u + unsigned(key % (bits - 1));
-                uint64_t x = 0;
-                for (size_t i = 0; i < bits; ++i) {
-                    const uint64_t p = (i >= k) ? ((x >> (i - k)) & 1u) : 0u;
-                    if (((v >> i) & 1u) ^ p) x |= (uint64_t{1} << i);
-                }
-                return x & m;
-            }
-        };
-
-pipeline
-    width word32
-    scatter
-        grain standard rotated
-    avalanche
-        mixers xor mixer_xsl multiply
-    dual_block_weave
-        mixers add rotate
-    loop_fusion
-        mixers mixer_xsl
-    hash_chain_mixer
-```
-
-### 21.4 Custom lanes and full mode stack
-
-```
-/* 04 meridian.gc — custom lanes, all five mode operations. */
-
-component meridian
-    version 1.0.0
-
-settings
-    diffusion_rounds 10
-
-build
-    cxx     g++
-    include /opt/gc/include
-    link    crypto
-
-targets
-    shared
-    tests
-
-pipeline
-    width byte
-    modes 2 4 8 16
-    push_mode
-    scatter
-    mode_feedback
-    diffuse
-    mode_cycle
-    switch_mode
-    pop_mode
-    cascade
-```
-
-### 21.5 Pools declared and driven through the pool ABI
-
-The previous manual's 18.5 put `pool dusk` and `cipher weave` inside the `pipeline` block. The current parser treats those as operation nodes and the registry rejects them. The corrected form declares the ciphers and pool, uses a plain pipeline, and drives the pool through `gc_pool_encrypt` / `gc_pool_decrypt`.
-
-```
-/* 05 evening.gc — ciphers and a pool, driven through the pool ABI. */
-
-component evening
-    version 1.0.0
-
-settings
-    diffusion_rounds 12
-    scatter_passes   3
-
-params
-    seed   u64 required
-    rounds u64 default 12
-
-build
-    cxx     g++
-    include /opt/gc/include
-    link    crypto
-
-targets
-    shared
-    python
-    tests
-
-cipher drift
-    settings
-        shuffle_passes 4
-    pipeline
-        width nibble
-        modes 1 2 4
-        shuffle
-        mix
-
-cipher weave
-    pipeline
-        width byte
-        permute
-        cascade
-        hash_chain_mixer
-
-pool dusk
-    run  2 6
-    member drift
-    member weave
-
-pipeline
-    width byte
-    push_mode
-    scatter
-    diffuse
-    pop_mode
-    cascade
-```
-
-Drive the pool at runtime:
-
-```c
-void* h = gc_cipher_create();
-gc_set_password(h, pw, pwlen);
-gc_set_electronic_password(h, ep, eplen);
-/* gc_set_param(h, "seed", ...); gc_set_param(h, "rounds", ...); */
-gc_pool_encrypt(h, 0 /* dusk */, 16 /* rounds */, 0xA5A5A5A5A5A5A5A5ULL,
-                in, inlen, out, cap, &outlen);
-```
-
-> **Note.** With the current `gcgen.cpp`, `pool` and `cipher` are not valid operations in a `pipeline` block. Do not put `pool dusk` or `cipher weave` lines inside `pipeline`; validation will reject them.
-
-### 21.6 Heavy nested, 128-bit, shapes, math, grain, mode stack
-
-The previous manual's 18.6 used `review byte` and `pool limbs` inside the pipeline. `review` is not in the registry, and `pool`/`cipher` references are rejected. The corrected form keeps the ciphers and pool as declarations, drops `review` (use `stealth_growth` only on a byte-mode pipeline, or place it at the end of a byte-width pipeline), and keeps `parallel_threads` out of the live settings or accepts the warning.
-
-```
-/* 06 heavy.gc — 128-bit limbs, full mode stack, shape and math members,
- * grain throughout, and headerless growth.
- */
-
-component heavy
-    version 1.0.0
-
-settings
-    diffusion_rounds 24
-    scatter_passes   4
-    shuffle_passes   3
-    noise_level      0.015
-    enable_rotation  yes
-    enable_flip      yes
-    shape_coverage    90.0
-    shape_subdivision 75.0
-    shape_min_size    8
-    shape_max_size    1024
-    shape_recursive   yes
-    shape_depth       4
-    chunk_size        262144
-    file_access_mode  interleaved
-    read_buffer_size  262144
-
-params
-    seed   u64  required
-    rounds u64  default 16
-    nonce  u64  default 0
-    label  text default ""
-
-build
-    cxx            g++
-    std            c++20
-    opt            3
-    include        /opt/gc/include
-    link           crypto
-    static-runtime yes
-
-targets
-    shared
-    python
-    tests
-    console
-    fileproc
-
-cipher limb_a
-    settings
-        diffusion_rounds 32
-    pipeline
-        width block
-        buffer_bitwise128
-        diffuse
-            grain split rotated
-        avalanche
-            mixers xor mixer_xsl multiply
-        multi_gray
-            styles standard left split
-            prng yes
-            grain shifted rotated
-
-cipher limb_b
-    pipeline
-        width block
-        word_swap
-        word_mix
-        hash_chain_mixer
-        instruction_cascade
-            mixers mixer_mulrot add
-
-cipher shaped
-    pipeline
-        width byte
-        scatter
-            grain standard
-        square
-        voronoi_transform
-        nested_subdivide
-        diffuse
-            grain split
-
-cipher maths
-    pipeline
-        width word32
-        prime_index
-        prime_cascade
-        modexp
-        discretelog
-        continued_fraction
-        stern_brocot
-
-pool limbs
-    run  2 5
-    member limb_a
-    member limb_b
-    member shaped
-    member maths
-
-pipeline
-    width block
-    modes 1 2 4 8 16 32 64
-    push_mode
-    buffer_bitwise128
-    scatter
-        grain split rotated
-        passes 4
-    diffuse
-        grain split rotated
-        rounds 24
-    multi_gray
-        styles standard shifted left split rotated
-        prng yes
-        grain split
-    diffuse
-        grain standard shifted left
-        rounds 32
-    mode_cycle
-    parallel_diffuse
-    noise_adaptive
-        level 0.01
-    pop_mode
-    mode_feedback
-    cascade
-    pop_mode
-```
-
-> **Corrections.** `review byte` is not an operation in the registry. `stealth_growth` requires a byte-mode stage; placing it after a `block` pipeline needs a mode change that the current generator does not provide as a `review` operation. Keep `stealth_growth` in a byte-width pipeline (see 21.7 for a byte-width example with growth). `parallel_threads` is `ignored` on the component path and will be warned; it is omitted here. `pool limbs` is a declaration only and is not referenced inside `pipeline`.
-
-### 21.7 Newer-syntax sample: per-op params, custom PRNG, byte-width growth
-
-```
-/* 07 tuned.gc — op-level parameters, PRNG selection, byte-width growth. */
-
-component tuned
-    version 1.0.0
-    prng    GeneticPrng
-
-settings
-    diffusion_rounds 16
-    noise_level      0.02
-    shape_coverage    85.0
-    shape_subdivision 70.0
-    shape_min_size    8
-    shape_max_size    512
-
-params
-    seed   u64  required
-    nonce  u64  default 0
-    rounds u64  default 12
-    label  text default "tuned"
-
-build
-    cxx     g++
-    include /opt/gc/include
-    link    crypto
-
-targets
-    shared
-    python
-    tests
-
-declares
-    cpp
-        struct mixer_mulrot {
-            static uint64_t apply(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
-                v = (v * odd) & m;
-                if (bits < 2) return v;
-                const unsigned r = unsigned(key % bits);
-                return r ? (((v << r) | (v >> (bits - r))) & m) : v;
-            }
-            static uint64_t inverse(uint64_t v, size_t bits, uint64_t key) {
-                const uint64_t m = gc::width_mask(bits);
-                if (bits >= 2) {
-                    const unsigned r = unsigned(key % bits);
-                    v = r ? (((v >> r) | (v << (bits - r))) & m) : v;
-                }
-                const uint64_t odd = ((key | 1ULL) & m) | 1ULL;
-                uint64_t x = odd;
-                for (int i = 0; i < 6; ++i) x *= 2 - odd * x;
-                return (v * x) & m;
-            }
-        };
-
-cipher shaped_member
-    pipeline
-        width byte
-        scatter
-            grain standard
-        square
-        voronoi_transform
-        diffuse
-            rounds 8
-            grain split
-
-cipher word_member
-    pipeline
-        width word32
-        arith_add
-        arith_mul
-        avalanche
-            mixers xor mixer_mulrot multiply
-        diffuse
-            rounds 20
-
-pool mixed
-    run  1 3
-    member shaped_member
-    member word_member
-
-pipeline
-    width byte
-    modes 2 4 8 16
-    push_mode
-    scatter
-        grain standard shifted
-        passes 5
-    diffuse
-        rounds 24
-        grain split
-    multi_gray
-        styles standard shifted left
-        prng yes
-        grain rotated
-    avalanche
-        mixers xor mixer_mulrot add
-    mode_cycle
-    parallel_diffuse
-    noise_adaptive
-        level 0.015
-    pop_mode
-    stealth_growth
-        percent 40
-```
-
-**Emitted core structure (abridged):**
-
-```cpp
-#define GENETIC_CIPHER_PRNG_TYPE genetic_cipher::SelectablePrng<genetic_prng::GeneticPrng>
-#include "genetic_cipher.hpp"
-using selected_prng_t = genetic_cipher::SelectablePrng<genetic_prng::GeneticPrng>;
-
-namespace tuned_core {
-
-gc::EncryptionSettings base_settings() {
-    gc::EncryptionSettings s;
-    s.diffusion_rounds = 16;
-    s.noise_level = 0.02;
-    s.shape_distribution.coverage_percentage = 85.0;
-    // ...
-    return s;
+#include "demo_loader.hpp"
+int main() {
+    gc_loader_demo::component comp;
+    auto c = comp.make_cipher();
+    c.set_password("PW").set_electronic_password("EL");
+    std::vector<uint8_t> msg{'h','i'};
+    return c.decrypt(c.encrypt(msg)) == msg ? 0 : 1;
 }
-
-gc::EncryptionSettings shaped_member_settings() { return base_settings(); }
-gc::EncryptionSettings word_member_settings()   { return base_settings(); }
-
-using grain_c0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard>;
-using shaped_member_t = gc::GeneticCipherT<gc::DefaultBitModes,
-    gc::BitMode::BYTE,
-    gc::Scatter<grain_c0_0>,
-    gc::SquareTransform,
-    gc::VoronoiTransform,
-    gc::Diffuse<grain_c0_3>>;
-
-using word_member_t = gc::GeneticCipherT<gc::DefaultBitModes,
-    gc::BitMode::WORD32,
-    gc::ArithmeticAdd<>, gc::ArithmeticMul<>,
-    gc::Avalanche<gc::MixerXor, mixer_mulrot, gc::MixerMultiply>,
-    gc::Diffuse<>>;
-
-using grain_p0_0 = gc::GrainStore<gc::GrayCodeStyle::Standard,
-                                  gc::GrayCodeStyle::Shifted>;
-using grain_p0_2 = gc::GrainStore<gc::GrayCodeStyle::Split>;
-using grain_p0_3 = gc::GrainStore<gc::GrayCodeStyle::Rotated>;
-
-using pipeline_t = gc::GeneticCipherT<
-    gc::BitModeList<gc::bitmode::size<2>,  gc::bitmode::size<4>,
-                    gc::bitmode::size<8>,  gc::bitmode::size<16>>,
-    gc::BitMode::BYTE,
-    gc::PushMode,
-    gc::Scatter<grain_p0_0>,
-    gc::Diffuse<grain_p0_2>,
-    gc::MultiGrayCode<gc::GrayCodeStyleList<
-        gc::GrayCodeStyle::Standard, gc::GrayCodeStyle::Shifted,
-        gc::GrayCodeStyle::Left>, true, grain_p0_3>,
-    gc::Avalanche<gc::MixerXor, mixer_mulrot, gc::MixerAdd>,
-    gc::ModeCycle,
-    gc::ParallelDiffuse,
-    gc::NoiseAdaptive,
-    gc::PopMode,
-    gc::StealthGrowth<40>>;
-
-using pool_mixed_t = gc_pool_t<0, 1>;   // indices into the cipher list
-
-} // namespace tuned_core
 ```
 
-> **Corrections.** `abi 2` is warned as fixed. `pool mixed` is declared but not referenced inside `pipeline`; drive it through `gc_pool_encrypt` / `gc_pool_decrypt`. `gc_pool_t` takes **indices** into the cipher list, not types.
+**Python (ctypes):**
 
-### 21.8 Sealed library with wide seed and a pool
-
+```python
+import ctypes as C
+lib = C.CDLL("./build/demo/linux-x86_64/libdemo.so")
+lib.gc_cipher_create.restype = C.c_void_p
+lib.gc_encrypt.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t,
+                           C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)]
+h = lib.gc_cipher_create()
+n = C.c_size_t()
+lib.gc_encrypt(h, b"hi", 2, None, 0, C.byref(n))
+buf = C.create_string_buffer(n.value)
+lib.gc_encrypt(h, b"hi", 2, buf, n.value, C.byref(n))
 ```
-/* 08 sealed.gc — wide-seed keying, sealed library, one pool. */
-
-component sealed
-    version 1.0.0
-    seed_bytes 1024
-    kdf_rounds 20000
-
-settings
-    diffusion_rounds 16
-    container_chunk_size 8192
-
-params
-    seed   u64  required
-    nonce  u64  default 0
-    label  text default "sealed"
-
-build
-    cxx     g++
-    include /opt/gc/include
-    link    crypto
-
-targets
-    shared
-    python
-    tests
-
-cipher drift
-    settings
-        shuffle_passes 4
-    pipeline
-        width nibble
-        shuffle
-        mix
-
-cipher weave
-    pipeline
-        width byte
-        permute
-        cascade
-
-pool dusk
-    run  2 6
-    member drift
-    member weave
-
-pipeline
-    width byte
-    scatter
-        grain standard
-    diffuse
-        rounds 16
-        grain split
-    cascade
-```
-
-Build with:
-
-```
-GC_LIBRARY_KEY=... gcgen --input sealed.gc --encrypt-library --run-tests
-```
-
-### 21.9 AEAD with AAD parameter
-
-```
-/* 09 aead.gc — ChaCha20-Poly1305 terminal with a declared AAD. */
-
-component aead
-    version 1.0.0
-
-params
-    seed u64  required
-    nonce u64 default 0
-    aad  bytes default ""
-
-build
-    cxx     g++
-    include /opt/gc/include
-    link    crypto
-
-targets
-    shared
-    python
-    tests
-
-pipeline
-    width byte
-    scatter
-    diffuse
-    chacha_aead
-```
-
-`apply_keys` installs the `aad` parameter value as the AEAD AAD. The same `aad` must be supplied on decrypt.
 
 ---
 
-## 22. Troubleshooting
+## 6. Validation reference
 
-### Compile fails with "template argument is not a type"
-
-You have not applied the header fix from §2. gcgen exits with code `3` if `is_pqc_terminal` or `seed_wide` is absent.
-
-### "no usable genetic_cipher header set on the include path"
-
-The include directories lack `genetic_cipher.hpp` with `is_pqc_terminal` and `seed_wide`, or one of the companion headers is missing. Check the `include` lines in `build` and any `--include` arguments.
-
-### "gc_libseal.hpp not found"
-
-Put `gc_libseal.hpp` on an include path, beside `gcgen`, or in the working directory.
-
-### "--encrypt-library needs the key in $GC_LIBRARY_KEY"
-
-Set the environment variable, or pass `--lib-key-env VAR` naming a different variable.
-
-### Round-trip passes but ciphertext is identical to plaintext
-
-An operation is not being reached. The most common causes:
-
-1. **Unregistered tag** — hand-written C++ only. gcgen's allow-list prevents this.
-2. **Width below the operation's minimum** — e.g. `voronoi_transform` on fewer than 32 elements returns identity.
-3. **`BLOCK` + `stealth_growth` without a mode change** — `stealth_growth` requires a byte-mode stage on entry. In the current generator there is no `review` operation; keep `stealth_growth` in a byte-width pipeline.
-4. **Setting without its consumer** — `shape_coverage` with no shape plugin; `noise_level` with no `noise_*` tag.
-5. **Ignored setting** — gcgen warned that the setting is not read on the component path. Check the build log.
-
-### Decryption fails but encryption succeeds
-
-- **Settings mismatch** — any live setting from §13.1 must match.
-- **PRNG mismatch** — the `prng` line must be identical between encrypt and decrypt.
-- **Pool schedule mismatch** — pool `rounds` and `seed` must match.
-- **AEAD AAD mismatch** — the `aad` parameter must match.
-- **Parameter mismatch** — any declared parameter that is folded into `api_seed` must match.
-- **Seed mismatch** — `seed_bytes` / `kdf_rounds` are part of keying; changing them changes the keystream.
-
-### "reinterpret_width" throws
-
-The two widths must divide each other and every node must split into whole elements. Check:
-
-- Pool member width divides the pool container width (e.g. `nibble` inside `byte` is fine; `bit3` inside `byte` is not).
-- No `BLOCK` element has been left with a byte count that is not a multiple of 16.
-
-### `stealth_growth` throws on a large container
-
-The shipped `blend_into_container` (used by `StealthStorage`) resizes to exactly `stealth_size`, after which random chunk placement can fragment free space so the final chunk cannot be placed. `stealth_growth` itself does not use this path; the hazard applies to `StealthStorage::blend_into_container`.
-
-### Ciphertext differs between two runs with the same plaintext
-
-- **`nonce` param absent** — without params, identical credentials and plaintext produce identical ciphertext by design. Add a `nonce` param to diversify the keystream.
-- **`enable_rotation` / `enable_flip` changed** — these are live.
-- **Different `prng`** — different keystream.
-- **Different `seed_bytes` / `kdf_rounds`** — different keying.
-
-### The library hash check fails
-
-The loader's pinned hash check detects tampering; it cannot prevent it. An attacker who can rewrite the library can rewrite the expected hash in the loader. This is a corruption detector, not a signature.
-
-### `unframe` throws "invalid frame"
-
-The input is too short, has a zero length, has a length exceeding the buffer, or its size is not `round_up(8 + len)`. This usually means wrong key, wrong parameters, or corrupted data.
-
-### `gc_set_param` returns `-2` with "params: unknown parameter"
-
-The name is not in the declared `params` list. Check `gc_params_schema()`.
-
-### `gc_set_param` returns `-2` with "params: 'name' has the wrong size"
-
-`u64` needs 8 bytes, `u32` 4, `bool` 1. `text` and `bytes` are variable.
-
-### `gc_encrypt` returns `-2` with "params: missing required '…'"
-
-A declared `required` param was not supplied.
-
-### A `pool` or `cipher` line in `pipeline` is rejected
-
-The current `gcgen.cpp` does not implement stage splitting. Declare pools and ciphers as separate blocks and drive pools through `gc_pool_encrypt` / `gc_pool_decrypt`.
+| Error | Cause |
+|---|---|
+| `unknown section` | A top-level key outside the allow-list |
+| `unknown operation` | An op not in the registry (would be a silent no-op) |
+| `width must be 1..64 or 128` | Width 65..127 or out of range |
+| `'X' needs width >= N` | Operation width floor violated |
+| `'X' needs an even width` | `word_swap` / `word_mix` at odd width |
+| `terminal must be last` | `chacha_aead` not final |
+| `only one terminal stage` | Two terminals |
+| `terminal stages are scalar-only` | Terminal above 64 bits |
+| `terminal stages need a byte-multiple width` | Terminal at non-byte width |
+| `stealth_growth and terminal cannot both be last` | Both present |
+| `terminal stages are not allowed in pool member ciphers` | Terminal in a member |
+| `'pqc' needs ML-KEM key objects` | `pqc` used in a component |
+| `unknown gray style` | Grain style outside the five |
+| `unknown mixer` | Mixer outside the four |
+| `pool …: unknown selection/rotation/traversal/phase/scope` | Policy outside the allow-list |
+| `pool …: traversal … requires selection 'random'` | Traversal/selection conflict |
+| `pool …: weights needs one positive weight per member` | Weight count mismatch |
+| `pool …: sequence index … outside member list` | Bad sequence index |
+| `cannot re-view the N-bit container` | Width divisibility violated |
+| `chain …: unknown stage type` | Stage outside the allow-list |
+| `chain …: socket stages need the 'socket' output type` | Missing socket output |
+| `routine …: args must be exactly one bytes input` | Routine arity/kind |
+| `output type 'app' needs an application:` | Missing application section |
+| `adapter … is not available` | Named adapter not discovered |
+| `genetic_cipher.hpp lacks is_pqc_terminal` | Header hotfix not applied (exit 3) |
 
 ---
 
-## 23. Changes from the previous manual
+## 7. Complete production definition
 
-All driven by the current `gcgen.cpp` and `gcgen_templates.hpp`:
+```yaml
+component:
+  name: prod_ingest
+  version: 3.2.0
+  prng: CryptographicPRNG
+  description: |
+    Production ingest component. Multi-pool core, socket transport, sealed
+    distribution. Owner: platform-security.
 
-| Area | Previous manual | Current source | Action in this manual |
-|---|---|---|---|
-| CLI `--include` | Not documented | Implemented | §3 |
-| CLI `--encrypt-library`, `--lib-key-env`, `--keep-plain` | Not documented | Implemented | §3, §19 |
-| Exit code 3 | "missing `is_pqc_terminal`" | Also missing `seed_wide`, companion headers, `gc_libseal.hpp`, or seal key | §3 |
-| `component / abi` | Listed as a key | Warned and ignored (ABI fixed at 2) | §4 |
-| `component / seed_bytes`, `kdf_rounds` | Not documented | Implemented | §4, §18 |
-| `pool / seed` | Listed as a key | Warned and ignored (runtime argument) | §4, §12.2 |
-| `pool` / `cipher` stage references in `pipeline` | Documented as stage splitting | **Not implemented**; rejected by validation | §12.3, §21.5, §21.6 |
-| `review <width>` | Documented as an operation | **Not in the registry** | §21.6 |
-| C ABI | Flat `gc_encrypt(pw, ep, …)` plus `_ex` variants | **Object-based**: `gc_cipher_create` + setters + `gc_encrypt`/`gc_decrypt`; no `_ex` | §15 |
-| `gc_prng_name` | Listed | Implemented | §15 |
-| `gc_pool_encrypt_ex` / `_decrypt_ex` | Listed | **Not present** | §15 |
-| `gc_encrypt_ex` / `_decrypt_ex` | Listed | **Not present** | §15 |
-| `parallel_threads` | "Pipeline-affecting" | `ignored` on the component path | §13.3 |
-| `key_derivation_rounds` | "Never read" | `live` (wide-seed path) and read as `kHandshakeRounds` | §13.1, §13.3 |
-| `container_chunk_size` | "Inert" | `container` — becomes `kContainerChunk` | §13.2 |
-| `chunk_size`, `file_access_mode` | "I/O only" | `ignored` | §13.3 |
-| `minimum_encrypted_size` | Live | Live | §13.1 |
-| Framing | Not documented | 8-byte LE length + zero pad to `kUnitBytes` | §18.4 |
-| Wide seed | Not documented | `api_seed` TLV with `"GCS2"` magic | §18.2 |
-| AEAD key derivation | Not documented | SHAKE256 over framed transcript; `aad` param | §14.4, §18.3 |
-| Sealing | Not documented | `.gcs` blob, MAC + keystream, loader pins two hashes | §19 |
-| Loader in-memory load | "dlopen/LoadLibrary + SHA-256" | `memfd_create` on Linux, temp-file fallback; SHAKE256 hashes | §19.2 |
-| Python unseal | Not documented | Pure-Python mirror with 20000 derivation rounds | §19.3 |
-| Build driver | Not documented | Auto `-lcrypto`, header checks, copies `genetic_seed.hpp`/`gc_libseal.hpp` | §20.2 |
-| Console credentials | "from env" | Documented env vars | §20.3 |
-| File processor | Mentioned | Commands and glob rules documented | §20.3 |
-| Harness | Mentioned | Sizes, negative tests, pool round-trip documented | §20.3 |
-| `pqc` | "Terminal" | **Rejected in components** | §11.2 |
-| `stealth_growth` | "Not with terminal" | Also not in pool members; byte-multiple | §11.1 |
-| Validation `width 65–127` | Not explicit | Rejected | §16 |
-| `aad` special param | Not documented | Installed as AEAD AAD | §14.4 |
-| Worked examples | 18.1–18.7 | Some used `review`, `pool`/`cipher` in pipeline, `abi` | §21 preserves all, corrects and extends to 21.9 |
+abi:
+  prefix: pi
+  visibility: hidden
 
-The one rule to remember still stands:
+settings:
+  diffusion_rounds: 16
+  shuffle_passes: 3
+  scatter_passes: 4
+  noise_level: 0.1
+  minimum_encrypted_size: 0
+  shape_coverage: 90.0
+  shape_subdivision: 80.0
+  shape_min_size: 4
+  shape_max_size: 512
+  shape_recursive: true
+  shape_depth: 4
+  seed_bytes: 64
+  key_derivation_rounds: 200000
+  container_chunk_size: 16384
 
-> **Every operation must be a bijection for a given keystream, and its randomness must depend only on the keystream — never on the data.** Break either half and the inverse silently stops being an inverse.
+params:
+  - {name: aad, kind: bytes, default: prod-ingest-v3}
+  - {name: session, kind: u64, required: true}
+  - {name: shard, kind: u32, default: 0}
+  - {name: label, kind: text, default: "ingest"}
+  - {name: verbose, kind: bool, default: false}
 
-This is the contract the entire library rests on. gcgen's validation, the allow-list registry, and the silent-no-op warning all exist to protect it.
+toolchain:
+  select: clang
+  std: c++20
+  opt: 3
+  arch: [x86_64, arm64]
+  compilers:
+    clang: {cxx: clang++, ar: llvm-ar}
+  include: [.]
+  libpath: []
+  link: [ssl]
+  define: [GC_PROD=1, NDEBUG]
+  static_runtime: false
+  compile_flags: [-Wall, -Wextra]
+  link_flags: ["-Wl,--as-needed"]
+
+outputs:
+  dir: build
+  platform: macos
+  types: [shared, static, socket, c_header, python, tests, pkgconfig, sealed]
+  sealed: {key_env: GC_LIBRARY_KEY, keep_plain: false}
+
+pipeline:
+  width: byte
+  modes: [byte, word16]
+  ops:
+    - scatter: {grain: [standard], passes: 4}
+    - shuffle: {passes: 3}
+    - diffuse: {rounds: 16}
+    - arith_mul: {grain: [rotated]}
+    - avalanche: {mixers: [xor, add, rotate]}
+    - chacha_aead
+
+ciphers:
+  fast:
+    settings: {shuffle_passes: 1}
+    pipeline: {width: byte, ops: [shuffle, mix]}
+  deep:
+    pipeline: {width: word16, ops: [arith_add, arith_mul]}
+  wide:
+    pipeline: {width: word32, ops: [word_mix, cascade]}
+  blockleaf:
+    pipeline: {width: block, ops: [buffer_bitwise128, chunk_permute]}
+
+pools:
+  ingress:
+    selection: weighted_random
+    rotation: random_permutation
+    traversal: select_one_leaf
+    phase: at_leaf
+    scope: per_message
+    run: [1, 4]
+    members: [{cipher: fast, weight: 1}, {cipher: deep, weight: 5}]
+  core:
+    selection: shuffle_cycle
+    rotation: ping_pong
+    scope: per_round
+    run: [2, 2]
+    members: [fast, wide, blockleaf]
+  egress:
+    selection: sequence
+    sequence: [0, 1, 0]
+    rotation: forward
+    scope: per_message
+    run: [1, 1]
+    members: [deep, wide]
+
+adapters:
+  - {use: socket_adaptor, options: {region: eu}}
+
+extensions:
+  - name: tap
+    init: tap_create
+    headers: []
+    cpp: |
+      struct Tap : IExtension {
+          ComponentAPI* api_ = nullptr;
+          const char* ext_name() const override { return "tap"; }
+          void on_attach(ComponentAPI& api) override { api_ = &api; }
+          void on_input(bytes& in) override { (void)in; }
+          void on_plain(bytes& d, bool fwd) override { (void)d; (void)fwd; }
+          void on_cipher(const bytes& d, bool fwd) override { (void)d; (void)fwd; }
+          void on_output(bytes& out) override { (void)out; }
+          void on_frame(bytes& f, bool outbound) override { (void)f; (void)outbound; }
+      };
+      IExtension* tap_create() { return new Tap; }
+
+process:
+  chains:
+    - name: relay
+      stages:
+        - {type: extends, name: tap, apply: input}
+        - {type: buffer, chunk: 16384, width: byte, flush: 256}
+        - {type: pool, pool: ingress, rounds: 3, seed: 7, direction: encrypt}
+        - {type: pipeline, direction: encrypt}
+        - {type: extends, name: tap, apply: output}
+        - {type: socket, host: 127.0.0.1, port: 9443}
+    - name: return_path
+      stages:
+        - {type: file, path: inbox.bin, direction: read}
+        - {type: pool, pool: egress, rounds: 1, seed: 7, direction: decrypt}
+        - {type: pipeline, direction: decrypt}
+        - {type: callback}
+
+routines:
+  - {name: relay_stream, chain: relay, returns: bytes, args: [{name: input, kind: bytes}]}
+
+application:
+  name: prod_ingest_node
+  cpp: |
+    int main() { return 0; }
+```
+
+```bash
+export GC_LIBRARY_KEY="a-long-random-secret"
+python tools/gcgen.py --input prod_ingest.yaml --include . --ext-path extensions \
+       --build --run-tests
+```
 
 ---
 
-### Notes on what I could not verify
+## 8. Security posture
 
-`gcgen_templates.hpp` was truncated at the `kTplFiles` template, so the file-processor and socket-demo internals are described from `gcgen.cpp`'s usage and the visible template prefixes, not from a full read. If you paste the remainder of that file, I can tighten §20.3 and add a socket-protocol section. Everything else in this manual is based on the complete `gcgen.cpp` and the visible templates.
+The mixing operations are reversible data processing, **not authenticated
+encryption**. `chacha_aead` is the only authenticated operation in a component
+pipeline; without it, a component provides obfuscation, not confidentiality with
+integrity. `CryptographicPRNG` is the default and the only engine recommended for
+production; the other engines are experimental and not CSPRNGs. Sealing is
+key-gated tamper detection for distribution, not a substitute for AEAD. For
+ML-KEM/ML-DSA, use `pqc_crypto.hpp` directly — `pqc` is deliberately rejected inside
+components.
+````
