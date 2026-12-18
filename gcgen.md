@@ -1,4 +1,4 @@
-````markdown
+
 # gcgen — Production Manual
 
 **Component factory for the `genetic_cipher` C++20 library**
@@ -3555,4 +3555,3 @@ production; the other engines are experimental and not CSPRNGs. Sealing is
 key-gated tamper detection for distribution, not a substitute for AEAD. For
 ML-KEM/ML-DSA, use `pqc_crypto.hpp` directly — `pqc` is deliberately rejected inside
 components.
-````
