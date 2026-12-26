@@ -1506,8 +1506,9 @@ def check_and_arrange_headers(include_dirs, out_include, extra_headers):
     seed = (src / "genetic_seed.hpp").read_text(encoding="utf-8", errors="replace")
     problems = []
     if "is_pqc_terminal" not in main:
-        problems.append("genetic_cipher.hpp lacks is_pqc_terminal (the std::is_same_v<Operations, TransformPQC> bug). "
-                        f"Fix it with:  python gcgen.py --fix-header \"{src / 'genetic_cipher.hpp'}\"")
+        problems.append("genetic_cipher.hpp lacks is_pqc_terminal "
+                        "(the std::is_same_v<Operations, TransformPQC> bug); "
+                        "reinstall the genetic_cipher headers")
     if "seed_wide" not in iface: problems.append("genetic_cipher_prng_interface.hpp lacks seed_wide (too old)")
     if "seed_wide" not in main and "SeedMaterial" not in seed: problems.append("genetic_seed.hpp lacks wide-seed support (too old)")
     if problems: raise HeaderError("; ".join(problems))
@@ -1522,36 +1523,6 @@ def check_and_arrange_headers(include_dirs, out_include, extra_headers):
         shutil.copy2(found, out_include / found.name); arranged.append(found.name)
     info(f"arranged {len(arranged)} headers into {out_include}")
     return src, arranged
-
-# ------------------------------------------------------------------ hotfix ----
-_TRAITS = """// ---- terminal-stage traits (gcgen hotfix) ----------------------------------
-// TransformPQC / TransformChaCha20Poly1305 are class templates; a bare
-// template-name is not a valid type argument for std::is_same_v. Pattern-match
-// the specialization instead.
-template<typename T> struct is_pqc_terminal : std::false_type {};
-template<typename G> struct is_pqc_terminal<TransformPQC<G>> : std::true_type {};
-template<typename T> struct is_chacha_terminal : std::false_type {};
-template<typename G> struct is_chacha_terminal<TransformChaCha20Poly1305<G>> : std::true_type {};
-
-"""
-def fix_header(path):
-    p = Path(path)
-    text = p.read_text(encoding="utf-8")
-    if "is_pqc_terminal" in text:
-        info(f"{p}: already fixed; nothing to do"); return 0
-    n1 = len(re.findall(r"std::is_same_v<\s*Operations\s*,\s*TransformPQC\s*>", text))
-    n2 = len(re.findall(r"std::is_same_v<\s*Operations\s*,\s*TransformChaCha20Poly1305\s*>", text))
-    if n1 + n2 == 0:
-        raise GcError(f"{p}: neither broken pattern nor traits found; fix manually")
-    text = re.sub(r"std::is_same_v<\s*Operations\s*,\s*TransformPQC\s*>", "is_pqc_terminal<Operations>::value", text)
-    text = re.sub(r"std::is_same_v<\s*Operations\s*,\s*TransformChaCha20Poly1305\s*>", "is_chacha_terminal<Operations>::value", text)
-    m = re.search(r"template\s*<[^>]*>\s*class\s+GeneticCipherT\s*\{", text)
-    if not m: raise GcError(f"{p}: cannot locate the GeneticCipherT definition")
-    text = text[:m.start()] + _TRAITS + text[m.start():]
-    backup = p.with_suffix(p.suffix + ".bak"); shutil.copy2(p, backup)
-    p.write_text(text, encoding="utf-8")
-    info(f"{p}: replaced {n1}+{n2} is_same_v sites; traits inserted (backup: {backup})")
-    return 0
 
 # --------------------------------------------------------------- toolchain ----
 def hash_hex(data):
