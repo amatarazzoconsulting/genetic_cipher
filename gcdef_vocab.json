@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "operations": [
+    "shuffle", "diffuse", "avalanche", "chacha_aead", "scatter", "mix",
+    "arith_mul", "arith_add", "arith_sub", "arith_div", "arith_negate",
+    "byte_swap", "byte_reverse", "byte_rotate", "word_swap", "word_mix",
+    "xorshift", "sbox", "chunk_permute", "chunk_cascade", "cascade",
+    "spiral", "interleave", "entangle", "fractal_permute",
+    "not", "rotl", "rotr", "reverse", "swap_nibbles", "gray", "xor", "and", "or",
+    "push_mode", "pop_mode", "switch_mode", "mode_cycle", "mode_feedback",
+    "parallel_scatter", "parallel_shuffle", "parallel_diffuse",
+    "noise_white", "noise_pink", "noise_brown", "noise_gaussian",
+    "noise_impulse", "noise_quantum", "noise_adaptive",
+    "hash_chain_mixer", "permute", "rotate", "flip", "swap",
+    "buffer_bitwise", "buffer_bitwise128", "radix_dictionary",
+    "chacha_legacy", "chaos_inject", "buffer_mixer", "dual_block_weave",
+    "instruction_cascade", "state_machine_mix", "loop_fusion", "block_resonance"
+  ],
+  "settings_keys": [
+    "diffusion_rounds", "shuffle_passes", "scatter_passes", "noise_level",
+    "minimum_encrypted_size", "seed_bytes", "key_derivation_rounds",
+    "container_chunk_size", "shape_coverage", "shape_subdivision",
+    "shape_min_size", "shape_max_size", "shape_recursive", "shape_depth",
+    "enable_rotation", "enable_flip"
+  ],
+  "top_keys": [
+    "component", "abi", "settings", "pipeline", "outputs",
+    "ciphers", "pools", "extensions", "process", "routines",
+    "toolchain", "params", "application", "declares", "adapters"
+  ],
+  "pool_keys": [
+    "selection", "rotation", "traversal", "scope", "run", "members",
+    "weights", "sequence", "pool", "rounds", "seed", "direction",
+    "name", "stages", "type", "apply", "chunk", "width", "flush",
+    "host", "port", "path", "chain", "returns", "args"
+  ],
+  "enum_values": [
+    "byte", "word16", "word32", "word64", "block",
+    "bit1", "bit2", "bit3", "bit5", "bit6", "nibble",
+    "x86_64", "arm64", "aarch64", "wasm32", "native",
+    "linux", "macos", "windows", "wasm",
+    "shared", "static", "c_header", "python", "tests",
+    "console", "fileproc", "socket", "app", "cmake", "pkgconfig", "sealed",
+    "gcc", "clang", "msvc", "emscripten", "custom",
+    "CryptographicPRNG", "GeneticPrng", "LegacyGeneticPrng",
+    "EnhancedPrng", "ChaChaPrng", "UltimatePrng",
+    "random", "round_robin", "shuffle_cycle", "weighted_random", "sequence",
+    "forward", "reverse", "ping_pong", "random_permutation",
+    "select_one_leaf", "all_leaves", "depth_first", "breadth_first",
+    "per_message", "per_round",
+    "input", "plain", "cipher", "container", "output",
+    "encrypt", "decrypt",
+    "extends", "stdin", "buffer", "pipeline", "pool", "socket", "file",
+    "stdout", "callback"
+  ]
+}
