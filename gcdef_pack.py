@@ -1,33 +1,37 @@
 #!/usr/bin/env python3
 """
-gcdef_pack.py — compact, encrypt, and run gcgen YAML definitions as .gcdef
+gcdef_pack.py — compact, dictionary-compress, gzip, and encrypt gcgen
+YAML definitions as .gcdef / .gcdef.enc
 
-Workflow:
-  (one-time)  build the bootstrap component with gcgen
-  (both nodes) keep the same bootstrap library + credentials
+New in v2:
+  * Internal dictionary: repeated names (cipher names, pool names, member
+    names, etc.) are collected into a dictionary embedded in the archive.
+    Every occurrence becomes a compact dictionary ID.
+  * Bitpacking: integers use compact varint; small ints cost 1 byte.
+    Dictionary IDs use the minimum width for the dictionary size.
+  * Gzip: the archive is gzipped before writing (outer magic GZD1).
+    Encrypted archives are gzipped then encrypted (outer magic GZE1).
 
-  pack   cipher.yaml            -> cipher.gcdef         (compressed only)
-  pack   cipher.yaml --encrypt  -> cipher.gcdef.enc     (compressed + encrypted)
-  unpack cipher.gcdef           -> restored.yaml
-  unpack cipher.gcdef.enc       -> restored.yaml        (needs bootstrap)
-  run    cipher.gcdef[.enc]     -> restore YAML + invoke gcgen
-
-Encryption is delegated to a gcgen-built component (the "bootstrap"): its
-C ABI encrypt/decrypt is called via ctypes. The compressed archive is encrypted
-as a single opaque blob; the header inside the .gcdef.enc format records
-the bootstrap component name and ABI version so mismatched nodes fail fast.
+Usage:
+  python gcdef_pack.py pack   cipher.yaml -o cipher.gcdef
+  python gcdef_pack.py pack   cipher.yaml --encrypt --bootstrap-lib lib.so -o cipher.gcdef.enc
+  python gcdef_pack.py unpack cipher.gcdef -o restored.yaml
+  python gcdef_pack.py run    cipher.gcdef --gcgen tools/gcgen.py --build
+  python gcdef_pack.py info   cipher.gcdef
 """
 
 import sys
 import os
 import re
 import json
+import gzip
 import struct
 import ctypes
 import subprocess
 import tempfile
 import argparse
 import hashlib
+from collections import Counter
 from pathlib import Path
 
 try:
@@ -44,25 +48,41 @@ except ImportError:
 DEFAULT_VOCAB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                   "gcdef_vocab.json")
 
-MAGIC_PLAIN = b"GCD2"     # compressed archive
-MAGIC_ENC   = b"GCE1"     # encrypted wrapper (compressed inside)
-ENC_VERSION = 1
+MAGIC_GZ_PLAIN = b"GZD1"   # gzipped plain archive
+MAGIC_GZ_ENC   = b"GZE1"   # gzipped encrypted archive
+MAGIC_RAW      = b"GCD2"   # uncompressed inner archive (inside gzip)
+MAGIC_RAW_ENC  = b"GCE1"   # uncompressed wrapper (used by bootstrap)
+INNER_VERSION  = 3         # bumped from 2 for dictionary + bitpack
+ENC_VERSION    = 1
 
-T_NULL  = 0
-T_BOOL  = 1
-T_INT   = 2
-T_FLOAT = 3
-T_STR   = 4
-T_LIST  = 5
-T_DICT  = 6
-T_VOCAB = 7
-T_CPP   = 8
+# Type codes
+T_NULL      = 0
+T_BOOL      = 1
+T_INT       = 2
+T_FLOAT     = 3
+T_STR       = 4
+T_LIST      = 5
+T_DICT      = 6
+T_VOCAB     = 7
+T_CPP       = 8
+T_DICT_REF  = 9    # reference to internal dictionary entry
 
-INLINE_TAG = 255
+INLINE_TAG  = 255
 
 CPP_BLOCK_KEYS     = {"cpp"}
 CPP_LINE_LIST_KEYS = {"declares"}
 _INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.MULTILINE)
+
+# Keys whose string values should be collected into the internal dictionary
+# when they are repeated. These are the "named entities" in a gcgen definition.
+DICT_KEY_CANDIDATES = {
+    "name", "cipher", "pool", "chain", "routine", "ext", "extension",
+    "member", "members", "stage", "type",
+}
+
+# Keys whose list-of-string values are references to named entities
+# (e.g. pools.members: [fast, wide]).
+DICT_REF_LIST_KEYS = {"members", "ciphers", "pools"}
 
 
 # ============================================================
@@ -92,10 +112,11 @@ def load_vocab(path):
 
 
 # ============================================================
-# Varint / zigzag
+# Varint / zigzag (bitpacking helpers)
 # ============================================================
 
 def _varint_encode(n):
+    """Unsigned LEB128. Small values (0-63) cost 1 byte."""
     out = bytearray()
     while True:
         b = n & 0x7F
@@ -126,12 +147,11 @@ def _zigzag_decode(z):
 
 
 # ============================================================
-# C++ include extraction / inlining
+# C++ include extraction / inlining (unchanged from v1)
 # ============================================================
 
 def _extract_includes(text, base_dir):
     mapping = {}
-    missing = []
     for m in _INCLUDE_RE.finditer(text):
         delim, path = m.group(1), m.group(2)
         cand = os.path.normpath(os.path.join(base_dir, path))
@@ -140,10 +160,8 @@ def _extract_includes(text, base_dir):
                 with open(cand, "r", encoding="utf-8") as f:
                     mapping[path] = f.read()
             except (UnicodeDecodeError, OSError):
-                missing.append(path)
-        elif delim == '"':
-            missing.append(path)
-    return mapping, missing
+                pass
+    return mapping
 
 def _inline_block(text, include_map):
     if not include_map:
@@ -168,104 +186,240 @@ def _encode_cpp_payload(text, inc_map):
 
 
 # ============================================================
-# Encoder
+# Dictionary collection pass
 # ============================================================
 
-def _encode_value(val, key=None, base_dir=None):
-    if val is None:
-        return T_NULL, b""
-    if isinstance(val, bool):
-        return T_BOOL, bytes([1 if val else 0])
-    if isinstance(val, int):
-        return T_INT, _varint_encode(_zigzag_encode(val))
-    if isinstance(val, float):
-        return T_FLOAT, struct.pack("<d", val)
-    if isinstance(val, str):
-        if val in VOCAB:
-            return T_VOCAB, bytes([VOCAB[val]])
-        raw = val.encode("utf-8")
-        return T_STR, _varint_encode(len(raw)) + raw
-    if isinstance(val, list):
-        if key in CPP_LINE_LIST_KEYS and base_dir is not None:
-            text = "\n".join(val)
-            inc_map, _ = _extract_includes(text, base_dir)
-            return T_CPP, _encode_cpp_payload(text, inc_map)
-        parts = [_encode_record(item, base_dir=base_dir) for item in val]
-        return T_LIST, _varint_encode(len(val)) + b"".join(parts)
-    if isinstance(val, dict):
-        parts = []
-        for k, v in val.items():
-            if isinstance(k, str) and k in VOCAB:
-                key_bytes = bytes([VOCAB[k]])
+class DictCollector:
+    """Walk the YAML structure and collect repeated name-like strings.
+
+    Strategy:
+      * Walk every dict. For keys in DICT_KEY_CANDIDATES (name, cipher,
+        pool, etc.), if the value is a string, count it.
+      * Walk list values under DICT_REF_LIST_KEYS (members, ciphers, pools)
+        and count string elements.
+      * After counting, any string that appears more than once AND is not
+        already a vocabulary entry is a dictionary candidate.
+    """
+    def __init__(self):
+        self.counts = Counter()
+
+    def walk(self, node, parent_key=None):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in DICT_KEY_CANDIDATES and isinstance(v, str):
+                    self.counts[v] += 1
+                elif k in DICT_REF_LIST_KEYS and isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, str):
+                            self.counts[item] += 1
+                self.walk(v, parent_key=k)
+        elif isinstance(node, list):
+            for item in node:
+                self.walk(item, parent_key=parent_key)
+
+    def build(self):
+        # Only strings that appear more than once and are not in the
+        # top-level vocabulary become dictionary entries.
+        entries = [s for s, c in self.counts.items()
+                   if c > 1 and s not in VOCAB]
+        # Deterministic ordering: sort alphabetically
+        entries.sort()
+        return entries
+
+
+# ============================================================
+# Encoder (v2: dictionary + bitpack)
+# ============================================================
+
+class Encoder:
+    def __init__(self, dict_entries, base_dir):
+        self.dict_entries = dict_entries
+        self.dict_index = {s: i for i, s in enumerate(dict_entries)}
+        self.base_dir = base_dir
+        # Dictionary ID width: 1 byte if <=255 entries, else 2
+        self.dict_id_width = 1 if len(dict_entries) <= 255 else 2
+
+    def encode(self, data):
+        """Encode the whole YAML dict to bytes (inner, uncompressed)."""
+        if not isinstance(data, dict):
+            raise ValueError("YAML root must be a mapping")
+        body = bytearray()
+        body += MAGIC_RAW
+        body += bytes([INNER_VERSION])
+        # Dictionary block: count + entries
+        body += _varint_encode(len(self.dict_entries))
+        for entry in self.dict_entries:
+            eb = entry.encode("utf-8")
+            body += _varint_encode(len(eb)) + eb
+        # Top-level key count
+        body += struct.pack("<H", len(data))
+        # Top-level records
+        for k, v in data.items():
+            body += self._encode_key(k)
+            body += self._encode_record(v, key=k)
+        return bytes(body)
+
+    def _encode_key(self, k):
+        if k in VOCAB:
+            tag_bytes = bytes([VOCAB[k]])
+        else:
+            raw = str(k).encode("utf-8")
+            tag_bytes = bytes([INLINE_TAG]) + _varint_encode(len(raw)) + raw
+        return _varint_encode(len(tag_bytes)) + tag_bytes
+
+    def _encode_record(self, val, key=None):
+        # C++ block with includes
+        if isinstance(val, str) and key in CPP_BLOCK_KEYS:
+            inc_map = _extract_includes(val, self.base_dir)
+            if inc_map:
+                payload = _encode_cpp_payload(val, inc_map)
+                return bytes([T_CPP]) + _varint_encode(len(payload)) + payload
+        # Dictionary reference (repeated name)
+        if isinstance(val, str) and val in self.dict_index:
+            entry = self.dict_index[val]
+            if self.dict_id_width == 1:
+                return bytes([T_DICT_REF, entry])
             else:
-                raw_k = str(k).encode("utf-8")
-                key_bytes = bytes([INLINE_TAG]) + _varint_encode(len(raw_k)) + raw_k
-            val_bytes = _encode_record(v, key=k, base_dir=base_dir)
-            parts.append(_varint_encode(len(key_bytes)) + key_bytes + val_bytes)
-        return T_DICT, _varint_encode(len(val)) + b"".join(parts)
-    raise TypeError(f"Unsupported type: {type(val)}")
+                return bytes([T_DICT_REF]) + struct.pack("<H", entry)
+        t, payload = self._encode_value(val, key=key)
+        if t == T_VOCAB:
+            return bytes([t]) + payload
+        return bytes([t]) + _varint_encode(len(payload)) + payload
 
-def _encode_record(val, key=None, base_dir=None):
-    if isinstance(val, str) and key in CPP_BLOCK_KEYS and base_dir is not None:
-        inc_map, _ = _extract_includes(val, base_dir)
-        if inc_map:
-            payload = _encode_cpp_payload(val, inc_map)
-            return bytes([T_CPP]) + _varint_encode(len(payload)) + payload
-    t, payload = _encode_value(val, key=key, base_dir=base_dir)
-    if t == T_VOCAB:
-        return bytes([t]) + payload
-    return bytes([t]) + _varint_encode(len(payload)) + payload
+    def _encode_value(self, val, key=None):
+        if val is None:
+            return T_NULL, b""
+        if isinstance(val, bool):
+            return T_BOOL, bytes([1 if val else 0])
+        if isinstance(val, int):
+            return T_INT, _varint_encode(_zigzag_encode(val))
+        if isinstance(val, float):
+            return T_FLOAT, struct.pack("<d", val)
+        if isinstance(val, str):
+            if val in VOCAB:
+                return T_VOCAB, bytes([VOCAB[val]])
+            raw = val.encode("utf-8")
+            return T_STR, _varint_encode(len(raw)) + raw
+        if isinstance(val, list):
+            if key in CPP_LINE_LIST_KEYS:
+                text = "\n".join(val)
+                inc_map = _extract_includes(text, self.base_dir)
+                return T_CPP, _encode_cpp_payload(text, inc_map)
+            parts = [self._encode_record(item, key=key) for item in val]
+            return T_LIST, _varint_encode(len(val)) + b"".join(parts)
+        if isinstance(val, dict):
+            parts = []
+            for k, v in val.items():
+                parts.append(self._encode_key(k))
+                parts.append(self._encode_record(v, key=k))
+            return T_DICT, _varint_encode(len(val)) + b"".join(parts)
+        raise TypeError(f"Unsupported type: {type(val)}")
 
 
 # ============================================================
-# Decoder
+# Decoder (v2)
 # ============================================================
 
-def _decode_payload(type_code, payload, sidecar_dir=None, inline_includes=True):
-    if type_code == T_NULL:
-        return None
-    if type_code == T_BOOL:
-        return payload[0] != 0
-    if type_code == T_VOCAB:
-        tag = payload[0]
-        if tag == INLINE_TAG:
-            ln, p = _varint_decode(payload, 1)
-            return payload[p:p + ln].decode("utf-8")
-        return REVERSE_VOCAB[tag]
-    if type_code == T_INT:
-        zz, _ = _varint_decode(payload, 0)
-        return _zigzag_decode(zz)
-    if type_code == T_FLOAT:
-        return struct.unpack("<d", payload)[0]
-    if type_code == T_STR:
-        return payload.decode("utf-8")
-    if type_code == T_LIST:
-        count, p = _varint_decode(payload, 0)
-        out = []
+class Decoder:
+    def __init__(self, dict_entries, sidecar_dir=None, inline_includes=True):
+        self.dict_entries = dict_entries
+        self.sidecar_dir = sidecar_dir
+        self.inline_includes = inline_includes
+
+    def decode(self, buf):
+        if buf[:4] != MAGIC_RAW:
+            raise ValueError(f"bad inner magic: {buf[:4]!r}")
+        version = buf[4]
+        if version != INNER_VERSION:
+            raise ValueError(f"unsupported inner version: {version}")
+        pos = 5
+        # Dictionary block
+        n_dict, pos = _varint_decode(buf, pos)
+        # The dictionary entries were already parsed by unpack_archive_bytes
+        # and passed to the constructor; skip past them here.
+        for _ in range(n_dict):
+            ln, pos = _varint_decode(buf, pos)
+            pos += ln
+        # Top-level key count
+        count = struct.unpack("<H", buf[pos:pos + 2])[0]
+        pos += 2
+        data = {}
         for _ in range(count):
-            v, p = _decode_record_from(payload, p,
-                                       sidecar_dir=sidecar_dir,
-                                       inline_includes=inline_includes)
-            out.append(v)
-        return out
-    if type_code == T_DICT:
-        count, p = _varint_decode(payload, 0)
-        out = {}
-        for _ in range(count):
-            klen, p = _varint_decode(payload, p)
-            kraw = payload[p:p + klen]
-            p += klen
-            if kraw[0] == INLINE_TAG:
-                kl, kp = _varint_decode(kraw, 1)
-                key = kraw[kp:kp + kl].decode("utf-8")
+            key, pos = self._decode_key(buf, pos)
+            val, pos = self._decode_record(buf, pos)
+            data[key] = val
+        if pos != len(buf):
+            raise ValueError(f"trailing bytes: {len(buf) - pos}")
+        return data
+
+    def _decode_key(self, buf, pos):
+        klen, pos = _varint_decode(buf, pos)
+        kraw = buf[pos:pos + klen]
+        pos += klen
+        if kraw[0] == INLINE_TAG:
+            kl, kp = _varint_decode(kraw, 1)
+            return kraw[kp:kp + kl].decode("utf-8"), pos
+        return REVERSE_VOCAB[kraw[0]], pos
+
+    def _decode_record(self, buf, pos):
+        t = buf[pos]
+        pos += 1
+        if t == T_DICT_REF:
+            if len(self.dict_entries) <= 255:
+                idx = buf[pos]
+                pos += 1
             else:
-                key = REVERSE_VOCAB[kraw[0]]
-            v, p = _decode_record_from(payload, p,
-                                       sidecar_dir=sidecar_dir,
-                                       inline_includes=inline_includes)
-            out[key] = v
-        return out
-    if type_code == T_CPP:
+                idx = struct.unpack("<H", buf[pos:pos + 2])[0]
+                pos += 2
+            return self.dict_entries[idx], pos
+        if t == T_NULL:
+            return None, pos
+        if t == T_BOOL:
+            return (buf[pos] != 0), pos + 1
+        if t == T_VOCAB:
+            tag = buf[pos]
+            if tag == INLINE_TAG:
+                ln, p = _varint_decode(buf, pos + 1)
+                return buf[p:p + ln].decode("utf-8"), p + ln
+            return REVERSE_VOCAB[tag], pos + 1
+        # Length-prefixed types
+        ln, pos = _varint_decode(buf, pos)
+        payload = buf[pos:pos + ln]
+        pos += ln
+        if t == T_INT:
+            zz, _ = _varint_decode(payload, 0)
+            return _zigzag_decode(zz), pos
+        if t == T_FLOAT:
+            return struct.unpack("<d", payload)[0], pos
+        if t == T_STR:
+            return payload.decode("utf-8"), pos
+        if t == T_LIST:
+            count, p = _varint_decode(payload, 0)
+            out = []
+            for _ in range(count):
+                v, p = self._decode_record(payload, p)
+                out.append(v)
+            return out, pos
+        if t == T_DICT:
+            count, p = _varint_decode(payload, 0)
+            out = {}
+            for _ in range(count):
+                klen, p = _varint_decode(payload, p)
+                kraw = payload[p:p + klen]
+                p += klen
+                if kraw[0] == INLINE_TAG:
+                    kl, kp = _varint_decode(kraw, 1)
+                    key = kraw[kp:kp + kl].decode("utf-8")
+                else:
+                    key = REVERSE_VOCAB[kraw[0]]
+                v, p = self._decode_record(payload, p)
+                out[key] = v
+            return out, pos
+        if t == T_CPP:
+            return self._decode_cpp(payload), pos
+        raise ValueError(f"Unknown type code: {t}")
+
+    def _decode_cpp(self, payload):
         nparts, p = _varint_decode(payload, 0)
         blen, p = _varint_decode(payload, p)
         body = payload[p:p + blen].decode("utf-8")
@@ -279,121 +433,97 @@ def _decode_payload(type_code, payload, sidecar_dir=None, inline_includes=True):
             content = payload[p:p + clen].decode("utf-8")
             p += clen
             inc_map[path] = content
-        if sidecar_dir is not None:
-            os.makedirs(sidecar_dir, exist_ok=True)
+        if self.sidecar_dir is not None:
+            os.makedirs(self.sidecar_dir, exist_ok=True)
             for path, content in inc_map.items():
                 rel = path.lstrip("/\\")
-                dst = os.path.normpath(os.path.join(sidecar_dir, rel))
+                dst = os.path.normpath(os.path.join(self.sidecar_dir, rel))
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 with open(dst, "w", encoding="utf-8") as f:
                     f.write(content)
-            if inline_includes:
+            if self.inline_includes:
                 return _inline_block(body, inc_map)
             return body
         return _inline_block(body, inc_map)
-    raise ValueError(f"Unknown type code: {type_code}")
-
-def _decode_record_from(buf, pos, sidecar_dir=None, inline_includes=True):
-    type_code = buf[pos]
-    pos += 1
-    if type_code in (T_NULL, T_BOOL, T_VOCAB):
-        if type_code == T_VOCAB:
-            tag = buf[pos]
-            if tag == INLINE_TAG:
-                ln, p = _varint_decode(buf, pos + 1)
-                return buf[p:p + ln].decode("utf-8"), p + ln
-            return REVERSE_VOCAB[tag], pos + 1
-        return _decode_payload(type_code, buf[pos:pos + 1],
-                               sidecar_dir=sidecar_dir,
-                               inline_includes=inline_includes), pos + 1
-    ln, pos = _varint_decode(buf, pos)
-    payload = buf[pos:pos + ln]
-    pos += ln
-    return _decode_payload(type_code, payload,
-                           sidecar_dir=sidecar_dir,
-                           inline_includes=inline_includes), pos
 
 
 # ============================================================
-# Plain archive pack / unpack
+# Archive pack / unpack (gzip wrapper)
 # ============================================================
+
+def _read_inner_dict(buf):
+    """Read the dictionary entries from an inner archive buffer."""
+    if buf[:4] != MAGIC_RAW:
+        raise ValueError(f"bad inner magic: {buf[:4]!r}")
+    version = buf[4]
+    if version != INNER_VERSION:
+        raise ValueError(f"unsupported inner version: {version}")
+    pos = 5
+    n, pos = _varint_decode(buf, pos)
+    entries = []
+    for _ in range(n):
+        ln, pos = _varint_decode(buf, pos)
+        entries.append(buf[pos:pos + ln].decode("utf-8"))
+        pos += ln
+    return entries
 
 def pack_yaml_bytes(yaml_path):
+    """Return gzipped inner archive bytes."""
     with open(yaml_path, "r", encoding="utf-8") as f:
         data = yaml.safe_load(f)
     if not isinstance(data, dict):
         raise ValueError("YAML root must be a mapping")
     base_dir = os.path.dirname(os.path.abspath(yaml_path))
-    body = bytearray()
-    body += MAGIC_PLAIN
-    body += bytes([2])  # version
-    body += struct.pack("<H", len(data))
-    for k, v in data.items():
-        if k in VOCAB:
-            key_bytes = bytes([VOCAB[k]])
-        else:
-            raw = str(k).encode("utf-8")
-            key_bytes = bytes([INLINE_TAG]) + _varint_encode(len(raw)) + raw
-        body += _varint_encode(len(key_bytes)) + key_bytes
-        body += _encode_record(v, key=k, base_dir=base_dir)
-    return bytes(body)
 
-def unpack_archive_bytes(buf, out_path,
-                         sidecar_dir=None, inline_includes=True):
-    if buf[:4] != MAGIC_PLAIN:
+    # Pass 1: collect dictionary candidates
+    collector = DictCollector()
+    collector.walk(data)
+    dict_entries = collector.build()
+
+    # Pass 2: encode with dictionary
+    enc = Encoder(dict_entries, base_dir)
+    inner = enc.encode(data)
+
+    # Pass 3: gzip
+    gz = gzip.compress(inner, compresslevel=9)
+
+    # Outer header: magic + version + uncompressed size (for diagnostics)
+    header = MAGIC_GZ_PLAIN + bytes([1]) + struct.pack("<I", len(inner))
+    return header + gz
+
+def unpack_archive_bytes(buf, out_path, sidecar_dir=None, inline_includes=True):
+    """Read a gzipped archive buffer and restore YAML to out_path."""
+    if buf[:4] != MAGIC_GZ_PLAIN:
         raise ValueError(f"bad magic: {buf[:4]!r}")
     version = buf[4]
-    if version != 2:
-        raise ValueError(f"unsupported archive version: {version}")
-    count = struct.unpack("<H", buf[5:7])[0]
-    pos = 7
-    data = {}
-    for _ in range(count):
-        klen, pos = _varint_decode(buf, pos)
-        kraw = buf[pos:pos + klen]
-        pos += klen
-        if kraw[0] == INLINE_TAG:
-            kl, kp = _varint_decode(kraw, 1)
-            key = kraw[kp:kp + kl].decode("utf-8")
-        else:
-            key = REVERSE_VOCAB[kraw[0]]
-        val, pos = _decode_record_from(buf, pos,
-                                       sidecar_dir=sidecar_dir,
-                                       inline_includes=inline_includes)
-        data[key] = val
-    if pos != len(buf):
-        raise ValueError(f"trailing bytes: {len(buf) - pos}")
+    if version != 1:
+        raise ValueError(f"unsupported gz wrapper version: {version}")
+    inner_size = struct.unpack("<I", buf[5:9])[0]
+    gz = buf[9:]
+    inner = gzip.decompress(gz)
+    if len(inner) != inner_size:
+        raise ValueError(f"inner size mismatch: expected {inner_size}, got {len(inner)}")
+
+    dict_entries = _read_inner_dict(inner)
+    dec = Decoder(dict_entries, sidecar_dir=sidecar_dir,
+                  inline_includes=inline_includes)
+    data = dec.decode(inner)
     with open(out_path, "w", encoding="utf-8") as f:
         yaml.safe_dump(data, f, sort_keys=False, default_flow_style=False,
                        allow_unicode=True)
 
 
 # ============================================================
-# Bootstrap encryption component (ctypes)
+# Bootstrap encryption (unchanged)
 # ============================================================
 
 class BootstrapCipher:
-    """Wraps a gcgen-built component's C ABI for encrypt/decrypt.
-
-    The library must export the standard v2 surface:
-      <prefix>_cipher_create
-      <prefix>_cipher_destroy
-      <prefix>_set_password
-      <prefix>_set_electronic_password
-      <prefix>_set_seed
-      <prefix>_encrypt
-      <prefix>_decrypt
-      <prefix>_last_error
-      <prefix>_abi_version
-      <prefix>_component_name
-    """
-
     def __init__(self, lib_path, prefix="gc",
                  password=b"", electronic=b"", seed=b""):
         self.prefix = prefix
         self.lib = ctypes.CDLL(lib_path)
         self._bind()
-        abi = self.lib.__getattr__(f"{prefix}_abi_version")
+        abi = getattr(self.lib, f"{prefix}_abi_version")
         abi.restype = ctypes.c_int
         if abi() != 2:
             raise RuntimeError(f"bootstrap ABI mismatch: {abi()}")
@@ -432,7 +562,8 @@ class BootstrapCipher:
     def _crypt(self, name, data):
         fn = self._f(name, ctypes.c_int,
                      [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
-                      ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)])
+                      ctypes.c_void_p, ctypes.c_size_t,
+                      ctypes.POINTER(ctypes.c_size_t)])
         in_buf = ctypes.create_string_buffer(data)
         n = ctypes.c_size_t()
         fn(self.h, in_buf, len(data), None, 0, ctypes.byref(n))
@@ -464,7 +595,7 @@ class BootstrapCipher:
 
 
 # ============================================================
-# Encrypted wrapper format
+# Encrypted wrapper
 # ============================================================
 
 def _bootstrap_fingerprint(lib_path):
@@ -473,13 +604,12 @@ def _bootstrap_fingerprint(lib_path):
 
 def pack_encrypted(yaml_path, out_path, lib_path, prefix,
                    password, electronic, seed):
-    """Compressed archive + bootstrap encrypt -> .gcdef.enc"""
-    plain = pack_yaml_bytes(yaml_path)
+    gz_archive = pack_yaml_bytes(yaml_path)
     with BootstrapCipher(lib_path, prefix, password, electronic, seed) as bc:
-        cipher = bc.encrypt(plain)
+        cipher = bc.encrypt(gz_archive)
     fp = _bootstrap_fingerprint(lib_path)
     header = bytearray()
-    header += MAGIC_ENC
+    header += MAGIC_GZ_ENC
     header += bytes([ENC_VERSION])
     pref = prefix.encode("utf-8")
     header += bytes([len(pref)]) + pref
@@ -492,8 +622,8 @@ def pack_encrypted(yaml_path, out_path, lib_path, prefix,
           f"{out_path} ({os.path.getsize(out_path)} B)")
 
 def _read_enc_header(buf):
-    if buf[:4] != MAGIC_ENC:
-        raise ValueError(f"not a {MAGIC_ENC!r} file")
+    if buf[:4] != MAGIC_GZ_ENC:
+        raise ValueError(f"not a {MAGIC_GZ_ENC!r} file")
     pos = 4
     ver = buf[pos]; pos += 1
     if ver != ENC_VERSION:
@@ -508,8 +638,8 @@ def _read_enc_header(buf):
         raise ValueError("truncated ciphertext")
     return prefix, fp, cipher
 
-def unpack_encrypted(enc_path, out_yaml,
-                     lib_path, password, electronic, seed,
+def unpack_encrypted(enc_path, out_yaml, lib_path,
+                     password, electronic, seed,
                      sidecar_dir=None, inline_includes=True):
     with open(enc_path, "rb") as f:
         buf = f.read()
@@ -522,8 +652,8 @@ def unpack_encrypted(enc_path, out_yaml,
             f"  local:   {actual_fp}\n"
             "Both nodes must use the same bootstrap component binary.")
     with BootstrapCipher(lib_path, prefix, password, electronic, seed) as bc:
-        plain = bc.decrypt(cipher)
-    unpack_archive_bytes(plain, out_yaml,
+        gz_archive = bc.decrypt(cipher)
+    unpack_archive_bytes(gz_archive, out_yaml,
                          sidecar_dir=sidecar_dir,
                          inline_includes=inline_includes)
     print(f"unpacked (decrypted): {enc_path} -> {out_yaml}")
@@ -541,21 +671,20 @@ def run_gcgen(input_path, gcgen_path, extra_args,
     try:
         with open(input_path, "rb") as f:
             magic = f.read(4)
-        if magic == MAGIC_ENC:
+        if magic == MAGIC_GZ_ENC:
             if not lib_path:
                 raise RuntimeError("encrypted input requires --bootstrap-lib")
             unpack_encrypted(input_path, tmp_path, lib_path,
                              password, electronic, seed,
                              sidecar_dir=sidecar_dir,
                              inline_includes=inline_includes)
-        elif magic == MAGIC_PLAIN:
+        elif magic == MAGIC_GZ_PLAIN:
             with open(input_path, "rb") as f:
                 unpack_archive_bytes(f.read(), tmp_path,
                                      sidecar_dir=sidecar_dir,
                                      inline_includes=inline_includes)
             print(f"unpacked: {input_path} -> {tmp_path}")
         else:
-            # assume YAML; copy as-is
             with open(input_path, "rb") as f, open(tmp_path, "wb") as w:
                 w.write(f.read())
         cmd = [sys.executable, gcgen_path, "--input", tmp_path] + extra_args
@@ -569,6 +698,42 @@ def run_gcgen(input_path, gcgen_path, extra_args,
 
 
 # ============================================================
+# Info
+# ============================================================
+
+def info(input_path):
+    with open(input_path, "rb") as f:
+        buf = f.read()
+    print(f"file: {input_path}  size: {len(buf)} B")
+    if buf[:4] == MAGIC_GZ_PLAIN:
+        version = buf[4]
+        inner_size = struct.unpack("<I", buf[5:9])[0]
+        print(f"type: gzipped plain archive  wrapper version: {version}")
+        print(f"inner (uncompressed) size: {inner_size} B")
+        print(f"compression ratio (outer/inner): {len(buf) / inner_size:.3f}")
+        try:
+            inner = gzip.decompress(buf[9:])
+            entries = _read_inner_dict(inner)
+            print(f"internal dictionary entries: {len(entries)}")
+            if entries:
+                preview = ", ".join(entries[:10])
+                if len(entries) > 10:
+                    preview += f", … (+{len(entries) - 10})"
+                print(f"dictionary preview: {preview}")
+        except Exception as e:
+            print(f"decompress failed: {e}")
+    elif buf[:4] == MAGIC_GZ_ENC:
+        prefix, fp, cipher = _read_enc_header(buf)
+        print(f"type: gzipped encrypted archive  prefix: {prefix}")
+        print(f"bootstrap fingerprint: {fp[:16]}...")
+        print(f"ciphertext size: {len(cipher)} B")
+    elif buf[:4] == MAGIC_RAW:
+        print(f"type: raw inner archive (uncompressed, no gzip wrapper)")
+    else:
+        print(f"unknown type: {buf[:4]!r}")
+
+
+# ============================================================
 # CLI
 # ============================================================
 
@@ -579,15 +744,14 @@ def _creds_from_args(a):
     return pw, el, sd
 
 def main():
-    ap = argparse.ArgumentParser(description="gcgen YAML <-> .gcdef[.enc]")
+    ap = argparse.ArgumentParser(description="gcgen YAML <-> .gcdef[.enc] (v2)")
     ap.add_argument("--vocab", default=DEFAULT_VOCAB_FILE)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_pack = sub.add_parser("pack")
     p_pack.add_argument("input")
     p_pack.add_argument("-o", "--output", required=True)
-    p_pack.add_argument("--encrypt", action="store_true",
-                        help="encrypt using a bootstrap component")
+    p_pack.add_argument("--encrypt", action="store_true")
     p_pack.add_argument("--bootstrap-lib", default=None)
     p_pack.add_argument("--prefix", default="gc")
     p_pack.add_argument("--password", default=None)
@@ -640,13 +804,14 @@ def main():
             data = pack_yaml_bytes(args.input)
             with open(args.output, "wb") as f:
                 f.write(data)
-            print(f"packed: {args.input} ({os.path.getsize(args.input)} B) -> "
+            orig = os.path.getsize(args.input)
+            print(f"packed: {args.input} ({orig} B) -> "
                   f"{args.output} ({len(data)} B)")
 
     elif args.cmd == "unpack":
         with open(args.input, "rb") as f:
             magic = f.read(4)
-        if magic == MAGIC_ENC:
+        if magic == MAGIC_GZ_ENC:
             if not args.bootstrap_lib:
                 print("encrypted input requires --bootstrap-lib", file=sys.stderr)
                 sys.exit(2)
@@ -666,18 +831,7 @@ def main():
             print(f"unpacked: {args.input} -> {args.output}")
 
     elif args.cmd == "info":
-        with open(args.input, "rb") as f:
-            buf = f.read()
-        print(f"file: {args.input}  size: {len(buf)} B")
-        if buf[:4] == MAGIC_PLAIN:
-            print(f"type: plain archive  version: {buf[4]}")
-        elif buf[:4] == MAGIC_ENC:
-            prefix, fp, cipher = _read_enc_header(buf)
-            print(f"type: encrypted archive  prefix: {prefix}")
-            print(f"bootstrap fingerprint: {fp[:16]}...")
-            print(f"ciphertext size: {len(cipher)} B")
-        else:
-            print(f"unknown type: {buf[:4]!r}")
+        info(args.input)
 
     elif args.cmd == "run":
         extra = ["--include", args.include]
