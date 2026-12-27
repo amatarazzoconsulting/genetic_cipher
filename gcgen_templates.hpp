@@ -27,7 +27,7 @@ inline void set_param(creds& k, const std::string& name, const uint8_t* p, size_
         const int kind = kParamKind[i];                 // 0 u64, 1 u32, 2 bool, 3 text, 4 bytes
         if ((kind == 0 && n != 8) || (kind == 1 && n != 4) || (kind == 2 && n != 1))
             throw std::runtime_error("params: '" + name + "' has the wrong size");
-        k.params[name].assign(p, p + n);
+        if (n == 0) k.params[name].clear(); else k.params[name].assign(p, p + n);
         return;
     }
     throw std::runtime_error("params: unknown parameter '" + name + "'");
@@ -262,15 +262,15 @@ GC_EXPORT void  gc_cipher_destroy(void* h) {
 }
 GC_EXPORT int gc_set_password(void* h, const uint8_t* p, size_t n) {
     if (!h || (!p && n)) return GC_ARG;
-    static_cast<gc_handle*>(h)->k.pw.assign(p, p + n); return GC_OK;
+    auto& v = static_cast<gc_handle*>(h)->k.pw; if (n == 0) v.clear(); else v.assign(p, p + n); return GC_OK;
 }
 GC_EXPORT int gc_set_electronic_password(void* h, const uint8_t* p, size_t n) {
     if (!h || (!p && n)) return GC_ARG;
-    static_cast<gc_handle*>(h)->k.ep.assign(p, p + n); return GC_OK;
+    auto& v = static_cast<gc_handle*>(h)->k.ep; if (n == 0) v.clear(); else v.assign(p, p + n); return GC_OK;
 }
 GC_EXPORT int gc_set_seed(void* h, const uint8_t* p, size_t n) {
     if (!h || (!p && n)) return GC_ARG;
-    static_cast<gc_handle*>(h)->k.seed.assign(p, p + n); return GC_OK;
+    auto& v = static_cast<gc_handle*>(h)->k.seed; if (n == 0) v.clear(); else v.assign(p, p + n); return GC_OK;
 }
 GC_EXPORT int gc_set_param(void* h, const char* name, const uint8_t* p, size_t n) {
     g_err.clear();
