@@ -14,12 +14,221 @@ Exit codes: 0 ok, 1 definition error, 2 usage, 3 header set unusable,
             4 component build failed, 5 auxiliary build failed, 6 tests failed,
             7 lint found errors.
 """
-import argparse, hashlib, importlib.util, json, math, os, re, shlex, shutil, struct, subprocess, sys
+import argparse, hashlib, importlib.util, json, math, os, platform, re, shlex, shutil, struct, subprocess, sys, tarfile, tempfile, urllib.error, urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-TOOL_VERSION = "4.0.0"
+TOOL_VERSION = "4.1.0"
 ABI_VERSION = 2
+
+
+# ------------------------------------------------------ OpenSSL bootstrap --
+# OpenSSL is an external dependency; gcgen downloads only official immutable
+# release archives and verifies the publisher-provided SHA-256 sidecar before
+# extraction or execution. The default is the maintained 3.5 LTS line.
+OPENSSL_DEFAULT_VERSION = "3.5.10"
+OPENSSL_RELEASE_URL = "https://github.com/openssl/openssl/releases/download/openssl-{version}/openssl-{version}.tar.gz"
+
+class OpenSSLBuildError(Exception):
+    pass
+
+def _openssl_download(url, destination):
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp = destination.with_name(destination.name + ".part")
+    request = urllib.request.Request(url, headers={"User-Agent": f"gcgen/{TOOL_VERSION}"})
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response, tmp.open("wb") as out:
+            while True:
+                block = response.read(1024 * 1024)
+                if not block:
+                    break
+                out.write(block)
+        tmp.replace(destination)
+    except (OSError, urllib.error.URLError) as exc:
+        tmp.unlink(missing_ok=True)
+        raise OpenSSLBuildError(f"download failed for {url}: {exc}") from exc
+    return destination
+
+def _openssl_sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+def _openssl_expected_sha256(version, cache_dir, explicit=None):
+    if explicit:
+        value = str(explicit).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise OpenSSLBuildError("--openssl-sha256 must be exactly 64 hexadecimal characters")
+        return value
+    sidecar = Path(cache_dir) / f"openssl-{version}.tar.gz.sha256"
+    if not sidecar.is_file():
+        url = OPENSSL_RELEASE_URL.format(version=version) + ".sha256"
+        _openssl_download(url, sidecar)
+    contents = sidecar.read_text(encoding="ascii", errors="replace")
+    match = re.search(r"(?i)\b([0-9a-f]{64})\b", contents)
+    if not match:
+        raise OpenSSLBuildError(f"official SHA-256 sidecar has no digest: {sidecar}")
+    return match.group(1).lower()
+
+def _openssl_safe_extract(archive, destination):
+    destination = Path(destination).resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, "r:gz") as tf:
+        members = tf.getmembers()
+        for member in members:
+            name = Path(member.name)
+            if name.is_absolute() or ".." in name.parts:
+                raise OpenSSLBuildError(f"unsafe path in OpenSSL source archive: {member.name}")
+            # Reject links and special files; the official release archive does
+            # not need them, and rejecting them avoids extraction redirection.
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise OpenSSLBuildError(f"unsupported link/special entry in OpenSSL archive: {member.name}")
+            target = (destination / name).resolve()
+            if target != destination and destination not in target.parents:
+                raise OpenSSLBuildError(f"archive entry escapes extraction directory: {member.name}")
+        tf.extractall(destination, members=members)
+    expected = destination / Path(archive).name.removesuffix(".tar.gz")
+    if expected.is_dir():
+        return expected
+    candidates = [x for x in destination.iterdir() if x.is_dir()]
+    if len(candidates) != 1:
+        raise OpenSSLBuildError("cannot determine extracted OpenSSL source directory")
+    return candidates[0]
+
+def _openssl_configure_target():
+    machine = platform.machine().lower()
+    if sys.platform.startswith("linux"):
+        if machine in ("x86_64", "amd64"):
+            return "linux-x86_64"
+        if machine in ("aarch64", "arm64"):
+            return "linux-aarch64"
+        if machine in ("i386", "i686", "x86"):
+            return "linux-x86"
+        raise OpenSSLBuildError(f"unsupported Linux host architecture for automatic OpenSSL build: {machine}")
+    if sys.platform == "darwin":
+        if machine in ("arm64", "aarch64"):
+            return "darwin64-arm64-cc"
+        if machine in ("x86_64", "amd64"):
+            return "darwin64-x86_64-cc"
+        raise OpenSSLBuildError(f"unsupported macOS host architecture for automatic OpenSSL build: {machine}")
+    if sys.platform == "win32":
+        return "VC-WIN64A" if sys.maxsize > 2**32 else "VC-WIN32"
+    raise OpenSSLBuildError(
+        f"automatic OpenSSL source builds are not configured for {sys.platform}; "
+        "build OpenSSL for the target platform separately and pass --openssl-prefix"
+    )
+
+def build_openssl(version=OPENSSL_DEFAULT_VERSION, prefix=".gcgen/deps/openssl",
+                  cache_dir=".gcgen/cache/openssl", jobs=None, explicit_sha256=None,
+                  static_only=False, force=False):
+    if not re.fullmatch(r"3\.5\.\d+", str(version)):
+        raise OpenSSLBuildError("gcgen currently pins OpenSSL to the supported 3.5 LTS series (version must be 3.5.x)")
+    prefix = Path(prefix).expanduser().resolve()
+    cache_dir = Path(cache_dir).expanduser().resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    marker = prefix / "gcgen-openssl.json"
+    if marker.is_file() and not force:
+        try:
+            state = json.loads(marker.read_text(encoding="utf-8"))
+            if state.get("version") == version and state.get("static_only") == bool(static_only):
+                if (prefix / "include/openssl/opensslv.h").is_file():
+                    info(f"using existing OpenSSL {version} installation at {prefix}")
+                    return prefix
+        except (OSError, ValueError):
+            pass
+    archive = cache_dir / f"openssl-{version}.tar.gz"
+    expected = _openssl_expected_sha256(version, cache_dir, explicit_sha256)
+    if archive.is_file() and _openssl_sha256_file(archive) != expected:
+        warn("cached OpenSSL archive checksum mismatch; removing cached archive")
+        archive.unlink()
+    if not archive.is_file():
+        _openssl_download(OPENSSL_RELEASE_URL.format(version=version), archive)
+    actual = _openssl_sha256_file(archive)
+    if actual != expected:
+        archive.unlink(missing_ok=True)
+        raise OpenSSLBuildError(f"OpenSSL SHA-256 mismatch: expected {expected}, got {actual}")
+    info(f"verified OpenSSL {version} source archive (SHA-256 {actual})")
+
+    source = _openssl_safe_extract(archive, cache_dir / "src")
+    target = _openssl_configure_target()
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    perl = shutil.which("perl")
+    if not perl:
+        raise OpenSSLBuildError("OpenSSL source build requires Perl on PATH")
+    configure = [perl, "Configure", target, f"--prefix={prefix}",
+                 f"--openssldir={prefix / 'ssl'}", "--libdir=lib", "no-tests"]
+    if static_only:
+        configure.append("no-shared")
+    info("configuring OpenSSL for " + target)
+    subprocess.run(configure, cwd=source, check=True)
+    if sys.platform == "win32":
+        make = shutil.which("nmake")
+        if not make:
+            raise OpenSSLBuildError("Windows OpenSSL source builds require Visual Studio Build Tools (nmake)")
+        subprocess.run([make], cwd=source, check=True)
+        subprocess.run([make, "install_sw"], cwd=source, check=True)
+    else:
+        make = shutil.which("gmake") or shutil.which("make")
+        if not make:
+            raise OpenSSLBuildError("OpenSSL source build requires make or gmake")
+        count = max(1, int(jobs or (os.cpu_count() or 2)))
+        subprocess.run([make, "-j", str(count)], cwd=source, check=True)
+        subprocess.run([make, "install_sw"], cwd=source, check=True)
+    marker.write_text(json.dumps({
+        "version": version, "sha256": actual, "configure_target": target,
+        "static_only": bool(static_only), "prefix": str(prefix)
+    }, indent=2) + "\n", encoding="utf-8")
+    info(f"installed OpenSSL {version} to {prefix}")
+    return prefix
+
+def configure_openssl_prefix(prefix, sp=None):
+    prefix = Path(prefix).expanduser().resolve()
+    include = prefix / "include"
+    version_header = include / "openssl/opensslv.h"
+    if not version_header.is_file():
+        raise OpenSSLBuildError(f"OpenSSL headers not found at {version_header}")
+    header_text = version_header.read_text(encoding="ascii", errors="replace")
+    major = re.search(r"^#\s*define\s+OPENSSL_VERSION_MAJOR\s+(\d+)", header_text, re.M)
+    minor = re.search(r"^#\s*define\s+OPENSSL_VERSION_MINOR\s+(\d+)", header_text, re.M)
+    if major and minor and (int(major.group(1)), int(minor.group(1))) < (3, 5):
+        raise OpenSSLBuildError("genetic_cipher requires OpenSSL 3.5 or newer; supplied prefix is older")
+    lib_candidates = [prefix / "lib", prefix / "lib64"]
+    lib = next((x for x in lib_candidates if x.is_dir()), prefix / "lib")
+    os.environ["OPENSSL_ROOT_DIR"] = str(prefix)
+    os.environ["OPENSSL_INCLUDE_DIR"] = str(include)
+    os.environ["CMAKE_PREFIX_PATH"] = str(prefix) + (os.pathsep + os.environ["CMAKE_PREFIX_PATH"] if os.environ.get("CMAKE_PREFIX_PATH") else "")
+    for env_name, value in (("CPATH", include), ("CPLUS_INCLUDE_PATH", include),
+                            ("C_INCLUDE_PATH", include), ("LIBRARY_PATH", lib)):
+        os.environ[env_name] = str(value) + (os.pathsep + os.environ[env_name] if os.environ.get(env_name) else "")
+    if sys.platform == "darwin":
+        key = "DYLD_LIBRARY_PATH"
+        runtime_dirs = [lib]
+    elif os.name == "nt":
+        key = "PATH"
+        runtime_dirs = [prefix / "bin", lib]
+        os.environ["INCLUDE"] = str(include) + (os.pathsep + os.environ["INCLUDE"] if os.environ.get("INCLUDE") else "")
+        os.environ["LIB"] = str(lib) + (os.pathsep + os.environ["LIB"] if os.environ.get("LIB") else "")
+    else:
+        key = "LD_LIBRARY_PATH"
+        runtime_dirs = [lib]
+    for runtime_dir in reversed(runtime_dirs):
+        os.environ[key] = str(runtime_dir) + (os.pathsep + os.environ[key] if os.environ.get(key) else "")
+    if sp is not None:
+        for key, value in (("include", str(include)), ("libpath", str(lib))):
+            if value not in sp.build.setdefault(key, []):
+                sp.build[key].append(value)
+        # OpenSSL SSL and Crypto are explicitly linked for the downloaded build.
+        for name in ("ssl", "crypto"):
+            if name not in sp.build.setdefault("link", []):
+                sp.build["link"].append(name)
+        sp.toolchain["openssl_root"] = str(prefix)
+        sp.toolchain["openssl_static"] = bool((prefix / "gcgen-openssl.json").is_file() and
+            json.loads((prefix / "gcgen-openssl.json").read_text(encoding="utf-8")).get("static_only"))
+    info(f"OpenSSL include and library paths configured from {prefix}")
+    return prefix
 
 # ---------------------------------------------------------------- YAML input --
 # PyYAML is used when present; otherwise a built-in subset loader handles the
@@ -703,7 +912,7 @@ def validate(sp, ops, settings_table):
             if len(p.weights) != len(p.members): raise GcError(f"pool '{p.name}': weights needs one positive weight per member")
             if any(w <= 0 or w > 0xFFFFFFFF for w in p.weights): raise GcError(f"pool '{p.name}': weights must be positive uint32")
         for idx in p.sequence:
-            if idx >= len(p.members): raise GcError(f"pool '{p.name}': sequence index {idx} is outside member list")
+            if idx < 0 or idx >= len(p.members): raise GcError(f"pool '{p.name}': sequence index {idx} is outside member list (valid: 0..{len(p.members)-1})")
         for m in p.members:
             found = next((c for c in sp.ciphers if c.name == m), None)
             if not found: raise GcError(f"pool '{p.name}': unknown member cipher '{m}'")
@@ -1147,15 +1356,15 @@ GC_EXPORT void @PREFIX@_cipher_destroy(void* vh) {
 }
 GC_EXPORT int @PREFIX@_set_password(void* vh, const uint8_t* p, size_t n) {
     if (!vh || (!p && n)) return GC_ARG;
-    static_cast<gc_handle*>(vh)->k.pw.assign(p, p + n); return GC_OK;
+    auto& v = static_cast<gc_handle*>(vh)->k.pw; if (n == 0) v.clear(); else v.assign(p, p + n); return GC_OK;
 }
 GC_EXPORT int @PREFIX@_set_electronic_password(void* vh, const uint8_t* p, size_t n) {
     if (!vh || (!p && n)) return GC_ARG;
-    static_cast<gc_handle*>(vh)->k.ep.assign(p, p + n); return GC_OK;
+    auto& v = static_cast<gc_handle*>(vh)->k.ep; if (n == 0) v.clear(); else v.assign(p, p + n); return GC_OK;
 }
 GC_EXPORT int @PREFIX@_set_seed(void* vh, const uint8_t* p, size_t n) {
     if (!vh || (!p && n)) return GC_ARG;
-    static_cast<gc_handle*>(vh)->k.seed.assign(p, p + n); return GC_OK;
+    auto& v = static_cast<gc_handle*>(vh)->k.seed; if (n == 0) v.clear(); else v.assign(p, p + n); return GC_OK;
 }
 GC_EXPORT int @PREFIX@_set_param(void* vh, const char* name, const uint8_t* p, size_t n) {
     g_err.clear();
@@ -1234,6 +1443,7 @@ GC_EXPORT int @PREFIX@_set_sink(void* vh, void (*cb)(void*, const uint8_t*, size
     auto* h = static_cast<gc_handle*>(vh);
     h->sink = cb; h->sink_user = user; return GC_OK;
 }
+@CHAIN_PROTOTYPES@
 GC_EXPORT int @PREFIX@_on_key(void* vh, uint32_t key, uint32_t mods) {
     g_err.clear();
     if (!vh) return GC_ARG;
@@ -1387,6 +1597,10 @@ def emit_component(sp):
                   f"{p.lo}, {p.hi}, {_SEL[p.selection]}, {_ROT[p.rotation]}, {_TRAV[p.traversal]}, {scope}, "
                   f"{_csv(p.sequence)}, {_csv(p.weights)}, src, fwd); break;\n")
     state_decl, state_member, funcs, chain_cases, chain_names, kbcalls = _chain_codegen(sp)
+    chain_prototypes = "\n".join(
+        f"static int chain_run_{i}(gc_handle*, const uint8_t*, size_t, core::bytes&);"
+        for i in range(len(sp.chains))
+    )
     uses_socket = any(s.type == "socket" for ch in sp.chains for s in ch.stages)
     socket_include = f'#include "{sp.name}_socket.hpp"' if uses_socket else ""
     routines = []
@@ -1402,7 +1616,7 @@ def emit_component(sp):
         "@POOL_NAMES@": names, "@POOL_SIZES@": sizes, "@POOL_CASES@": cases,
         "@SOCKET_INCLUDE@": socket_include, "@CHAIN_STATE_DECL@": state_decl,
         "@CHAIN_STATE_MEMBER@": state_member, "@CHAIN_FUNCS@": funcs,
-        "@CHAIN_CASES@": chain_cases, "@CHAIN_COUNT@": str(len(sp.chains)),
+        "@CHAIN_PROTOTYPES@": chain_prototypes, "@CHAIN_CASES@": chain_cases, "@CHAIN_COUNT@": str(len(sp.chains)),
         "@CHAIN_NAMES@": chain_names, "@KEYBOARD_CHAINS@": kbcalls,
         "@ROUTINES@": "\n".join(routines)})
 
@@ -1487,7 +1701,8 @@ def emit_app(sp):
     return (sp.comment + f"\n// Generated by gcgen: application {app['name']}\n"
             + f'#include "{sp.name}_core.hpp"\n' + f'#include "{sp.name}_ext.hpp"\n'
             + f"namespace core = {sp.name}_core;\nnamespace ext = {sp.name}_ext;\n"
-            + "\n".join(e.cpp for e in sp.cpp_exts) + "\n" + app["cpp"] + "\n")
+            + (f"\nnamespace {sp.name}_ext {{\n" + "\n".join(e.cpp for e in sp.cpp_exts) + "\n} // namespace " + sp.name + "_ext\n" if sp.cpp_exts else "")
+            + app["cpp"] + "\n")
 
 # --------------------------------------------------------- header arrangement --
 def find_header_dir(include_dirs):
@@ -1506,9 +1721,8 @@ def check_and_arrange_headers(include_dirs, out_include, extra_headers):
     seed = (src / "genetic_seed.hpp").read_text(encoding="utf-8", errors="replace")
     problems = []
     if "is_pqc_terminal" not in main:
-        problems.append("genetic_cipher.hpp lacks is_pqc_terminal "
-                        "(the std::is_same_v<Operations, TransformPQC> bug); "
-                        "reinstall the genetic_cipher headers")
+        problems.append("genetic_cipher.hpp lacks is_pqc_terminal (the std::is_same_v<Operations, TransformPQC> bug). "
+                        f"Fix it with:  python gcgen.py --fix-header \"{src / 'genetic_cipher.hpp'}\"")
     if "seed_wide" not in iface: problems.append("genetic_cipher_prng_interface.hpp lacks seed_wide (too old)")
     if "seed_wide" not in main and "SeedMaterial" not in seed: problems.append("genetic_seed.hpp lacks wide-seed support (too old)")
     if problems: raise HeaderError("; ".join(problems))
@@ -1523,6 +1737,36 @@ def check_and_arrange_headers(include_dirs, out_include, extra_headers):
         shutil.copy2(found, out_include / found.name); arranged.append(found.name)
     info(f"arranged {len(arranged)} headers into {out_include}")
     return src, arranged
+
+# ------------------------------------------------------------------ hotfix ----
+_TRAITS = """// ---- terminal-stage traits (gcgen hotfix) ----------------------------------
+// TransformPQC / TransformChaCha20Poly1305 are class templates; a bare
+// template-name is not a valid type argument for std::is_same_v. Pattern-match
+// the specialization instead.
+template<typename T> struct is_pqc_terminal : std::false_type {};
+template<typename G> struct is_pqc_terminal<TransformPQC<G>> : std::true_type {};
+template<typename T> struct is_chacha_terminal : std::false_type {};
+template<typename G> struct is_chacha_terminal<TransformChaCha20Poly1305<G>> : std::true_type {};
+
+"""
+def fix_header(path):
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    if "is_pqc_terminal" in text:
+        info(f"{p}: already fixed; nothing to do"); return 0
+    n1 = len(re.findall(r"std::is_same_v<\s*Operations\s*,\s*TransformPQC\s*>", text))
+    n2 = len(re.findall(r"std::is_same_v<\s*Operations\s*,\s*TransformChaCha20Poly1305\s*>", text))
+    if n1 + n2 == 0:
+        raise GcError(f"{p}: neither broken pattern nor traits found; fix manually")
+    text = re.sub(r"std::is_same_v<\s*Operations\s*,\s*TransformPQC\s*>", "is_pqc_terminal<Operations>::value", text)
+    text = re.sub(r"std::is_same_v<\s*Operations\s*,\s*TransformChaCha20Poly1305\s*>", "is_chacha_terminal<Operations>::value", text)
+    m = re.search(r"template\s*<[^>]*>\s*class\s+GeneticCipherT\s*\{", text)
+    if not m: raise GcError(f"{p}: cannot locate the GeneticCipherT definition")
+    text = text[:m.start()] + _TRAITS + text[m.start():]
+    backup = p.with_suffix(p.suffix + ".bak"); shutil.copy2(p, backup)
+    p.write_text(text, encoding="utf-8")
+    info(f"{p}: replaced {n1}+{n2} is_same_v sites; traits inserted (backup: {backup})")
+    return 0
 
 # --------------------------------------------------------------- toolchain ----
 def hash_hex(data):
@@ -1552,6 +1796,11 @@ def _links(sp):
     if "crypto" not in links: links.append("crypto")
     return links
 
+def _msvc_lib_name(name):
+    # OpenSSL's Windows import/static libraries are named libssl.lib and
+    # libcrypto.lib; ordinary user libraries retain the conventional name.lib.
+    return f"lib{name}.lib" if name in ("ssl", "crypto") else f"{name}.lib"
+
 def shared_cmd(sp, dir_, platform, archs, include_dirs):
     cxx = bget(sp,"cxx","g++"); std = bget(sp,"std","c++20"); opt = bget(sp,"opt","2")
     src = dir_ / f"{sp.name}_component.cpp"
@@ -1564,10 +1813,12 @@ def shared_cmd(sp, dir_, platform, archs, include_dirs):
     if fam == "msvc":
         cmd = [cxx,"/nologo",f"/std:{std}","/O2" if opt in ("2","3") else "/Od","/EHsc","/LD"]
         cmd += [f"/I{d}" for d in incs] + [f"/D{d}" for d in defs] + cflags + [str(src), f"/Fe:{out}","/link"]
-        cmd += [f"/LIBPATH:{d}" for d in sp.build.get("libpath",[])] + [f"{l}.lib" for l in _links(sp)] + lflags
+        cmd += [f"/LIBPATH:{d}" for d in sp.build.get("libpath",[])] + [ _msvc_lib_name(l) for l in _links(sp)] + lflags
     elif fam == "emscripten":
         cmd = [cxx,f"-std={std}",f"-O{opt}","-sSIDE_MODULE=1"] + [f"-I{d}" for d in incs] + [f"-D{d}" for d in defs]
-        cmd += cflags + [str(src),"-o",str(out)] + lflags
+        cmd += cflags + [str(src),"-o",str(out)]
+        cmd += [f"-L{d}" for d in sp.build.get("libpath", [])]
+        cmd += [f"-l{l}" for l in _links(sp)] + lflags
     else:
         cmd = [cxx,f"-std={std}",f"-O{opt}","-fPIC","-dynamiclib" if platform=="macos" else "-shared"]
         if hidden: cmd += ["-fvisibility=hidden"]
@@ -1595,7 +1846,7 @@ def exe_cmd(sp, dir_, platform, archs, include_dirs, src, out, extra):
     incs = _incs(sp, dir_, include_dirs); defs = sp.build.get("define", []); af = _arch_flags(sp, platform, archs)
     if _fam(sp)=="msvc":
         cmd = [cxx,"/nologo",f"/std:{std}","/O2","/EHsc"] + [f"/I{d}" for d in incs] + [f"/D{d}" for d in defs] + [str(src),f"/Fe:{out}","/link"]
-        cmd += [f"/LIBPATH:{d}" for d in sp.build.get("libpath",[])] + [f"{l}.lib" for l in _links(sp)] + extra
+        cmd += [f"/LIBPATH:{d}" for d in sp.build.get("libpath",[])] + [ _msvc_lib_name(l) for l in _links(sp)] + extra
     else:
         cmd = [cxx,f"-std={std}",f"-O{opt}"] + [f"-I{d}" for d in incs] + [f"-D{d}" for d in defs] + af + [str(src),"-o",str(out)]
         cmd += [f"-L{d}" for d in sp.build.get("libpath",[])] + [f"-l{l}" for l in _links(sp)] + ["-pthread"] + extra
@@ -1653,35 +1904,55 @@ int main(int argc, char** argv) {
 # ------------------------------------------------------- build description ----
 def emit_cmake(sp, dir_, include_dirs):
     t = [x for x in sp.targets if x in _OUTPUT_TYPES] or ["shared"]
-    L = ["# Generated by gcgen (python). Build description for " + sp.name,
-         "cmake_minimum_required(VERSION 3.16)", f"project({sp.name} LANGUAGES CXX)",
+    name = sp.name
+    L = ["# Generated by gcgen (python). Build description for " + name,
+         "cmake_minimum_required(VERSION 3.16)", f"project({name} LANGUAGES CXX)",
          "set(CMAKE_CXX_STANDARD 20)", "set(CMAKE_CXX_STANDARD_REQUIRED ON)",
-         "set(CMAKE_POSITION_INDEPENDENT_CODE ON)",
-         "find_package(OpenSSL REQUIRED)", "find_package(Threads REQUIRED)"]
-    srcs = [f"{sp.name}_component.cpp", f"{sp.name}_ext.cpp"]
+         "set(CMAKE_POSITION_INDEPENDENT_CODE ON)"]
+    openssl_root = sp.toolchain.get("openssl_root")
+    if openssl_root:
+        L.append(f'set(OPENSSL_ROOT_DIR "{openssl_root}")')
+        L.append(f'set(CMAKE_PREFIX_PATH "{openssl_root};${{CMAKE_PREFIX_PATH}}")')
+        if sp.toolchain.get("openssl_static"):
+            L.append("set(OPENSSL_USE_STATIC_LIBS TRUE)")
+    L += ["find_package(OpenSSL 3.5 REQUIRED COMPONENTS SSL Crypto)",
+          "find_package(Threads REQUIRED)"]
+    srcs = [f"{name}_component.cpp", f"{name}_ext.cpp"]
+    targets = []
     if "shared" in t or "sealed" in t:
-        L += [f"add_library({sp.name} SHARED {' '.join(srcs)})",
-              f"target_include_directories({sp.name} PRIVATE include ${{CMAKE_CURRENT_SOURCE_DIR}})",
-              f"target_link_libraries({sp.name} PRIVATE OpenSSL::Crypto Threads::Threads)"]
+        L.append(f"add_library({name} SHARED {' '.join(srcs)})")
+        targets.append(name)
     if "static" in t:
-        L += [f"add_library({sp.name}_static STATIC {' '.join(srcs)})",
-              f"target_include_directories({sp.name}_static PRIVATE include ${{CMAKE_CURRENT_SOURCE_DIR}})",
-              f"target_link_libraries({sp.name}_static PRIVATE OpenSSL::Crypto Threads::Threads)"]
-    for d in sp.build.get("define", []): L.append(f"target_compile_definitions({sp.name} PRIVATE {d})")
-    for d in include_dirs: L.append(f'target_include_directories({sp.name} PRIVATE "{d}")')
-    for d in sp.build.get("libpath", []): L.append(f'target_link_directories({sp.name} PRIVATE "{d}")')
-    for l in sp.build.get("link", []):
-        if l != "crypto": L.append(f"target_link_libraries({sp.name} PRIVATE {l})")
-    exe_targets = {"tests": f"{sp.name}_tests.cpp", "console": f"{sp.name}_console.cpp",
-                   "fileproc": f"{sp.name}_files.cpp", "socket": f"{sp.name}_socket_demo.cpp",
-                   "app": f"{sp.name}_app.cpp"}
-    for tgt, src in exe_targets.items():
-        if tgt not in t: continue
+        L.append(f"add_library({name}_static STATIC {' '.join(srcs)})")
+        targets.append(name + "_static")
+    exe_targets = {"tests": f"{name}_tests.cpp", "console": f"{name}_console.cpp",
+                   "fileproc": f"{name}_files.cpp", "socket": f"{name}_socket_demo.cpp",
+                   "app": f"{name}_app.cpp"}
+    for kind, src in exe_targets.items():
+        if kind not in t:
+            continue
         exe = src[:-4]
-        L += [f"add_executable({exe} {src} {sp.name}_ext.cpp)",
-              f"target_include_directories({exe} PRIVATE include ${{CMAKE_CURRENT_SOURCE_DIR}})",
-              f"target_link_libraries({exe} PRIVATE OpenSSL::Crypto Threads::Threads ${{CMAKE_DL_LIBS}})"]
-    (dir_ / "CMakeLists.txt").write_text("\n".join(L) + "\n", encoding="utf-8")
+        L.append(f"add_executable({exe} {src} {name}_ext.cpp)")
+        targets.append(exe)
+    for target in targets:
+        L.append(f'target_include_directories({target} PRIVATE include "${{CMAKE_CURRENT_SOURCE_DIR}}")')
+        for d in include_dirs:
+            L.append(f'target_include_directories({target} PRIVATE "{d}")')
+        for d in sp.build.get("define", []):
+            L.append(f"target_compile_definitions({target} PRIVATE {d})")
+        for d in sp.build.get("libpath", []):
+            L.append(f'target_link_directories({target} PRIVATE "{d}")')
+        for flag in sp.build.get("compile-flags", []):
+            L.append(f'target_compile_options({target} PRIVATE "{flag}")')
+        for flag in sp.build.get("link-flags", []):
+            L.append(f'target_link_options({target} PRIVATE "{flag}")')
+        L.append(f"target_link_libraries({target} PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${{CMAKE_DL_LIBS}})")
+        for lib in sp.build.get("link", []):
+            if lib not in ("ssl", "crypto"):
+                L.append(f"target_link_libraries({target} PRIVATE {lib})")
+    if openssl_root:
+        L.append(f'set_property(TARGET {" ".join(targets)} PROPERTY BUILD_RPATH "{Path(openssl_root) / "lib"}")' if targets else "")
+    (dir_ / "CMakeLists.txt").write_text("\n".join(x for x in L if x) + "\n", encoding="utf-8")
 
 def describe(sp, dir_, platform, archs, include_dirs, arranged, artifacts):
     cmd, libname = shared_cmd(sp, dir_, platform, archs, include_dirs)
@@ -1981,8 +2252,8 @@ pools:
     run: [1, 4]
     members: [{cipher: fast, weight: 1}, {cipher: deep, weight: 5}]
 
-adapters:                          # Python base-adapter extensions
-  - {use: hardened, options: {level: max}}
+# Optional Python adapters can be added with --ext-path; this stock example
+# intentionally has no adapter dependency so it runs from a clean checkout.
 
 extensions:                        # C++ extensions wired through the abstract IExtension interface
   - name: keytap
@@ -2035,6 +2306,16 @@ def main(argv=None):
     ap.add_argument("--fix-header", metavar="HPP", help="patch genetic_cipher.hpp (is_pqc_terminal hotfix) and exit")
     ap.add_argument("--convert", metavar="GC", help="convert a legacy .gc file to YAML and exit")
     ap.add_argument("--print-schema", action="store_true", help="print an annotated cipher.yaml example and exit")
+    ap.add_argument("--fetch-openssl", action="store_true", help="download, verify, build and install OpenSSL 3.5 LTS before building the component")
+    ap.add_argument("--openssl-version", default=OPENSSL_DEFAULT_VERSION, help=f"OpenSSL 3.5.x release to build (default: {OPENSSL_DEFAULT_VERSION})")
+    ap.add_argument("--openssl-prefix", default=".gcgen/deps/openssl", help="OpenSSL installation prefix (also used with --openssl-prefix-only)")
+    ap.add_argument("--openssl-cache", default=".gcgen/cache/openssl", help="cache directory for the verified OpenSSL source archive")
+    ap.add_argument("--openssl-sha256", help="explicit trusted SHA-256 for the OpenSSL archive; otherwise fetch the official release sidecar")
+    ap.add_argument("--openssl-jobs", type=int, help="parallel OpenSSL build jobs (default: CPU count)")
+    ap.add_argument("--openssl-static-only", action="store_true", help="build OpenSSL static libraries only")
+    ap.add_argument("--openssl-force", action="store_true", help="force OpenSSL reconfiguration/rebuild")
+    ap.add_argument("--openssl-prefix-only", action="store_true", help="use an existing OpenSSL prefix without downloading")
+    ap.add_argument("--openssl-only", action="store_true", help="build/configure OpenSSL and exit without generating a component")
     ap.add_argument("--version", action="version", version=f"gcgen {TOOL_VERSION} (abi {ABI_VERSION})")
     args = ap.parse_args(argv)
     _verbose = args.verbose
@@ -2042,6 +2323,22 @@ def main(argv=None):
     try:
         if args.print_schema:
             print(SCHEMA_EXAMPLE); return 0
+        openssl_prefix = None
+        if args.openssl_prefix_only:
+            openssl_prefix = Path(args.openssl_prefix).expanduser().resolve()
+            if not (openssl_prefix / "include/openssl/opensslv.h").is_file():
+                raise OpenSSLBuildError(f"OpenSSL headers not found under {openssl_prefix}; use --fetch-openssl or install OpenSSL 3.5+")
+        if args.openssl_only:
+            if args.fetch_openssl:
+                openssl_prefix = build_openssl(args.openssl_version, args.openssl_prefix,
+                    args.openssl_cache, args.openssl_jobs, args.openssl_sha256,
+                    args.openssl_static_only, args.openssl_force)
+            elif openssl_prefix is not None:
+                configure_openssl_prefix(openssl_prefix)
+            else:
+                raise OpenSSLBuildError("--openssl-only requires --fetch-openssl or --openssl-prefix-only")
+            info(f"OpenSSL dependency ready at {openssl_prefix}")
+            return 0
         if args.fix_header: return fix_header(args.fix_header)
         if args.convert:
             sp = parse_gc(Path(args.convert).read_text(encoding="utf-8"))
@@ -2064,11 +2361,33 @@ def main(argv=None):
         if not tpl_path: raise HeaderError("gcgen_templates.hpp not found; pass --include DIR (the repo root)")
         TEMPLATES = load_templates(tpl_path)
         sp = from_yaml(yaml_load(text))
+        if args.fetch_openssl:
+            selected = str(sp.build.get("select", ["gcc"])[0])
+            declared_platform = str(args.platform or sp.outputs.get("platform", "auto"))
+            host_platform = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux")
+            declared_arches = [str(x) for x in (args.arch or _as_list(sp.toolchain.get("arch", [platform.machine().lower()]))) ]
+            host_arch = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "arm64", "aarch64": "aarch64", "i386": "x86", "i686": "x86"}.get(platform.machine().lower(), platform.machine().lower())
+            if selected in ("emscripten", "custom") or (declared_platform not in ("auto", host_platform)) or any(a not in ("native", host_arch) for a in declared_arches):
+                raise OpenSSLBuildError("--fetch-openssl builds for the local host only; for cross-compilation, build OpenSSL for the target and use --openssl-prefix-only")
+            openssl_prefix = build_openssl(args.openssl_version, args.openssl_prefix,
+                args.openssl_cache, args.openssl_jobs, args.openssl_sha256,
+                args.openssl_static_only, args.openssl_force)
+        if openssl_prefix is not None:
+            configure_openssl_prefix(openssl_prefix, sp)
+            # Also pass the prefix to header arrangement and generated CMake.
+            if str(openssl_prefix / "include") not in args.include:
+                args.include.append(str(openssl_prefix / "include"))
         return generate(sp, args, adapters)
     except HeaderError as e:
         _log("ERR ", str(e)); return 3
     except GcError as e:
         _log("ERR ", str(e)); return 1
+    except OpenSSLBuildError as e:
+        _log("ERR ", str(e)); return 4
+    except subprocess.CalledProcessError as e:
+        _log("ERR ", f"OpenSSL/build command failed with exit code {e.returncode}"); return 4
+    except tarfile.TarError as e:
+        _log("ERR ", f"OpenSSL source archive is invalid: {e}"); return 4
     except FileNotFoundError as e:
         _log("ERR ", str(e)); return 1
 
