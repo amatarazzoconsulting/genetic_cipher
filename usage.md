@@ -1,6 +1,4 @@
-Here is the rewritten `usage.md` tailored specifically for **`gcgen`**, the YAML-driven component factory for `genetic_cipher`. This guide shifts the focus from manual C++ template wiring to declarative YAML generation, including examples, syntax, and an explanation of the `gc_pack` (packaged/sealed component) workflow and its security benefits.
 
----
 
 # `gcgen` Usage Guide: YAML-Driven Cipher Component Factory
 
