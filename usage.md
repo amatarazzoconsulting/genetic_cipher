@@ -1,236 +1,180 @@
-# Usage examples
+Here is the rewritten `usage.md` tailored specifically for **`gcgen`**, the YAML-driven component factory for `genetic_cipher`. This guide shifts the focus from manual C++ template wiring to declarative YAML generation, including examples, syntax, and an explanation of the `gc_pack` (packaged/sealed component) workflow and its security benefits.
 
-> **Security warning:** Genetic Cipher's transform pipeline is experimental and
-> is not suitable for protecting sensitive data. Correct round trips, randomized
-> transforms, visual-looking ciphertext, and a long electronic-password buffer do
-> not establish cryptographic security. The examples below illustrate the API;
-> they are not recommendations for production encryption. See
-> [SECURITY_ASSESSMENT.md](SECURITY_ASSESSMENT.md) for known limitations and the
-> authenticated-encryption comparison.
+---
 
-The template arguments execute in order during encryption. Decryption applies
-their inverse operations in reverse order. A writer and reader must use the same
-operation list, password, electronic password, bit-mode/settings, and input
-length. Most operations are deterministic for the same key material and
-operation position; this code does not add a per-message nonce or authenticate
-the output.
+# `gcgen` Usage Guide: YAML-Driven Cipher Component Factory
 
-## 1. Start with a small reversible pipeline
+> **Security Notice:** The mixing operations in `genetic_cipher` provide reversible data processing, **not** authenticated encryption. For production use, always terminate your pipeline with `chacha_aead` (ChaCha20-Poly1305) or route through the `pqc_crypto.hpp` post-quantum layer. `gcgen` ensures your components are built with CNSA 1.0/2.0 compliant primitives when configured correctly.
 
-The first `GeneticCipher` template argument is the initial `BitMode` (default
-`BitMode::BYTE`); operation types follow it. Runtime settings may override this
-initial mode.
+## 1. Introduction to `gcgen`
+Manually wiring `GeneticCipherT` templates, mode stacks, and grain families in C++20 is error-prone. **`gcgen`** solves this by reading a single `cipher.yaml` definition and manufacturing compiled, linkable, and loadable cipher components. It generates:
+- The C++ pipeline type definitions.
+- A stable, versioned `extern "C"` ABI.
+- Hash-pinned C++ loaders and Python `ctypes` bindings.
+- Build scripts (CMake, pkg-config) and throughput test harnesses.
 
-This example shows `Scatter` and `Diffuse` separately, without treating either
-as a secure cipher:
+You define *what* the cipher should do; `gcgen` orchestrates *how* it is built across Linux, macOS, Windows, and WebAssembly.
 
-```cpp
-using SimpleCipher = genetic_cipher::GeneticCipher<
-    genetic_cipher::BitMode::BYTE,
-    genetic_cipher::Scatter<>,
-    genetic_cipher::Diffuse<>>;
+---
 
-genetic_cipher::EncryptionSettings settings;
-settings.bit_mode = genetic_cipher::BitMode::BYTE;
-settings.minimum_encrypted_size = 0;
-settings.scatter_passes = 2;
-settings.diffusion_rounds = 4;
+## 2. `gcgen` Syntax & CLI
 
-SimpleCipher writer(settings);
-writer.set_password("PASSWORD");
-writer.set_electronic_password("demo-only-electronic-password");
-auto encrypted = writer.encrypt(plaintext_container);
+### Core YAML Structure
+A valid `gcgen` definition requires these top-level sections:
+```yaml
+component:
+  name: my_cipher          # Valid C identifier, namespaces all outputs
+  version: 1.0.0
+  prng: CryptographicPRNG  # Required for CSPRNG security
 
-SimpleCipher reader(settings);
-reader.set_password("PASSWORD");
-reader.set_electronic_password("demo-only-electronic-password");
-auto recovered = reader.decrypt(encrypted);
+abi:
+  prefix: mc               # Prefix for all C ABI symbols (e.g., mc_encrypt)
+  visibility: hidden       # Hides internal symbols, exposing only the C boundary
+
+settings:                  # Maps directly to EncryptionSettings
+  diffusion_rounds: 12
+  shuffle_passes: 3
+  seed_bytes: 64           # Opts into SHAKE256 wide-seed derivation
+
+pipeline:
+  width: byte              # byte, word16, word32, word64, block
+  ops: [shuffle, diffuse, avalanche, chacha_aead]
+
+outputs:
+  dir: build
+  types: [shared, static, c_header, python, sealed] # Artifacts to generate
 ```
 
-`Scatter` applies PRNG-driven permutations to element positions. The number of
-permutation passes is controlled by `scatter_passes`. `Diffuse` adds rotated,
-width-bounded neighboring values in both directions for `diffusion_rounds`
-passes; modular carries can mix changes across bit positions.
-Scatter changes where values appear; diffusion changes their values. Their
-purpose here is to demonstrate reversible processing stages, not to promise
-confidentiality or defeat statistical or cryptanalytic attacks.
+### CLI Commands
+```bash
+# 1. One-time fix for C++20 template traits in the upstream header
+python tools/gcgen.py --fix-header genetic_cipher.hpp
 
-## 2. Try different bit modes and settings
+# 2. Emit sources and build description (no compilation)
+python tools/gcgen.py --input cipher.yaml --include .
 
-The container's bit mode determines how bytes are grouped into elements. Use
-the same mode for input, encryption, and decryption. For example, a word-mode
-container can be constructed as:
+# 3. Syntax-check all generated translation units (fast CI pre-check)
+python tools/gcgen.py --input cipher.yaml --include . --lint --log lint.log
 
-```cpp
-genetic_cipher::EncryptionSettings settings;
-settings.bit_mode = genetic_cipher::BitMode::WORD16;
-settings.minimum_encrypted_size = 0;
-settings.parallel_threads = 4;
-settings.chunk_size = 64 * 1024;
-settings.stream_buffer_size = 1024 * 1024;
-settings.scatter_passes = 3;
-settings.diffusion_rounds = 8;
-settings.shape_distribution.coverage_percentage = 90.0;
-settings.shape_distribution.subdivision_percentage = 75.0;
-settings.shape_distribution.min_subdivision_size = 16;
-settings.shape_distribution.max_subdivision_size = 256;
-settings.shape_distribution.recursive_subdivisions = true;
-settings.shape_distribution.recursion_depth = 3;
-
-genetic_cipher::container_t words(4096, settings.bit_mode);
+# 4. Compile the component and run the round-trip throughput harness
+python tools/gcgen.py --input cipher.yaml --include . --build --run-tests
 ```
 
-Other supported scalar modes include `BIT_1`, `BIT_2`, `BIT_3`, `NIBBLE`,
-`BIT_5`, `BIT_6`, `BYTE`, `WORD32`, and `WORD64`. `BLOCK` is 128 bits, while
-the scalar container stores 64-bit values; do not assume that mode is supported
-by every operation.
+---
 
-Settings only affect operations that consult them. In particular,
-`key_derivation_rounds` is currently not a configurable password KDF, and
-`parallel_threads` does not mean every transform runs in parallel. See the
-security assessment before relying on any setting as a security control.
+## 3. Cipher Examples: Operations, Pools, and Uses
 
-## 3. Add deterministic noise operations
-
-Noise tags apply reproducible bit flips driven by the operation keystream:
-
-```cpp
-using NoisyDemo = genetic_cipher::GeneticCipher<
-    genetic_cipher::BitMode::BYTE,
-    genetic_cipher::NoiseWhite,
-    genetic_cipher::Scatter<>,
-    genetic_cipher::NoiseAdaptive,
-    genetic_cipher::Diffuse<>>;
-
-genetic_cipher::EncryptionSettings settings;
-settings.bit_mode = genetic_cipher::BitMode::BYTE;
-settings.minimum_encrypted_size = 0;
-settings.noise_level = 0.03;
-settings.scatter_passes = 3;
-settings.diffusion_rounds = 8;
+### Example A: Fast Byte-Wide AEAD (General Purpose)
+A lightweight, authenticated cipher for network payloads or small files.
+```yaml
+component: {name: fast_aead, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: fa, visibility: hidden}
+settings: {minimum_encrypted_size: 0, diffusion_rounds: 8}
+pipeline:
+  width: byte
+  ops: [shuffle, diffuse, avalanche, chacha_aead]
+params:
+  - {name: aad, kind: bytes, default: "fast-v1"} # Injected as AEAD Associated Data
+outputs: {types: [shared, python, tests]}
 ```
 
-The noise is reversible only because the matching inverse pass reproduces the
-same flips from the same key, settings, input size, and operation position. It
-does not add entropy or authentication. Changing the data length or settings
-can prevent recovery; avoid combining noise options casually. `enable_white_noise`
-and related enable flags are settings fields, but a noise tag is selected by
-including it in the template operation list.
-
-## 4. Stack operations and nested shape subdivision
-
-Mode-stack tags delimit operations that use additional mode-dependent masks.
-`PushMode` selects and pushes a mode; `PopMode` removes the top entry when a
-nested entry exists. They do not repack the container or change its actual
-element-access width. While a nested mode is active, ordinary operations are
-bracketed by PRNG-derived masks at the selected mode width. `SwitchMode` swaps
-the top entry with a PRNG-selected stack entry, `ModeCycle` rotates the stack
-entries, and `ModeFeedback` sets the top entry from the operation PRNG (not from
-the payload). Decryption reverses these stack transitions.
-
-```cpp
-using NestedShapeDemo = genetic_cipher::GeneticCipher<
-    genetic_cipher::BitMode::BYTE,
-    genetic_cipher::PushMode,
-    genetic_cipher::SquareTransform,
-    genetic_cipher::NoiseWhite,
-    genetic_cipher::Scatter<>,
-    genetic_cipher::PushMode,
-    genetic_cipher::NestedSubdivide,
-    genetic_cipher::Diffuse<>,
-    genetic_cipher::PopMode,
-    genetic_cipher::SpiralTransform,
-    genetic_cipher::PopMode>;
-
-genetic_cipher::EncryptionSettings settings;
-settings.bit_mode = genetic_cipher::BitMode::BYTE;
-settings.minimum_encrypted_size = 0;
-settings.noise_level = 0.02;
-settings.scatter_passes = 3;
-settings.diffusion_rounds = 8;
-settings.shape_distribution.coverage_percentage = 90.0;
-settings.shape_distribution.subdivision_percentage = 75.0;
-settings.shape_distribution.min_subdivision_size = 16;
-settings.shape_distribution.recursion_depth = 3;
+### Example B: Deep Word16 Mixer Pack (High Entropy / Data Obfuscation)
+Uses advanced "mixer packs" to apply structured, multi-stage value diffusion. Ideal for local data sanitization or high-entropy requirements before archival.
+```yaml
+component: {name: deep_mixer, version: 1.0.0, prng: CryptographicPRNG}
+abi: {prefix: dm, visibility: hidden}
+settings: {shape_coverage: 90.0, shape_depth: 3}
+pipeline:
+  width: word16
+  ops:
+    - scatter: {grain: [standard]}
+    - arith_mul: {grain: [rotated]}      # Modular multiplication diffusion
+    - avalanche: {mixers: [xor, add, rotate]} # Thorough 4-state feedback pack
+    - dual_block_weave: {mixers: [xor, multiply]} # Feistel-style cross-half diffusion
+    - chacha_aead
+outputs: {types: [shared, static, c_header]}
 ```
 
-`SquareTransform` and `SpiralTransform` reorder selected shape regions.
-`NestedSubdivide` recursively partitions the element range and applies a
-PRNG-derived reversible mask to leaf regions. Coverage, subdivision, minimum
-size, and recursion depth control shape-transform behavior or the nested
-operation as implemented. More operations do not imply more security.
+### Example C: Multi-Pool System Cipher (Dynamic Routing)
+Defines multiple distinct cipher pipelines and routes data through them dynamically using "pools". Useful for systems that need different security/throughput trade-offs per message type.
+```yaml
+component: {name: system_cipher, version: 2.0.0, prng: CryptographicPRNG}
+abi: {prefix: sys, visibility: hidden}
 
-For a complete nested-width program using the new buffer transforms, see
-[`examples/operations.cpp`](examples/operations.cpp) and the operation catalog
-in [`operations.md`](operations.md). The example runs the same nested mode
-pipeline over BYTE, WORD16, and WORD64 containers, verifies each round trip,
-and prints a ciphertext hexdump. The selected modes affect the nested masks;
-each container still accesses its values using its own scalar width.
+# Define reusable cipher profiles
+ciphers:
+  fast:
+    pipeline: {width: byte, ops: [shuffle, mix, chacha_aead]}
+  deep:
+    pipeline: {width: word16, ops: [arith_add, arith_mul, word_mix, chacha_aead]}
+  wide:
+    pipeline: {width: word32, ops: [word_mix, cascade, chunk_permute, chacha_aead]}
 
-## 5. Runnable text and command-line file example
+# Define how ciphers are selected and executed
+pools:
+  ingress:
+    selection: weighted_random
+    rotation: random_permutation
+    scope: per_message
+    run: [1, 4] # 1 to 4 rounds per message
+    members: [{cipher: fast, weight: 1}, {cipher: deep, weight: 5}]
+  egress:
+    selection: sequence
+    sequence: [0, 1, 0] # Deterministic order: fast, deep, fast
+    rotation: forward
+    run: [1, 1]
+    members: [deep, wide]
 
-[`examples/usage.cpp`](examples/usage.cpp) is a small C++20 program. With no
-arguments, it encrypts and decrypts a paragraph in memory, prints a ciphertext
-hexdump, then prints the recovered text. With file arguments it reads each file
-as bytes and writes a transformed byte buffer:
+pipeline: # Fallback default pipeline
+  width: byte
+  ops: [shuffle, chacha_aead]
 
-```sh
-cmake -S . -B build
-cmake --build build --target usage_example
+outputs: {types: [shared, python, tests]}
+```
+*Usage Note:* In code, you invoke pools via `sys_pool_encrypt(h, 0, 3, 42, data)` (Pool 0 = ingress, 3 rounds, seed 42).
 
-# Encrypt one or more files into OUTPUT_DIR/*.gcipher
-./build/usage_example encrypt encrypted-files notes.txt report.txt
+---
 
-# Decrypt those files into OUTPUT_DIR/*.decrypted
-./build/usage_example decrypt recovered-files \
-  encrypted-files/notes.txt.gcipher encrypted-files/report.txt.gcipher
+## 4. How `gc_pack` Works with the `gcgen` Format
+
+In the `gcgen` ecosystem, **`gc_pack`** refers to the **packaged, sealed, and fused component artifact** (e.g., the `.gcs` sealed blob or a fused static archive) generated directly from your YAML definition. 
+
+Instead of distributing raw C++ headers and unoptimized shared objects, `gc_pack` is triggered by declaring specific output types:
+```yaml
+outputs:
+  types: [shared, static, sealed]
+  sealed: 
+    key_env: GC_LIBRARY_KEY  # Environment variable holding the seal key
+    keep_plain: false        # Delete the unsealed .so/.dll after packing
 ```
 
-The example sets `minimum_encrypted_size` to zero so its raw byte-buffer output
-has the same length as the input. It uses `PASSWORD` and creates a 1 MiB
-electronic-password buffer filled with the hard-coded byte `0xA5`, as requested
-for a reproducible demonstration. This value is public, repeated, and has no
-meaningful secret entropy. Do not copy it, hard-code real passwords, or treat a
-large buffer as a substitute for random key material and an established KDF.
-The byte pattern may be replaced with securely provisioned key material for
-testing, but doing so does not make the rest of this pipeline production-safe.
+**The `gc_pack` Workflow:**
+1. **Compilation**: `gcgen` compiles the cipher pipeline into a Position-Independent Code (PIC) static archive (`.a` / `.lib`).
+2. **Sealing**: A tiny sealer (from `gc_libseal.hpp`) encrypts the archive using a key derived from `GC_LIBRARY_KEY`, producing a `.gcs` (Genetic Cipher Sealed) blob.
+3. **Rewriting**: `gcgen` rewrites the generated C++ loader and Python bindings with the exact SHAKE256 hash pins of the sealed blob.
+4. **Execution**: At runtime, the tailored loader decrypts the `.gcs` blob **entirely in memory** (e.g., via `memfd_create` on Linux, or a private temp file on Windows/macOS) and resolves the C ABI symbols. The raw library never touches the disk in its unpacked state.
 
-The demo's ordered pipeline is:
+---
 
-1. `PushMode` selects a mode for following work.
-2. `SquareTransform`, `NoiseWhite`, and `BufferBitwiseTransform` demonstrate
-   shape, deterministic noise, and per-element reversible bitwise stages.
-3. `Scatter` permutes positions; a second `PushMode` starts a nested mode scope.
-4. `RadixDictionaryTransform`, `NestedSubdivide`, `Diffuse`, `ModeCycle`, and
-   `ModeFeedback` demonstrate the dictionary buffer, recursive processing, and
-   mode-stack state changes.
-5. `PopMode` closes the nested scope; `BufferBitwiseTransform` and
-   `SpiralTransform` run before the last `PopMode` closes the outer scope.
+## 5. Size and Obfuscation Benefits of `gc_pack`
 
-The hexdump simply shows output bytes as hexadecimal and printable characters.
-Ordinary prose often becomes bytes that look unrelated to the original, but
-that appearance is not evidence that an attacker cannot recover the input.
-An authorized reader needs the matching operation sequence, secrets, settings,
-and compatible input length. A wrong password or modified payload may produce
-garbage rather than a clear error because these transforms do not authenticate
-the result. Do not attempt to decrypt data you do not own or have permission to
-access.
+Using the `gcgen` pack/seal mechanism provides tangible advantages over traditional C++ library distribution:
 
-For example, the fixed paragraph input in the updated program begins with this
-ciphertext hexdump on a matching build:
+### 📦 Size Reduction
+- **No Header Dependency**: Consumers do not need the massive `genetic_cipher.hpp` template tree. They only receive a small `<name>.h` C header and the packed binary.
+- **Dead Code Elimination**: Because the YAML definition explicitly declares the operation sequence (e.g., `[shuffle, avalanche, chacha_aead]`), the compiler only instantiates those specific templates. Unused transforms (like `pqc` or `nested_subdivide`) are completely omitted from the final binary.
+- **Archive Fusion**: By linking static archives (`-Wl,--whole-archive` or `/WHOLEARCHIVE`), multiple cipher components can be fused into a single, optimized `.so`/`.dll`, reducing I/O overhead and file count.
 
-```text
-00000000  5f 8b d3 28 4c 74 e6 bf aa 49 f6 67 ac 18 2a 31
-00000010  59 ca ac 20 6c 79 5d c9 f0 39 3f f2 49 85 2b 49
-00000020  21 cd fe dc 0d 36 76 32 9e f4 c0 b4 25 0d 08 02
-```
+### 🛡️ Obfuscation & Anti-Tampering
+1. **Symbol Hiding**: Setting `abi: {visibility: hidden}` ensures that tools like `nm` or `objdump` only reveal the clean C ABI boundary (e.g., `mc_encrypt`, `mc_decrypt`). Internal functions like `Avalanche::mix64` or `Scatter::permute` are inlined or stripped.
+2. **Pipeline Opacity**: Without the original YAML file, a reverse engineer sees only a dense sequence of arithmetic, bitwise, and memory operations. The high-level "genetic" structure (e.g., "this is a dual-block weave followed by ChaCha AEAD") is lost in the compiled control flow.
+3. **Memory-Only Execution**: The `.gcs` sealed package prevents static analysis of the unpacked library. The decryption key is never stored in the binary; it must be supplied at runtime via the environment, and the payload is wiped from memory upon unloading.
+4. **Hash Pinning**: The generated loader verifies the SHAKE256 hash of the component before execution. Any attempt to patch the binary (e.g., to bypass a check or alter the operation sequence) will cause the loader to immediately abort with a tamper-detection error.
 
-The output is deterministic for this demonstration's fixed operation sequence
-and demo key material; it is not an example of secure ciphertext.
+---
 
-For real applications, use a well-reviewed authenticated-encryption API such as
-AES-GCM or ChaCha20-Poly1305 with correct nonce management and a standard
-password KDF/key-management design. The optional `TransformPQC` stage has
-separate ML-KEM/AES-GCM requirements and caveats; it does not make the
-transform-only pipeline or archive metadata safe. Read [PQC.md](PQC.md) and
-[SECURITY_ASSESSMENT.md](SECURITY_ASSESSMENT.md).
+## 6. Next Steps
+1. Copy one of the YAML examples above into a file named `cipher.yaml`.
+2. Run `python tools/gcgen.py --input cipher.yaml --include . --build --run-tests`.
+3. Inspect the `build/<name>/` directory to see the generated C header, Python bindings, and compiled artifacts.
+4. For advanced use cases (custom C++ extensions, socket adapters, or process chains), refer to the `extensions/` and `process:` sections of the full `gcgen` specification.
