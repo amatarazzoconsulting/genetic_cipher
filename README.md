@@ -10,11 +10,17 @@
 [![Lint](https://img.shields.io/badge/check-gcgen%20--lint-brightgreen.svg)](#114-lint)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
+# Genetic Cipher Library
+
+Welcome to the **Genetic Cipher** library. Inspired by the ancient cryptographic and mystical traditions of Egypt, this library explores the evolution of secure algorithms, drawing conceptual lineage from the sacred texts and protective spells of antiquity to inform modern genetic algorithmic generation and cryptographic resilience.
+
+Below is the foundational inscription (Unas Spell 145) that inspires our approach.
+
 <table>
   <tr>
     <!-- LEFT COLUMN: VERTICAL HIEROGLYPHS -->
     <td valign="top" style="width: 30%; text-align: center; background-color: #F4E0B9; padding: 25px; border: 2px solid #8B4513; border-radius: 8px;">
-      <span style="font-size: 2.8em; color: #1A0F00; font-weight: 900; line-height: 1.4; letter-spacing: 2px; text-shadow: 1px 1px 2px rgba(0,0,0,0.2);">
+      <span style="font-size: 3em; color: #000000; font-weight: 900; line-height: 1.3; letter-spacing: 2px; text-shadow: 1px 1px 0px rgba(0,0,0,0.15);">
         𓆓 𓌃<br>
         𓁹 𓊨 𓀭<br>
         𓍹 𓃹 𓈖 𓇋 𓋴 𓍺<br>
@@ -32,18 +38,18 @@
     </td>
     
     <!-- RIGHT COLUMN: VERSES AND DIALOG -->
-    <td valign="top" style="width: 70%; padding-left: 35px; font-size: 1.15em; line-height: 1.7;">
+    <td valign="top" style="width: 70%; padding-left: 35px; font-size: 1.15em; line-height: 1.7; color: #2C3E50;">
       <p><strong>§249a.</strong> <em>Recitation: O Osiris [Unas], this here is the (hard) Eye of Horus.</em></p>
       <p><strong>§249b.</strong> <em>Place it in your hand (or: take it to you), that you may be strong (sure of victory) and that he (Seth) may fear you.</em></p>
       
-      <hr style="border: 0; border-top: 1px solid #8B4513; margin: 20px 0;">
+      <hr style="border: 0; border-top: 2px solid #8B4513; margin: 25px 0;">
       
       <p style="font-size: 1.5em; color: #8B0000; font-weight: bold; margin-bottom: 5px;">𓋴 𓆓</p>
-      <p style="font-size: 2.8em; color: #8B0000; font-weight: 900; line-height: 1.2; margin-top: 0;">
+      <p style="font-size: 3em; color: #8B0000; font-weight: 900; line-height: 1.2; margin-top: 0;">
         𓂧 𓈙 𓂋 𓅱 𓏏<br>
         𓏤 𓏤
       </p>
-      <p><strong>Rubric.</strong> Breaking of two red jars.</p>
+      <p style="color: #8B0000; font-weight: bold; font-size: 1.1em;"><strong>Rubric.</strong> Breaking of two red jars.</p>
     </td>
   </tr>
 </table>
@@ -52,9 +58,6 @@
 
 ### Citation
 James P. Allen, *The Ancient Egyptian Pyramid Texts*, 2nd ed., Writings from the Ancient World 38 (Atlanta: Society of Biblical Literature, 2015), Unas Spell 145 (PT 244), p. 43.
-
----
-
 ## 1. Introduction
 
 **gcgen** is a Python component factory for the
