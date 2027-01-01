@@ -10,6 +10,20 @@
 [![Lint](https://img.shields.io/badge/check-gcgen%20--lint-brightgreen.svg)](#114-lint)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
+```
+
+𓆓𓌃 𓁹𓊨𓀭 𓍹𓃹𓈖𓇋𓋴𓍺 𓈖𓇋 𓁹𓏏 𓅃 𓂋𓅱𓂧𓏏 𓇋𓅓𓈖𓎡 𓋴 𓈖𓎡 𓌂𓎡 𓋴𓈖𓂧𓆑 𓈖𓎡
+
+• §249a. Recitation: O Osiris [Unas], this here is the (hard) Eye of Horus.
+• §249b. Place it in your hand (or: take it to you), that you may be strong (sure of victory) and that he (Seth) may fear you.
+
+
+ 𓋴𓆓 𓂧𓈙𓂋𓅱𓏏 𓏤𓏤
+• Rubric. Breaking of two red jars.
+Citation. James P. Allen, The Ancient Egyptian Pyramid Texts, 2nd ed., Writings from the Ancient World 38 (Atlanta: Society of Biblical Literature, 2015), Unas Spell 145 (PT 244), p. 43.
+
+
+```
 ---
 
 ## 1. Introduction
