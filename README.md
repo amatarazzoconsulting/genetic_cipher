@@ -9,7 +9,6 @@
 [![OpenSSL](https://img.shields.io/badge/OpenSSL-3.5%2B-red.svg)](https://www.openssl.org)
 [![Lint](https://img.shields.io/badge/check-gcgen%20--lint-brightgreen.svg)](#114-lint)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
-# Genetic Cipher Library
 
 Welcome to the **Genetic Cipher** library. Inspired by the ancient cryptographic and mystical traditions of Egypt, this library explores the evolution of secure algorithms, drawing conceptual lineage from the sacred texts and protective spells of antiquity.
 
@@ -21,8 +20,6 @@ Welcome to the **Genetic Cipher** library. Inspired by the ancient cryptographic
 
 ### Citation
 James P. Allen, *The Ancient Egyptian Pyramid Texts*, 2nd ed., Writings from the Ancient World 38 (Atlanta: Society of Biblical Literature, 2015), Unas Spell 145 (PT 244), p. 43.
-
-
 
 ## 1. Introduction
 
