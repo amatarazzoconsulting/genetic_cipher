@@ -10,20 +10,53 @@
 [![Lint](https://img.shields.io/badge/check-gcgen%20--lint-brightgreen.svg)](#114-lint)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-```
+<div>
 
-𓆓𓌃 𓁹𓊨𓀭 𓍹𓃹𓈖𓇋𓋴𓍺 𓈖𓇋 𓁹𓏏 𓅃 𓂋𓅱𓂧𓏏 𓇋𓅓𓈖𓎡 𓋴 𓈖𓎡 𓌂𓎡 𓋴𓈖𓂧𓆑 𓈖𓎡
+<table>
+  <tr>
+    <!-- LEFT COLUMN: VERTICAL HIEROGLYPHS -->
+    <td valign="top" style="width: 30%; text-align: center; background-color: #F4E0B9; padding: 25px; border: 2px solid #8B4513; border-radius: 8px;">
+      <span style="font-size: 2.8em; color: #1A0F00; font-weight: 900; line-height: 1.4; letter-spacing: 2px; text-shadow: 1px 1px 2px rgba(0,0,0,0.2);">
+        𓆓 𓌃<br>
+        𓁹 𓊨 𓀭<br>
+        𓍹 𓃹 𓈖 𓇋 𓋴 𓍺<br>
+        𓈖 𓇋<br>
+        𓁹 𓏏<br>
+        𓅃<br>
+        𓂋 𓅱 𓂧 𓏏<br>
+        𓇋 𓅓 𓈖 𓎡<br>
+        𓋴<br>
+        𓈖 𓎡<br>
+        𓌂 𓎡<br>
+        𓋴 𓈖 𓂧 𓆑<br>
+        𓈖 𓎡
+      </span>
+    </td>
+    
+    <!-- RIGHT COLUMN: VERSES AND DIALOG -->
+    <td valign="top" style="width: 70%; padding-left: 35px; font-size: 1.15em; line-height: 1.7;">
+      <p><strong>§249a.</strong> <em>Recitation: O Osiris [Unas], this here is the (hard) Eye of Horus.</em></p>
+      <p><strong>§249b.</strong> <em>Place it in your hand (or: take it to you), that you may be strong (sure of victory) and that he (Seth) may fear you.</em></p>
+      
+      <hr style="border: 0; border-top: 1px solid #8B4513; margin: 20px 0;">
+      
+      <p style="font-size: 1.5em; color: #8B0000; font-weight: bold; margin-bottom: 5px;">𓋴 𓆓</p>
+      <p style="font-size: 2.8em; color: #8B0000; font-weight: 900; line-height: 1.2; margin-top: 0;">
+        𓂧 𓈙 𓂋 𓅱 𓏏<br>
+        𓏤 𓏤
+      </p>
+      <p><strong>Rubric.</strong> Breaking of two red jars.</p>
+    </td>
+  </tr>
+</table>
 
-• §249a. Recitation: O Osiris [Unas], this here is the (hard) Eye of Horus.
-• §249b. Place it in your hand (or: take it to you), that you may be strong (sure of victory) and that he (Seth) may fear you.
+---
+
+### Citation
+James P. Allen, *The Ancient Egyptian Pyramid Texts*, 2nd ed., Writings from the Ancient World 38 (Atlanta: Society of Biblical Literature, 2015), Unas Spell 145 (PT 244), p. 43.
 
 
- 𓋴𓆓 𓂧𓈙𓂋𓅱𓏏 𓏤𓏤
-• Rubric. Breaking of two red jars.
-Citation. James P. Allen, The Ancient Egyptian Pyramid Texts, 2nd ed., Writings from the Ancient World 38 (Atlanta: Society of Biblical Literature, 2015), Unas Spell 145 (PT 244), p. 43.
-
-
-```
+</div>
 ---
 
 ## 1. Introduction
