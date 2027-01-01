@@ -10,8 +10,6 @@
 [![Lint](https://img.shields.io/badge/check-gcgen%20--lint-brightgreen.svg)](#114-lint)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-<div>
-
 <table>
   <tr>
     <!-- LEFT COLUMN: VERTICAL HIEROGLYPHS -->
@@ -55,8 +53,6 @@
 ### Citation
 James P. Allen, *The Ancient Egyptian Pyramid Texts*, 2nd ed., Writings from the Ancient World 38 (Atlanta: Society of Biblical Literature, 2015), Unas Spell 145 (PT 244), p. 43.
 
-
-</div>
 ---
 
 ## 1. Introduction
